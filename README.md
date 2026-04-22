@@ -32,11 +32,10 @@ You can press Enter through all the prompts. This produces two files:
 3. Under **API (Enable OAuth Settings)**:
    - Check **Enable OAuth Settings**
    - **Callback URL**: `https://localhost`
-   - Check **Use Digital Signatures** and upload `server.crt`
    - Add these **OAuth Scopes**:
      - Manage user data via APIs (api)
      - Perform requests at any time (refresh_token, offline_access)
-   - Check **Enable JWT Bearer Flow**
+   - Check **Enable JWT Bearer Flow** and upload `server.crt`
 4. Set **Start Page** to **None**
 5. Click **Save**, then **Continue**
 
@@ -56,7 +55,7 @@ Edit `config.py` with your values:
 SF_CLIENT_ID = ""           # Consumer Key from the Connected App
 SF_USERNAME = ""            # Salesforce username to authenticate as
 SF_PRIVATE_KEY_FILE = "private.pem"
-SF_LOGIN_URL = "https://login.salesforce.com"  # or "https://test.salesforce.com" for sandbox
+SF_LOGIN_URL = "https://login.salesforce.com"  
 ```
 
 Optional fields (leave blank for defaults):
