@@ -10,7 +10,7 @@ Fetch a Salesforce record as JSON given a Lightning URL. Authenticates using the
 ## Install dependencies
 
 ```bash
-pip install requests "PyJWT[crypto]"
+pip install -r requirements.txt
 ```
 
 ## Generate an RSA key pair
