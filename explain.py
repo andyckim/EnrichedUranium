@@ -496,6 +496,51 @@ def explain_validation_errors(record, github_repo_url, is_new=True, github_token
     return '\n\n'.join(parts)
 
 
+def get_validation_error_details(record, github_repo_url, is_new=True, github_token=None):
+    """Return structured validation error data for UI rendering.
+
+    Returns:
+        List of dicts, each with 'rule', 'message', and 'fields' (list of
+        per-field dicts with 'api_name', 'value', 'suggestion').
+    """
+    object_type = record.get('attributes', {}).get('type')
+    if not object_type:
+        return []
+
+    rules = fetch_validation_rules(github_repo_url, object_type, github_token)
+    results = []
+
+    for rule in rules:
+        try:
+            ast = parse_formula(rule['formula'])
+            if not evaluate(ast, record, is_new):
+                continue
+        except Exception:
+            continue
+
+        conditions = flatten_and(ast)
+        seen = set()
+        fields = []
+        for cond in conditions:
+            for field_name in extract_fields(cond):
+                val = record.get(field_name)
+                if val is not None and field_name not in seen:
+                    seen.add(field_name)
+                    fields.append({
+                        'api_name': field_name,
+                        'value': val,
+                        'suggestion': f'Change from {json.dumps(val)} to a different value',
+                    })
+
+        results.append({
+            'rule': rule['name'],
+            'message': rule['error_message'],
+            'fields': fields,
+        })
+
+    return results
+
+
 if __name__ == '__main__':
     if len(sys.argv) < 3:
         print(f"Usage: python {sys.argv[0]} <record.json> <github_repo_url>")
