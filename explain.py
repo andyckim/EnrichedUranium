@@ -7,6 +7,7 @@ Usage:
     python explain.py - <github_repo_url>   # read record JSON from stdin
 """
 
+import math
 import re
 import sys
 import json
@@ -30,7 +31,7 @@ def tokenize(formula):
         if formula[i].isspace():
             i += 1
             continue
-        if i + 1 < len(formula) and formula[i:i+2] in ('&&', '||', '<=', '>=', '!=', '<>'):
+        if i + 1 < len(formula) and formula[i:i+2] in ('&&', '||', '<=', '>=', '!=', '<>', '=='):
             tokens.append(Token('OP', formula[i:i+2]))
             i += 2
             continue
@@ -149,10 +150,12 @@ class Parser:
 
     def eq_expr(self):
         left = self.cmp_expr()
-        while self.peek().kind == 'OP' and self.peek().value in ('=', '!=', '<>'):
+        while self.peek().kind == 'OP' and self.peek().value in ('=', '==', '!=', '<>'):
             op = self.consume().value
             if op == '<>':
                 op = '!='
+            elif op == '==':
+                op = '='
             left = BinOp(op, left, self.cmp_expr())
         return left
 
@@ -171,10 +174,17 @@ class Parser:
         return left
 
     def mul_expr(self):
-        left = self.unary()
+        left = self.pow_expr()
         while self.peek().kind == 'OP' and self.peek().value in ('*', '/'):
             op = self.consume().value
-            left = BinOp(op, left, self.unary())
+            left = BinOp(op, left, self.pow_expr())
+        return left
+
+    def pow_expr(self):
+        left = self.unary()
+        if self.peek().kind == 'OP' and self.peek().value == '^':
+            self.consume()
+            return BinOp('^', left, self.pow_expr())
         return left
 
     def unary(self):
@@ -265,6 +275,8 @@ def evaluate(node, record, is_new=True):
             return (left or 0) * (right or 0)
         if node.op == '/':
             return (left or 0) / (right or 1)
+        if node.op == '^':
+            return (left or 0) ** (right or 0)
         if node.op == '&':
             return str(left or '') + str(right or '')
     if isinstance(node, FuncCall):
@@ -308,6 +320,166 @@ def evaluate(node, record, is_new=True):
             return evaluate(a[1], record, is_new) if v is None or v == '' else v
         if n == 'REGEX':
             return bool(re.match(str(evaluate(a[1], record, is_new)), str(evaluate(a[0], record, is_new) or '')))
+
+        # ── Math functions ──
+        if n == 'ABS':
+            v = evaluate(a[0], record, is_new)
+            return abs(v) if v is not None else None
+        if n == 'CEILING':
+            v = evaluate(a[0], record, is_new)
+            return math.ceil(v) if v is not None else None
+        if n == 'FLOOR':
+            v = evaluate(a[0], record, is_new)
+            return math.floor(v) if v is not None else None
+        if n == 'ROUND':
+            v = evaluate(a[0], record, is_new)
+            d = int(evaluate(a[1], record, is_new) or 0)
+            return round(v, d) if v is not None else None
+        if n == 'MOD':
+            num = evaluate(a[0], record, is_new)
+            div = evaluate(a[1], record, is_new)
+            if num is None or not div:
+                return None
+            return num - int(num / div) * div
+        if n == 'SQRT':
+            v = evaluate(a[0], record, is_new)
+            return math.sqrt(v) if v is not None and v >= 0 else None
+        if n == 'MAX':
+            vals = [evaluate(x, record, is_new) for x in a]
+            vals = [v for v in vals if v is not None]
+            return max(vals) if vals else None
+        if n == 'MIN':
+            vals = [evaluate(x, record, is_new) for x in a]
+            vals = [v for v in vals if v is not None]
+            return min(vals) if vals else None
+        if n == 'LN':
+            v = evaluate(a[0], record, is_new)
+            return math.log(v) if v is not None and v > 0 else None
+        if n == 'LOG':
+            v = evaluate(a[0], record, is_new)
+            return math.log10(v) if v is not None and v > 0 else None
+        if n == 'EXP':
+            v = evaluate(a[0], record, is_new)
+            return math.exp(v) if v is not None else None
+        if n == 'TRUNC':
+            v = evaluate(a[0], record, is_new)
+            if v is None:
+                return None
+            d = int(evaluate(a[1], record, is_new) or 0) if len(a) > 1 else 0
+            mult = 10 ** d
+            return math.trunc(v * mult) / mult
+        if n == 'VALUE':
+            v = evaluate(a[0], record, is_new)
+            if v is None or v == '':
+                return None
+            try:
+                s = str(v).strip()
+                return float(s) if '.' in s else int(s)
+            except (ValueError, TypeError):
+                return None
+        if n == 'PI':
+            return math.pi
+        if n in ('ACOS', 'ASIN', 'ATAN', 'COS', 'SIN', 'TAN'):
+            v = evaluate(a[0], record, is_new)
+            if v is None:
+                return None
+            fn = {
+                'ACOS': math.acos, 'ASIN': math.asin, 'ATAN': math.atan,
+                'COS': math.cos, 'SIN': math.sin, 'TAN': math.tan,
+            }[n]
+            try:
+                return fn(v)
+            except ValueError:
+                return None
+
+        # ── Text functions ──
+        if n == 'LEFT':
+            s = str(evaluate(a[0], record, is_new) or '')
+            nchars = int(evaluate(a[1], record, is_new) or 0)
+            return s[:max(0, nchars)]
+        if n == 'RIGHT':
+            s = str(evaluate(a[0], record, is_new) or '')
+            nchars = int(evaluate(a[1], record, is_new) or 0)
+            return s[-nchars:] if nchars > 0 else ''
+        if n == 'MID':
+            s = str(evaluate(a[0], record, is_new) or '')
+            start = int(evaluate(a[1], record, is_new) or 1)
+            nchars = int(evaluate(a[2], record, is_new) or 0)
+            start = max(1, start)
+            return s[start - 1:start - 1 + max(0, nchars)]
+        if n == 'TRIM':
+            v = evaluate(a[0], record, is_new)
+            return str(v).strip() if v is not None else ''
+        if n == 'UPPER':
+            v = evaluate(a[0], record, is_new)
+            return str(v).upper() if v is not None else ''
+        if n == 'LOWER':
+            v = evaluate(a[0], record, is_new)
+            return str(v).lower() if v is not None else ''
+        if n == 'SUBSTITUTE':
+            s = str(evaluate(a[0], record, is_new) or '')
+            old = str(evaluate(a[1], record, is_new) or '')
+            new = str(evaluate(a[2], record, is_new) or '')
+            return s.replace(old, new) if old else s
+        if n == 'FIND':
+            needle = str(evaluate(a[0], record, is_new) or '')
+            hay = str(evaluate(a[1], record, is_new) or '')
+            start = int(evaluate(a[2], record, is_new) or 1) if len(a) > 2 else 1
+            idx = hay.find(needle, max(0, start - 1))
+            return idx + 1 if idx >= 0 else 0
+        if n == 'INCLUDES':
+            field_val = evaluate(a[0], record, is_new)
+            lit = str(evaluate(a[1], record, is_new) or '')
+            if field_val is None:
+                return False
+            return lit in [v.strip() for v in str(field_val).split(';')]
+        if n == 'ISNUMBER':
+            v = evaluate(a[0], record, is_new)
+            if v is None or v == '':
+                return False
+            try:
+                float(str(v).strip())
+                return True
+            except (ValueError, TypeError):
+                return False
+        if n == 'RPAD':
+            s = str(evaluate(a[0], record, is_new) or '')
+            length = int(evaluate(a[1], record, is_new) or 0)
+            pad = str(evaluate(a[2], record, is_new) or ' ') if len(a) > 2 else ' '
+            if not pad:
+                pad = ' '
+            if len(s) >= length:
+                return s[:length]
+            return (s + pad * ((length - len(s)) // len(pad) + 1))[:length]
+        if n == 'LPAD':
+            s = str(evaluate(a[0], record, is_new) or '')
+            length = int(evaluate(a[1], record, is_new) or 0)
+            pad = str(evaluate(a[2], record, is_new) or ' ') if len(a) > 2 else ' '
+            if not pad:
+                pad = ' '
+            if len(s) >= length:
+                return s[:length]
+            return (pad * ((length - len(s)) // len(pad) + 1) + s)[-length:]
+        if n == 'REVERSE':
+            s = str(evaluate(a[0], record, is_new) or '')
+            return s[::-1]
+        if n == 'BR':
+            return '\n'
+        if n == 'CASESAFEID':
+            return evaluate(a[0], record, is_new)
+
+        # ── Logical / informational functions ──
+        if n == 'ISCHANGED':
+            if not isinstance(a[0], FieldRef):
+                return False
+            prior = record.get('_prior', {})
+            return prior.get(a[0].name) != record.get(a[0].name)
+        if n == 'PRIORVALUE':
+            if not isinstance(a[0], FieldRef):
+                return None
+            prior = record.get('_prior', {})
+            return prior.get(a[0].name, record.get(a[0].name))
+
         raise ValueError(f"Unknown function: {n}")
     raise ValueError(f"Unknown node: {type(node)}")
 
