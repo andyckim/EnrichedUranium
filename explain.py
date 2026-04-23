@@ -1,0 +1,514 @@
+"""
+Evaluate Salesforce validation rules from a GitHub repository
+against a record and explain any failures.
+
+Usage:
+    python explain.py <record_json_file> <github_repo_url>
+    python explain.py - <github_repo_url>   # read record JSON from stdin
+"""
+
+import re
+import sys
+import json
+import xml.etree.ElementTree as ET
+import requests
+import config
+
+
+# ── Tokenizer ──
+
+class Token:
+    def __init__(self, kind, value):
+        self.kind = kind
+        self.value = value
+
+
+def tokenize(formula):
+    tokens = []
+    i = 0
+    while i < len(formula):
+        if formula[i].isspace():
+            i += 1
+            continue
+        if i + 1 < len(formula) and formula[i:i+2] in ('&&', '||', '<=', '>=', '!=', '<>'):
+            tokens.append(Token('OP', formula[i:i+2]))
+            i += 2
+            continue
+        if formula[i] in '=<>+-*/&!^':
+            tokens.append(Token('OP', formula[i]))
+            i += 1
+            continue
+        if formula[i] == '(':
+            tokens.append(Token('LPAREN', '('))
+            i += 1
+            continue
+        if formula[i] == ')':
+            tokens.append(Token('RPAREN', ')'))
+            i += 1
+            continue
+        if formula[i] == ',':
+            tokens.append(Token('COMMA', ','))
+            i += 1
+            continue
+        if formula[i] in ('"', "'"):
+            quote = formula[i]
+            j = i + 1
+            while j < len(formula) and formula[j] != quote:
+                if formula[j] == '\\':
+                    j += 1
+                j += 1
+            tokens.append(Token('STRING', formula[i+1:j]))
+            i = j + 1
+            continue
+        if formula[i].isdigit() or (formula[i] == '.' and i + 1 < len(formula) and formula[i+1].isdigit()):
+            j = i
+            while j < len(formula) and (formula[j].isdigit() or formula[j] == '.'):
+                j += 1
+            tokens.append(Token('NUMBER', formula[i:j]))
+            i = j
+            continue
+        if formula[i].isalpha() or formula[i] == '_':
+            j = i
+            while j < len(formula) and (formula[j].isalnum() or formula[j] == '_'):
+                j += 1
+            word = formula[i:j]
+            upper = word.upper()
+            if upper in ('TRUE', 'FALSE'):
+                tokens.append(Token('BOOL', upper))
+            elif upper == 'NULL':
+                tokens.append(Token('NULL', upper))
+            else:
+                tokens.append(Token('IDENT', word))
+            i = j
+            continue
+        raise ValueError(f"Unexpected character: {formula[i]!r}")
+    tokens.append(Token('EOF', None))
+    return tokens
+
+
+# ── AST ──
+
+class Literal:
+    def __init__(self, value):
+        self.value = value
+
+class FieldRef:
+    def __init__(self, name):
+        self.name = name
+
+class FuncCall:
+    def __init__(self, name, args):
+        self.name = name
+        self.args = args
+
+class BinOp:
+    def __init__(self, op, left, right):
+        self.op = op
+        self.left = left
+        self.right = right
+
+class UnaryOp:
+    def __init__(self, op, operand):
+        self.op = op
+        self.operand = operand
+
+
+# ── Parser ──
+
+class Parser:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self):
+        return self.tokens[self.pos]
+
+    def consume(self, kind=None):
+        tok = self.tokens[self.pos]
+        if kind and tok.kind != kind:
+            raise ValueError(f"Expected {kind}, got {tok.kind}")
+        self.pos += 1
+        return tok
+
+    def parse(self):
+        return self.or_expr()
+
+    def or_expr(self):
+        left = self.and_expr()
+        while self.peek().kind == 'OP' and self.peek().value == '||':
+            self.consume()
+            left = BinOp('||', left, self.and_expr())
+        return left
+
+    def and_expr(self):
+        left = self.eq_expr()
+        while self.peek().kind == 'OP' and self.peek().value == '&&':
+            self.consume()
+            left = BinOp('&&', left, self.eq_expr())
+        return left
+
+    def eq_expr(self):
+        left = self.cmp_expr()
+        while self.peek().kind == 'OP' and self.peek().value in ('=', '!=', '<>'):
+            op = self.consume().value
+            if op == '<>':
+                op = '!='
+            left = BinOp(op, left, self.cmp_expr())
+        return left
+
+    def cmp_expr(self):
+        left = self.add_expr()
+        while self.peek().kind == 'OP' and self.peek().value in ('<', '>', '<=', '>='):
+            op = self.consume().value
+            left = BinOp(op, left, self.add_expr())
+        return left
+
+    def add_expr(self):
+        left = self.mul_expr()
+        while self.peek().kind == 'OP' and self.peek().value in ('+', '-', '&'):
+            op = self.consume().value
+            left = BinOp(op, left, self.mul_expr())
+        return left
+
+    def mul_expr(self):
+        left = self.unary()
+        while self.peek().kind == 'OP' and self.peek().value in ('*', '/'):
+            op = self.consume().value
+            left = BinOp(op, left, self.unary())
+        return left
+
+    def unary(self):
+        if self.peek().kind == 'OP' and self.peek().value == '!':
+            self.consume()
+            return UnaryOp('!', self.unary())
+        if self.peek().kind == 'OP' and self.peek().value == '-':
+            self.consume()
+            return UnaryOp('-', self.unary())
+        return self.primary()
+
+    def primary(self):
+        tok = self.peek()
+        if tok.kind == 'NUMBER':
+            self.consume()
+            return Literal(float(tok.value) if '.' in tok.value else int(tok.value))
+        if tok.kind == 'STRING':
+            self.consume()
+            return Literal(tok.value)
+        if tok.kind == 'BOOL':
+            self.consume()
+            return Literal(tok.value == 'TRUE')
+        if tok.kind == 'NULL':
+            self.consume()
+            return Literal(None)
+        if tok.kind == 'LPAREN':
+            self.consume()
+            node = self.or_expr()
+            self.consume('RPAREN')
+            return node
+        if tok.kind == 'IDENT':
+            self.consume()
+            if self.peek().kind == 'LPAREN':
+                self.consume()
+                args = []
+                if self.peek().kind != 'RPAREN':
+                    args.append(self.or_expr())
+                    while self.peek().kind == 'COMMA':
+                        self.consume()
+                        args.append(self.or_expr())
+                self.consume('RPAREN')
+                return FuncCall(tok.value.upper(), args)
+            return FieldRef(tok.value)
+        raise ValueError(f"Unexpected token: {tok.kind} {tok.value!r}")
+
+
+def parse_formula(formula):
+    return Parser(tokenize(formula)).parse()
+
+
+# ── Evaluator ──
+
+def evaluate(node, record, is_new=True):
+    if isinstance(node, Literal):
+        return node.value
+    if isinstance(node, FieldRef):
+        return record.get(node.name)
+    if isinstance(node, UnaryOp):
+        val = evaluate(node.operand, record, is_new)
+        if node.op == '!':
+            return not val
+        if node.op == '-':
+            return -(val or 0)
+    if isinstance(node, BinOp):
+        if node.op == '&&':
+            return bool(evaluate(node.left, record, is_new) and evaluate(node.right, record, is_new))
+        if node.op == '||':
+            return bool(evaluate(node.left, record, is_new) or evaluate(node.right, record, is_new))
+        left = evaluate(node.left, record, is_new)
+        right = evaluate(node.right, record, is_new)
+        if node.op == '=':
+            return left == right
+        if node.op == '!=':
+            return left != right
+        if node.op == '<':
+            return (left or 0) < (right or 0)
+        if node.op == '>':
+            return (left or 0) > (right or 0)
+        if node.op == '<=':
+            return (left or 0) <= (right or 0)
+        if node.op == '>=':
+            return (left or 0) >= (right or 0)
+        if node.op == '+':
+            return (left or 0) + (right or 0)
+        if node.op == '-':
+            return (left or 0) - (right or 0)
+        if node.op == '*':
+            return (left or 0) * (right or 0)
+        if node.op == '/':
+            return (left or 0) / (right or 1)
+        if node.op == '&':
+            return str(left or '') + str(right or '')
+    if isinstance(node, FuncCall):
+        n = node.name
+        a = node.args
+        if n == 'ISNEW':
+            return is_new
+        if n == 'ISPICKVAL':
+            return evaluate(a[0], record, is_new) == evaluate(a[1], record, is_new)
+        if n == 'TEXT':
+            v = evaluate(a[0], record, is_new)
+            return str(v) if v is not None else None
+        if n == 'IF':
+            return evaluate(a[1], record, is_new) if evaluate(a[0], record, is_new) else evaluate(a[2], record, is_new)
+        if n == 'AND':
+            return all(evaluate(x, record, is_new) for x in a)
+        if n == 'OR':
+            return any(evaluate(x, record, is_new) for x in a)
+        if n == 'NOT':
+            return not evaluate(a[0], record, is_new)
+        if n == 'CASE':
+            v = evaluate(a[0], record, is_new)
+            i = 1
+            while i < len(a) - 1:
+                if evaluate(a[i], record, is_new) == v:
+                    return evaluate(a[i + 1], record, is_new)
+                i += 2
+            return evaluate(a[-1], record, is_new)
+        if n in ('ISBLANK', 'ISNULL'):
+            v = evaluate(a[0], record, is_new)
+            return v is None or v == ''
+        if n == 'LEN':
+            v = evaluate(a[0], record, is_new)
+            return len(str(v)) if v is not None else 0
+        if n == 'BEGINS':
+            return str(evaluate(a[0], record, is_new) or '').startswith(str(evaluate(a[1], record, is_new) or ''))
+        if n == 'CONTAINS':
+            return str(evaluate(a[1], record, is_new) or '') in str(evaluate(a[0], record, is_new) or '')
+        if n in ('NULLVALUE', 'BLANKVALUE'):
+            v = evaluate(a[0], record, is_new)
+            return evaluate(a[1], record, is_new) if v is None or v == '' else v
+        if n == 'REGEX':
+            return bool(re.match(str(evaluate(a[1], record, is_new)), str(evaluate(a[0], record, is_new) or '')))
+        raise ValueError(f"Unknown function: {n}")
+    raise ValueError(f"Unknown node: {type(node)}")
+
+
+# ── AST helpers ──
+
+def extract_fields(node):
+    if isinstance(node, FieldRef):
+        return {node.name}
+    if isinstance(node, Literal):
+        return set()
+    if isinstance(node, UnaryOp):
+        return extract_fields(node.operand)
+    if isinstance(node, BinOp):
+        return extract_fields(node.left) | extract_fields(node.right)
+    if isinstance(node, FuncCall):
+        result = set()
+        for arg in node.args:
+            result |= extract_fields(arg)
+        return result
+    return set()
+
+
+def flatten_and(node):
+    if isinstance(node, BinOp) and node.op == '&&':
+        return flatten_and(node.left) + flatten_and(node.right)
+    if isinstance(node, FuncCall) and node.name == 'AND':
+        result = []
+        for a in node.args:
+            result.extend(flatten_and(a))
+        return result
+    if isinstance(node, FuncCall) and node.name == 'IF' and len(node.args) == 3:
+        if (isinstance(node.args[1], Literal) and node.args[1].value is True
+                and isinstance(node.args[2], Literal) and node.args[2].value is False):
+            return flatten_and(node.args[0])
+    return [node]
+
+
+# ── GitHub fetching ──
+
+def parse_github_url(url):
+    url = url.rstrip('/')
+    if url.endswith('.git'):
+        url = url[:-4]
+    m = re.match(r'https://github\.com/([^/]+)/([^/]+)(?:/tree/([^/]+)(?:/(.+))?)?', url)
+    if not m:
+        raise ValueError(f"Could not parse GitHub URL: {url}")
+    return m.group(1), m.group(2), m.group(3) or 'main', m.group(4) or ''
+
+
+def fetch_validation_rules(github_repo_url, object_type, github_token=None):
+    owner, repo, branch, path = parse_github_url(github_repo_url)
+
+    if path and path.rstrip('/').endswith('validationRules'):
+        rules_path = path
+    elif path:
+        rules_path = f"{path}/objects/{object_type}/validationRules"
+    else:
+        rules_path = f"force-app/main/default/objects/{object_type}/validationRules"
+
+    headers = {'Accept': 'application/vnd.github.v3+json'}
+    if github_token:
+        headers['Authorization'] = f'token {github_token}'
+
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{rules_path}?ref={branch}"
+    resp = requests.get(api_url, headers=headers, timeout=15)
+
+    if resp.status_code == 404:
+        return []
+    if resp.status_code != 200:
+        raise RuntimeError(f"GitHub API error ({resp.status_code}): {resp.text}")
+
+    ns = {'sf': 'http://soap.sforce.com/2006/04/metadata'}
+    rules = []
+
+    for item in resp.json():
+        if not item['name'].endswith('.validationRule-meta.xml'):
+            continue
+        file_resp = requests.get(item['download_url'], headers=headers, timeout=15)
+        if file_resp.status_code != 200:
+            continue
+
+        root = ET.fromstring(file_resp.text)
+        active_el = root.find('sf:active', ns)
+        if active_el is None or active_el.text != 'true':
+            continue
+
+        name_el = root.find('sf:fullName', ns)
+        formula_el = root.find('sf:errorConditionFormula', ns)
+        message_el = root.find('sf:errorMessage', ns)
+
+        if formula_el is not None and formula_el.text:
+            rules.append({
+                'name': name_el.text if name_el is not None else item['name'],
+                'formula': formula_el.text.strip(),
+                'error_message': message_el.text if message_el is not None else '',
+            })
+
+    return rules
+
+
+# ── Main function ──
+
+def explain_validation_errors(record, github_repo_url, is_new=True, github_token=None):
+    """
+    Evaluate validation rules for the record's object type and return
+    a string explaining any failures with suggested fixes.
+
+    Args:
+        record: Salesforce record dict (must include attributes.type).
+        github_repo_url: GitHub URL to the repo containing the SFDX project.
+        is_new: Whether the record is being created (affects ISNEW()).
+        github_token: Optional GitHub token for private repos.
+
+    Returns:
+        A string describing each validation error and how to fix it.
+    """
+    object_type = record.get('attributes', {}).get('type')
+    if not object_type:
+        return "Error: Record is missing attributes.type — cannot determine object type."
+
+    rules = fetch_validation_rules(github_repo_url, object_type, github_token)
+    if not rules:
+        return f"No active validation rules found for {object_type}."
+
+    failures = []
+    for rule in rules:
+        try:
+            ast = parse_formula(rule['formula'])
+            if evaluate(ast, record, is_new):
+                failures.append({
+                    'rule': rule,
+                    'fields': extract_fields(ast),
+                    'conditions': flatten_and(ast),
+                })
+        except Exception as e:
+            failures.append({
+                'rule': rule,
+                'fields': set(),
+                'conditions': [],
+                'parse_error': str(e),
+            })
+
+    if not failures:
+        return f"No validation errors. All {len(rules)} active rule(s) passed."
+
+    parts = []
+    for f in failures:
+        rule = f['rule']
+        lines = [f"VALIDATION ERROR: {rule['name']}"]
+        lines.append(f"  Error message: {rule['error_message']}")
+
+        if 'parse_error' in f:
+            lines.append(f"  (Could not evaluate formula: {f['parse_error']})")
+            lines.append(f"  Formula: {rule['formula']}")
+        else:
+            field_values = {
+                field: record.get(field)
+                for field in f['fields']
+                if field in record
+            }
+
+            if field_values:
+                lines.append("  Fields involved:")
+                for field, val in field_values.items():
+                    lines.append(f"    {field} = {json.dumps(val)}")
+
+            seen = set()
+            suggestions = []
+            for cond in f['conditions']:
+                for field in extract_fields(cond):
+                    val = record.get(field)
+                    if val is not None and field not in seen:
+                        seen.add(field)
+                        suggestions.append(
+                            f"Change {field} from {json.dumps(val)} to a different value"
+                        )
+
+            if suggestions:
+                lines.append("  Suggested fix (change any one):")
+                for s in suggestions:
+                    lines.append(f"    - {s}")
+
+        parts.append('\n'.join(lines))
+
+    return '\n\n'.join(parts)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) < 3:
+        print(f"Usage: python {sys.argv[0]} <record.json> <github_repo_url>")
+        print(f"       python {sys.argv[0]} - <github_repo_url>  (read from stdin)")
+        sys.exit(1)
+
+    source = sys.argv[1]
+    print("source:", source)
+    if source == '-':
+        record = json.load(sys.stdin)
+    else:
+        with open(source) as f:
+            record = json.load(f)
+
+    token = getattr(config, 'GITHUB_TOKEN', None)
+    print(explain_validation_errors(record, sys.argv[2], github_token=token))
