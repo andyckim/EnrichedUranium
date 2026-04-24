@@ -7,7 +7,12 @@ import requests
 import config
 from fetch import API_VERSION
 from authenticate import authenticate_jwt_bearer
-from explain import explain_validation_errors, get_validation_error_details
+from explain import (
+    explain_validation_errors,
+    get_validation_error_details,
+    fetch_validation_rules,
+    fetch_validation_rules_tooling,
+)
 
 
 def get_label_to_api_name_map(instance_url, access_token, object_type):
@@ -66,7 +71,7 @@ def process_payload(payload):
     Salesforce record, and return the validation error explanation.
 
     Returns:
-        A string describing each validation error and how to fix it.
+        A dict with 'explanation' (string) and 'errors' (structured list).
     """
     object_type = payload.get("objectType")
     if not object_type:
@@ -93,19 +98,22 @@ def process_payload(payload):
 
     api_to_label = {v: k for k, v in label_map.items()}
     is_new = payload.get("recordId") is None
-    token = getattr(config, "GITHUB_TOKEN", None)
 
-    errors = get_validation_error_details(
-        record, config.GITHUB_REPO_URL, is_new=is_new, github_token=token,
-    )
+    source = getattr(config, "VALIDATION_RULE_SOURCE", "tooling")
+
+    if source == "github":
+        github_token = getattr(config, "GITHUB_TOKEN", None)
+        rules = fetch_validation_rules(config.GITHUB_REPO_URL, object_type, github_token)
+    else:
+        rules = fetch_validation_rules_tooling(instance_url, access_token, object_type)
+
+    errors = get_validation_error_details(record, rules, is_new=is_new, label_map=api_to_label)
 
     for error in errors:
         for field in error['fields']:
             field['label'] = api_to_label.get(field['api_name'], field['api_name'])
 
-    explanation = explain_validation_errors(
-        record, config.GITHUB_REPO_URL, is_new=is_new, github_token=token,
-    )
+    explanation = explain_validation_errors(record, rules, is_new=is_new, label_map=api_to_label)
 
     return {
         'explanation': explanation,
