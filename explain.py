@@ -518,6 +518,191 @@ def flatten_and(node):
     return [node]
 
 
+# ── Plain-English formula description ──
+
+def _humanize_field(name, label_map=None):
+    """Return the display label for an API name, using label_map if available."""
+    if label_map and name in label_map:
+        return label_map[name]
+    base = re.sub(r'__[a-zA-Z]+$', '', name)
+    return re.sub(r'_+', ' ', base).strip()
+
+
+def _describe_case_match(case_node, match_val, lm=None):
+    """Describe CASE(field, v1, r1, v2, r2, ..., default) = match_val.
+
+    When the pattern is CASE(field, "X", 1, "Y", 1, 0) = 1, this returns
+    'field is one of "X", "Y"'. Returns None if the pattern doesn't fit.
+    """
+    a = case_node.args
+    if len(a) < 3:
+        return None
+
+    field = describe_formula(a[0], lm)
+
+    if not isinstance(match_val, Literal):
+        return None
+
+    matching = []
+    i = 1
+    while i < len(a) - 1:
+        result = a[i + 1]
+        if isinstance(result, Literal) and result.value == match_val.value:
+            matching.append(describe_formula(a[i], lm))
+        i += 2
+
+    if not matching:
+        return None
+    if len(matching) == 1:
+        return f"{field} is {matching[0]}"
+    return f"{field} is one of {', '.join(matching)}"
+
+
+def describe_formula(node, label_map=None):
+    """Walk an AST and return a plain-English description of the condition.
+
+    Args:
+        node: An AST node from parse_formula().
+        label_map: Optional dict mapping API field names to display labels.
+    """
+    lm = label_map
+
+    if isinstance(node, Literal):
+        if node.value is True:
+            return "always"
+        if node.value is False:
+            return "never"
+        if node.value is None:
+            return "blank"
+        if isinstance(node.value, str):
+            return f'"{node.value}"'
+        return str(node.value)
+
+    if isinstance(node, FieldRef):
+        return _humanize_field(node.name, lm)
+
+    if isinstance(node, UnaryOp):
+        inner = describe_formula(node.operand, lm)
+        if node.op == '!':
+            return f"it is not the case that {inner}"
+        if node.op == '-':
+            return f"negative {inner}"
+
+    if isinstance(node, BinOp):
+        if node.op == '=' and isinstance(node.left, FuncCall) and node.left.name == 'CASE':
+            case_desc = _describe_case_match(node.left, node.right, lm)
+            if case_desc:
+                return case_desc
+
+        left = describe_formula(node.left, lm)
+        right = describe_formula(node.right, lm)
+
+        if node.op == '&&':
+            return f"{left}, and {right}"
+        if node.op == '||':
+            return f"either {left}, or {right}"
+        if node.op == '=':
+            return f"{left} is {right}"
+        if node.op == '!=':
+            return f"{left} is not {right}"
+        if node.op == '<':
+            return f"{left} is less than {right}"
+        if node.op == '>':
+            return f"{left} is greater than {right}"
+        if node.op == '<=':
+            return f"{left} is at most {right}"
+        if node.op == '>=':
+            return f"{left} is at least {right}"
+        if node.op == '+':
+            return f"{left} plus {right}"
+        if node.op == '-':
+            return f"{left} minus {right}"
+        if node.op == '*':
+            return f"{left} times {right}"
+        if node.op == '/':
+            return f"{left} divided by {right}"
+        if node.op == '&':
+            return f"{left} concatenated with {right}"
+
+    if isinstance(node, FuncCall):
+        n = node.name
+        a = node.args
+
+        if n == 'ISNEW':
+            return "the record is being created"
+
+        if n == 'ISPICKVAL':
+            return f"{describe_formula(a[0], lm)} is set to {describe_formula(a[1], lm)}"
+
+        if n == 'TEXT':
+            return describe_formula(a[0], lm)
+
+        if n == 'AND':
+            parts = [describe_formula(x, lm) for x in a]
+            if len(parts) == 2:
+                return f"{parts[0]}, and {parts[1]}"
+            return ', '.join(parts[:-1]) + f', and {parts[-1]}'
+
+        if n == 'OR':
+            parts = [describe_formula(x, lm) for x in a]
+            if len(parts) == 2:
+                return f"either {parts[0]}, or {parts[1]}"
+            return 'either ' + ', '.join(parts[:-1]) + f', or {parts[-1]}'
+
+        if n == 'NOT':
+            return f"it is not the case that {describe_formula(a[0], lm)}"
+
+        if n == 'IF':
+            cond = describe_formula(a[0], lm)
+            then = describe_formula(a[1], lm)
+            els = describe_formula(a[2], lm)
+            if then == "always" and els == "never":
+                return cond
+            return f"if {cond} then {then}, otherwise {els}"
+
+        if n in ('ISBLANK', 'ISNULL'):
+            return f"{describe_formula(a[0], lm)} is blank"
+
+        if n == 'LEN':
+            return f"the length of {describe_formula(a[0], lm)}"
+
+        if n == 'BEGINS':
+            return f"{describe_formula(a[0], lm)} starts with {describe_formula(a[1], lm)}"
+
+        if n == 'CONTAINS':
+            return f"{describe_formula(a[0], lm)} contains {describe_formula(a[1], lm)}"
+
+        if n == 'REGEX':
+            return f"{describe_formula(a[0], lm)} matches the pattern {describe_formula(a[1], lm)}"
+
+        if n in ('NULLVALUE', 'BLANKVALUE'):
+            return f"{describe_formula(a[0], lm)} (defaulting to {describe_formula(a[1], lm)} if blank)"
+
+        if n == 'CASE':
+            field = describe_formula(a[0], lm)
+            pairs = []
+            i = 1
+            while i < len(a) - 1:
+                val = describe_formula(a[i], lm)
+                result = describe_formula(a[i + 1], lm)
+                pairs.append(f"{val} then {result}")
+                i += 2
+            default = describe_formula(a[-1], lm)
+            return f"when {field} is {'; '.join(pairs)}; otherwise {default}"
+
+    return str(node)
+
+
+def describe_rule(formula_str, label_map=None):
+    """Parse a formula string and return a plain-English description."""
+    try:
+        ast = parse_formula(formula_str)
+        description = describe_formula(ast, label_map)
+        return f"This rule triggers when {description}."
+    except Exception:
+        return None
+
+
 # ── GitHub fetching ──
 
 def parse_github_url(url):
@@ -581,18 +766,64 @@ def fetch_validation_rules(github_repo_url, object_type, github_token=None):
     return rules
 
 
+def fetch_validation_rules_tooling(instance_url, access_token, object_type):
+    """Fetch active validation rules from the Salesforce Tooling API.
+
+    The Metadata field (which contains the formula) cannot be bulk-queried,
+    so this does a list query first, then fetches each rule individually.
+    """
+    from fetch import API_VERSION
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+
+    query = (
+        "SELECT Id, ValidationName, ErrorMessage "
+        "FROM ValidationRule "
+        f"WHERE EntityDefinition.QualifiedApiName = '{object_type}' "
+        "AND Active = true"
+    )
+    list_url = f"{instance_url}/services/data/{API_VERSION}/tooling/query/"
+    resp = requests.get(list_url, headers=headers, params={"q": query}, timeout=30)
+
+    if resp.status_code != 200:
+        raise RuntimeError(f"Tooling API query failed ({resp.status_code}): {resp.text}")
+
+    rules = []
+    for record in resp.json().get("records", []):
+        detail_url = (
+            f"{instance_url}/services/data/{API_VERSION}"
+            f"/tooling/sobjects/ValidationRule/{record['Id']}"
+        )
+        detail = requests.get(detail_url, headers=headers, timeout=30)
+        if detail.status_code != 200:
+            continue
+
+        metadata = detail.json().get("Metadata", {})
+        formula = metadata.get("errorConditionFormula")
+        if formula:
+            rules.append({
+                "name": record.get("ValidationName", ""),
+                "formula": formula.strip(),
+                "error_message": metadata.get("errorMessage", record.get("ErrorMessage", "")),
+            })
+
+    return rules
+
+
 # ── Main function ──
 
-def explain_validation_errors(record, github_repo_url, is_new=True, github_token=None):
+def explain_validation_errors(record, rules, is_new=True, label_map=None):
     """
     Evaluate validation rules for the record's object type and return
     a string explaining any failures with suggested fixes.
 
     Args:
         record: Salesforce record dict (must include attributes.type).
-        github_repo_url: GitHub URL to the repo containing the SFDX project.
+        rules: List of rule dicts with 'name', 'formula', 'error_message'.
         is_new: Whether the record is being created (affects ISNEW()).
-        github_token: Optional GitHub token for private repos.
 
     Returns:
         A string describing each validation error and how to fix it.
@@ -600,8 +831,6 @@ def explain_validation_errors(record, github_repo_url, is_new=True, github_token
     object_type = record.get('attributes', {}).get('type')
     if not object_type:
         return "Error: Record is missing attributes.type — cannot determine object type."
-
-    rules = fetch_validation_rules(github_repo_url, object_type, github_token)
     if not rules:
         return f"No active validation rules found for {object_type}."
 
@@ -630,7 +859,8 @@ def explain_validation_errors(record, github_repo_url, is_new=True, github_token
     for f in failures:
         rule = f['rule']
         lines = [f"VALIDATION ERROR: {rule['name']}"]
-        lines.append(f"  Error message: {rule['error_message']}")
+        description = describe_rule(rule['formula'], label_map) or rule['error_message']
+        lines.append(f"  {description}")
 
         if 'parse_error' in f:
             lines.append(f"  (Could not evaluate formula: {f['parse_error']})")
@@ -668,7 +898,7 @@ def explain_validation_errors(record, github_repo_url, is_new=True, github_token
     return '\n\n'.join(parts)
 
 
-def get_validation_error_details(record, github_repo_url, is_new=True, github_token=None):
+def get_validation_error_details(record, rules, is_new=True, label_map=None):
     """Return structured validation error data for UI rendering.
 
     Returns:
@@ -678,8 +908,6 @@ def get_validation_error_details(record, github_repo_url, is_new=True, github_to
     object_type = record.get('attributes', {}).get('type')
     if not object_type:
         return []
-
-    rules = fetch_validation_rules(github_repo_url, object_type, github_token)
     results = []
 
     for rule in rules:
@@ -704,9 +932,10 @@ def get_validation_error_details(record, github_repo_url, is_new=True, github_to
                         'suggestion': f'Change from {json.dumps(val)} to a different value',
                     })
 
+        description = describe_rule(rule['formula'], label_map) or rule['error_message']
         results.append({
             'rule': rule['name'],
-            'message': rule['error_message'],
+            'message': description,
             'fields': fields,
         })
 
@@ -720,12 +949,13 @@ if __name__ == '__main__':
         sys.exit(1)
 
     source = sys.argv[1]
-    print("source:", source)
     if source == '-':
         record = json.load(sys.stdin)
     else:
         with open(source) as f:
             record = json.load(f)
 
+    object_type = record.get('attributes', {}).get('type')
     token = getattr(config, 'GITHUB_TOKEN', None)
-    print(explain_validation_errors(record, sys.argv[2], github_token=token))
+    rules = fetch_validation_rules(sys.argv[2], object_type, token)
+    print(explain_validation_errors(record, rules))
