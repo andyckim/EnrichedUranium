@@ -1,11 +1,12 @@
-"""Unit tests for the formula parser/evaluator in explain.py.
+"""Unit tests for the formula parser/evaluator.
 
-Run: python -m unittest test_explain.py
+Run: python -m pytest tests/ -v
+     python -m unittest tests.test_formula -v
 """
 
 import unittest
 
-from explain import parse_formula, evaluate
+from quopilot.rules.formula import parse_formula, evaluate
 
 
 def run(formula, record=None, is_new=True):

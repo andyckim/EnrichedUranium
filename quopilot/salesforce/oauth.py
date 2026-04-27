@@ -1,15 +1,14 @@
-"""
-Salesforce OAuth 2.0 Web Server flow with PKCE for end-user login.
-"""
+"""Salesforce OAuth 2.0 Web Server flow with PKCE for end-user login."""
 
 import os
 import hashlib
 import base64
 import urllib.parse
 import requests
-import config
-from db import get_users
 from datetime import datetime, timezone
+
+from quopilot import config
+from quopilot.storage.db import get_users
 
 _pending_verifiers = {}
 

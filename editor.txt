@@ -1,0 +1,30 @@
+
+<sb-page-container id="sbPageContainer" class="--desktop"><template shadowrootmode="open">
+
+<sb-line-editor ctx="{&quot;params&quot;:{&quot;qId&quot;:&quot;a0qbm00000AmribAAB&quot;},&quot;pathParams&quot;:{}}" class="--desktop"><template shadowrootmode="open">
+
+<sb-page-header device="" id="lineEditorPageHeader" class="--desktop"><template shadowrootmode="open">
+
+<sb-toast type="error" class="--desktop"><template shadowrootmode="open">
+
+<div id="toastContainer">
+				
+					<div class="slds-notify_container">
+						<div class="slds-notify slds-notify--toast slds-theme--error" id="error_0">
+							<button class="slds-button slds-button--icon-inverse slds-notify__close">
+								<i class="slds-button__icon sf-icon-close"></i>
+							</button>
+							<div class="notify__content slds-grid">
+								
+									<i class="msgIcon sf-icon-error"></i>
+									
+										<h2>
+										  2FAUSBKEY Cannot have a quantity of 1
+										</h2>
+									<dom-repeat as="msgLine" style="display: none;"><template is="dom-repeat"></template></dom-repeat>
+								<dom-repeat as="msg" style="display: none;"><template is="dom-repeat"></template></dom-repeat>
+							</div>
+						</div>
+					</div>
+				<dom-repeat as="messages" style="display: none;"><template is="dom-repeat"></template></dom-repeat>
+			</div>

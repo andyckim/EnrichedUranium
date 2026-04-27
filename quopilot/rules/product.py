@@ -1,39 +1,32 @@
 """
-Sync CPQ Product Rules from Salesforce into MongoDB, then look them up
+Sync CPQ Product Rules from Salesforce into the cache, then look them up
 locally to explain error toast messages from the browser extension.
 
 Two-phase design:
-  1. sync_product_rules() — called on demand via /api/sync-product-rules.
-     Fetches all active validation-type product rules, their error conditions,
-     and field labels from Salesforce, then upserts into the product_rules
-     MongoDB collection.
+  1. sync_product_rules() — called at startup and on demand via
+     /api/sync-product-rules. Fetches all active validation-type product
+     rules, their error conditions, and field labels from Salesforce,
+     then stores them in the configured cache backend.
   2. process_product_error() — called per toast from the extension.
-     Reads rules from MongoDB (no Salesforce round-trip), matches by error
+     Reads rules from cache (no Salesforce round-trip), matches by error
      message, and returns explanations with fixes.
 """
 
 import re
-from datetime import datetime, timezone
 
 import requests
 
-import config
-from fetch import API_VERSION
-from authenticate import authenticate_jwt_bearer
-from explain import _humanize_field
-from db import get_product_rules
+from quopilot.salesforce.api import API_VERSION
+from quopilot.salesforce.auth import get_cached_auth
+from quopilot.rules.formula import _humanize_field
+from quopilot.storage import cache
 
 
 # ── Salesforce fetchers (used only during sync) ──
 
 def _sf_auth():
-    """Authenticate with Salesforce and return (access_token, instance_url)."""
-    return authenticate_jwt_bearer(
-        config.SF_CLIENT_ID,
-        config.SF_USERNAME,
-        config.SF_PRIVATE_KEY_FILE,
-        config.SF_LOGIN_URL,
-    )
+    """Return cached Salesforce credentials, refreshing if expired."""
+    return get_cached_auth()
 
 
 def _sf_headers(access_token):
@@ -117,14 +110,13 @@ def _collect_tested_objects(conditions):
 
 def sync_product_rules():
     """Fetch all product rules + conditions + field labels from Salesforce
-    and upsert them into the product_rules MongoDB collection.
+    and store them in the configured cache backend.
 
     Returns the number of rules synced.
     """
     access_token, instance_url = _sf_auth()
     rules = _fetch_all_product_rules(instance_url, access_token)
 
-    # Pre-fetch field labels for all tested objects across all rules
     all_conditions_by_rule = {}
     all_tested_objects = set()
 
@@ -137,13 +129,10 @@ def sync_product_rules():
     for obj_api in all_tested_objects:
         label_map.update(_fetch_field_labels(instance_url, access_token, obj_api))
 
-    # Upsert each rule with its conditions and field labels embedded
-    collection = get_product_rules()
-    now = datetime.now(timezone.utc)
-
+    docs = []
     for rule in rules:
         conditions = all_conditions_by_rule[rule["Id"]]
-        doc = {
+        docs.append({
             "rule_id": rule["Id"],
             "name": rule.get("Name", ""),
             "error_message": (rule.get("SBQQ__ErrorMessage__c") or "").strip(),
@@ -167,29 +156,13 @@ def sync_product_rules():
                 if c.get("SBQQ__TestedField__c", "") in label_map
                 for name in [c["SBQQ__TestedField__c"]]
             },
-            "synced_at": now,
-        }
-        collection.update_one(
-            {"rule_id": rule["Id"]},
-            {"$set": doc},
-            upsert=True,
-        )
+        })
 
-    # Remove rules that no longer exist in Salesforce
-    active_ids = {r["Id"] for r in rules}
-    collection.delete_many({"rule_id": {"$nin": list(active_ids)}})
-
-    return len(rules)
+    cache.store_product_rules(docs)
+    return len(docs)
 
 
-def ensure_indexes():
-    """Create MongoDB indexes for the product_rules collection."""
-    collection = get_product_rules()
-    collection.create_index("rule_id", unique=True)
-    collection.create_index("error_message")
-
-
-# ── Matching & explanation (reads from MongoDB only) ──
+# ── Matching & explanation (reads from cache only) ──
 
 _OPERATOR_MAP = {
     "equals": "is",
@@ -268,8 +241,8 @@ def _suggest_fixes(conditions, label_map=None):
 
 
 def process_product_error(payload):
-    """Match a product rule error toast against cached rules in MongoDB
-    and return an explanation with fixes.
+    """Match a product rule error toast against cached rules and return
+    an explanation with fixes.
 
     If the cache is empty (first request before any sync has run),
     performs a one-time sync from Salesforce to populate it.
@@ -284,12 +257,11 @@ def process_product_error(payload):
     if not error_message:
         return {"errors": []}
 
-    collection = get_product_rules()
-    rules = list(collection.find({}, {"_id": 0}))
+    rules = cache.load_product_rules()
 
     if not rules:
         sync_product_rules()
-        rules = list(collection.find({}, {"_id": 0}))
+        rules = cache.load_product_rules()
 
     matched = _match_rule(error_message, rules)
     if not matched:

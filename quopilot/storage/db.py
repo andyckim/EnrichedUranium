@@ -1,9 +1,7 @@
-"""
-MongoDB connection and collections.
-"""
+"""MongoDB connection and collections."""
 
 from pymongo import MongoClient
-import config
+from quopilot import config
 
 _client = None
 _db = None
@@ -31,3 +29,13 @@ def get_escalations():
 def get_product_rules():
     """Return the 'product_rules' collection for cached CPQ product rules."""
     return get_db()["product_rules"]
+
+
+def get_validation_rules():
+    """Return the 'validation_rules' collection for cached validation rules."""
+    return get_db()["validation_rules"]
+
+
+def get_field_metadata():
+    """Return the 'field_metadata' collection for cached Describe API results."""
+    return get_db()["field_metadata"]

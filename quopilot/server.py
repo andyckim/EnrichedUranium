@@ -1,9 +1,12 @@
+"""Flask application and API routes."""
+
 from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
-from preprocess import process_payload
-from product_rules import process_product_error, sync_product_rules, ensure_indexes
-from report import create_jira_ticket, get_user_escalations
-from auth import create_authorize_url, exchange_code, upsert_user
+
+from quopilot.rules.validation import process_payload, sync_validation_rules, sync_field_metadata
+from quopilot.rules.product import process_product_error, sync_product_rules
+from quopilot.jira import create_jira_ticket, get_user_escalations
+from quopilot.salesforce.oauth import create_authorize_url, exchange_code, upsert_user
 
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": "*", "methods": ["GET", "POST", "OPTIONS"], "allow_headers": ["Content-Type", "Authorization", "X-Salesforce-Id"]}})
@@ -16,7 +19,6 @@ def explain():
         return "", 204
 
     payload = request.get_json()
-    # print(payload)
     if not payload:
         return jsonify({"error": "Missing JSON payload"}), 400
 
@@ -34,7 +36,6 @@ def explain_product_error():
         return "", 204
 
     payload = request.get_json()
-    print(payload)
     if not payload:
         return jsonify({"error": "Missing JSON payload"}), 400
 
@@ -46,14 +47,30 @@ def explain_product_error():
 
 
 @app.route("/api/sync-product-rules", methods=["POST", "OPTIONS"])
-def sync_rules():
-    """Fetch all CPQ product rules from Salesforce and cache them in MongoDB."""
+def sync_product():
+    """Fetch all CPQ product rules from Salesforce and cache them."""
     if request.method == "OPTIONS":
         return "", 204
 
     try:
         count = sync_product_rules()
         return jsonify({"synced": count})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/sync-validation-rules", methods=["POST", "OPTIONS"])
+def sync_validation():
+    """Fetch validation rules and field metadata from Salesforce and cache them."""
+    if request.method == "OPTIONS":
+        return "", 204
+
+    object_type = request.args.get("objectType")
+
+    try:
+        rule_count = sync_validation_rules(object_type)
+        meta_count = sync_field_metadata(object_type)
+        return jsonify({"rules_synced": rule_count, "objects_synced": meta_count})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -143,7 +160,7 @@ def auth_me():
     if not sf_id:
         return jsonify({"error": "Not authenticated"}), 401
 
-    from db import get_users
+    from quopilot.storage.db import get_users
     user = get_users().find_one({"salesforce_id": sf_id}, {"_id": 0})
     if not user:
         return jsonify({"error": "User not found"}), 404
@@ -151,14 +168,3 @@ def auth_me():
     user["created_at"] = user["created_at"].isoformat()
     user["last_login"] = user["last_login"].isoformat()
     return jsonify(user)
-
-
-if __name__ == "__main__":
-    ensure_indexes()
-    print("Syncing product rules from Salesforce...")
-    try:
-        count = sync_product_rules()
-        print(f"Synced {count} product rule(s).")
-    except Exception as e:
-        print(f"Product rule sync failed (will retry on first request): {e}")
-    app.run(port=5001, debug=True)

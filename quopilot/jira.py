@@ -1,12 +1,12 @@
-"""
-Create a Jira ticket when a validation error is reported.
-"""
+"""Create and track Jira tickets for escalated validation errors."""
 
 import json
+import base64
 import requests
-import config
 from datetime import datetime, timezone
-from db import get_escalations
+
+from quopilot import config
+from quopilot.storage.db import get_escalations
 
 
 def _build_description(record_id, rule, all_fields):
@@ -69,6 +69,13 @@ def _build_description(record_id, rule, all_fields):
             ]},
         ],
     }
+
+
+def _basic_auth():
+    """Build a Base64-encoded Basic auth string from config credentials."""
+    email = config.JIRA_EMAIL
+    token = config.JIRA_API_TOKEN
+    return base64.b64encode(f"{email}:{token}".encode()).decode()
 
 
 def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
@@ -156,15 +163,4 @@ def get_user_escalations(salesforce_id):
         esc["created_at"] = esc["created_at"].isoformat()
         esc["status"] = get_jira_status(esc["jira_key"])
 
-    print(escalations)
-
     return escalations
-
-
-def _basic_auth():
-    """Build a Base64-encoded Basic auth string from config credentials."""
-    import base64
-
-    email = config.JIRA_EMAIL
-    token = config.JIRA_API_TOKEN
-    return base64.b64encode(f"{email}:{token}".encode()).decode()

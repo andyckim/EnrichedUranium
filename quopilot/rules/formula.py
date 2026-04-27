@@ -1,10 +1,11 @@
 """
-Evaluate Salesforce validation rules from a GitHub repository
-against a record and explain any failures.
+Salesforce validation rule formula engine.
+
+Tokenizes, parses, evaluates, and describes Salesforce formula expressions.
+Also fetches validation rule definitions from GitHub repos or the Tooling API.
 
 Usage:
-    python explain.py <record_json_file> <github_repo_url>
-    python explain.py - <github_repo_url>   # read record JSON from stdin
+    python -m quopilot.rules.formula <record_json_file> <github_repo_url>
 """
 
 import math
@@ -13,7 +14,7 @@ import sys
 import json
 import xml.etree.ElementTree as ET
 import requests
-import config
+from quopilot import config
 
 
 # ── Tokenizer ──
@@ -779,7 +780,7 @@ def fetch_validation_rules_tooling(instance_url, access_token, object_type):
     The Metadata field (which contains the formula) cannot be bulk-queried,
     so this does a list query first, then fetches each rule individually.
     """
-    from fetch import API_VERSION
+    from quopilot.salesforce.api import API_VERSION
 
     headers = {
         "Authorization": f"Bearer {access_token}",

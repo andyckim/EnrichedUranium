@@ -2,45 +2,22 @@
 Fetch a Salesforce record as JSON given a Lightning URL.
 
 Usage:
-    python fetch.py <lightning_url>
-
-Example:
-    python fetch.py "https://testtest-dev-ed.develop.lightning.force.com/lightning/r/Account/001bm00001j1WTFAA2/view"
-
-Config (config.py):
-    SF_CLIENT_ID       - Connected App consumer key
-    SF_USERNAME        - Salesforce username
-    SF_PRIVATE_KEY_FILE- Path to PEM private key file
-    SF_LOGIN_URL       - "https://login.salesforce.com" or "https://test.salesforce.com"
-    SF_INSTANCE_URL    - (optional) override instance URL
-    SF_ACCESS_TOKEN    - (optional) skip auth entirely with a pre-existing token
+    python -m quopilot.salesforce.api <lightning_url>
 """
 
 import re
 import sys
 import json
-import time
 import requests
-import jwt
-import config
-import authenticate
+
+from quopilot import config
+from quopilot.salesforce import auth
 
 API_VERSION = "v62.0"
 
 
 def parse_lightning_url(url: str) -> tuple[str, str, str]:
-    """Extract the org domain, object type, and record ID from a Lightning URL.
-
-    Args:
-        url: A Salesforce Lightning record URL like
-             https://testtest-dev-ed.develop.lightning.force.com/lightning/r/Account/001bm00001j1WTFAA2/view
-
-    Returns:
-        Tuple of (base_domain, object_type, record_id)
-
-    Raises:
-        ValueError: If the URL doesn't match the expected Lightning format.
-    """
+    """Extract the org domain, object type, and record ID from a Lightning URL."""
     pattern = r"https://([^/]+)\.lightning\.force\.com/lightning/r/(\w+)/(\w+)/view"
     match = re.match(pattern, url)
     if not match:
@@ -48,10 +25,7 @@ def parse_lightning_url(url: str) -> tuple[str, str, str]:
             f"URL does not match Lightning record format: {url}\n"
             f"Expected: https://{{domain}}.lightning.force.com/lightning/r/{{Object}}/{{RecordId}}/view"
         )
-    base_domain = match.group(1)
-    object_type = match.group(2)
-    record_id = match.group(3)
-    return base_domain, object_type, record_id
+    return match.group(1), match.group(2), match.group(3)
 
 
 def fetch_record(
@@ -61,22 +35,7 @@ def fetch_record(
     record_id: str,
     fields: list[str] | None = None,
 ) -> dict:
-    """Fetch a single record using the SObject Rows endpoint.
-
-    Args:
-        instance_url: The Salesforce instance URL.
-        access_token: A valid OAuth access token.
-        object_type: The SObject type (e.g. 'Account').
-        record_id: The 18-character record ID.
-        fields: Optional list of field API names to return.
-                If None, returns all accessible fields.
-
-    Returns:
-        The record as a dictionary.
-
-    Raises:
-        RuntimeError: If the API request fails.
-    """
+    """Fetch a single record using the SObject Rows endpoint."""
     url = (
         f"{instance_url}/services/data/{API_VERSION}"
         f"/sobjects/{object_type}/{record_id}"
@@ -110,37 +69,27 @@ def fetch_record(
     return resp.json()
 
 
-def main():
+if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print(f"Usage: python {sys.argv[0]} <lightning_url> [field1,field2,...]")
-        print(f"Example: python {sys.argv[0]} \"https://myorg.lightning.force.com/lightning/r/Account/001.../view\"")
+        print(f"Usage: python -m quopilot.salesforce.api <lightning_url> [field1,field2,...]")
         sys.exit(1)
 
     lightning_url = sys.argv[1]
     fields = sys.argv[2].split(",") if len(sys.argv) > 2 else None
 
-    # Parse the Lightning URL
     base_domain, object_type, record_id = parse_lightning_url(lightning_url)
     print(f"Object:    {object_type}")
     print(f"Record ID: {record_id}")
     print(f"Domain:    {base_domain}")
     print()
 
-    # Authenticate — use existing token if available, otherwise do JWT Bearer flow
-    access_token, instance_url = authenticate.authenticate(base_domain)
+    access_token, instance_url = auth.authenticate(base_domain)
 
-    # Fetch the record
     if fields:
         print(f"Fetching fields: {', '.join(fields)}")
     else:
         print("Fetching all accessible fields...")
 
     record = fetch_record(instance_url, access_token, object_type, record_id, fields)
-
-    # Output as formatted JSON
     print()
     print(json.dumps(record, indent=2, default=str))
-
-
-if __name__ == "__main__":
-    main()

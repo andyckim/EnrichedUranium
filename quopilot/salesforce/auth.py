@@ -1,11 +1,44 @@
-import config
-import re
+"""
+Salesforce authentication with in-memory token caching.
+
+Tokens are reused until they expire. The JWT Bearer flow issues tokens
+valid for ~2 hours; we refresh 5 minutes early to avoid mid-request expiry.
+"""
+
 import sys
-import json
 import time
-import requests
+
 import jwt
-import config
+import requests
+
+from quopilot import config
+
+_cached_token = None
+_cached_instance_url = None
+_token_expires_at = 0
+
+_REFRESH_MARGIN = 300
+
+
+def get_cached_auth():
+    """Return a cached (access_token, instance_url), refreshing if needed."""
+    global _cached_token, _cached_instance_url, _token_expires_at
+
+    if _cached_token and time.time() < _token_expires_at:
+        return _cached_token, _cached_instance_url
+
+    access_token, instance_url = authenticate_jwt_bearer(
+        config.SF_CLIENT_ID,
+        config.SF_USERNAME,
+        config.SF_PRIVATE_KEY_FILE,
+        config.SF_LOGIN_URL,
+    )
+
+    _cached_token = access_token
+    _cached_instance_url = instance_url
+    _token_expires_at = time.time() + 7200 - _REFRESH_MARGIN
+
+    return _cached_token, _cached_instance_url
 
 
 def authenticate(base_domain):
@@ -18,18 +51,12 @@ def authenticate(base_domain):
             print("  SF_CLIENT_ID, SF_USERNAME, SF_PRIVATE_KEY_FILE")
             sys.exit(1)
 
-        print("Authenticating via JWT Bearer flow...")
+        access_token, instance_url = get_cached_auth()
+    else:
+        instance_url = config.SF_INSTANCE_URL
 
-        access_token, jwt_instance_url = authenticate_jwt_bearer(
-            config.SF_CLIENT_ID,
-            config.SF_USERNAME,
-            config.SF_PRIVATE_KEY_FILE,
-            config.SF_LOGIN_URL,
-        )
-        instance_url = config.SF_INSTANCE_URL or jwt_instance_url
-        print("Authenticated successfully.")
-        print()
-    return access_token, jwt_instance_url
+    return access_token, instance_url
+
 
 def authenticate_jwt_bearer(
     client_id: str,
@@ -67,10 +94,7 @@ def authenticate_jwt_bearer(
     data = resp.json()
     return data["access_token"], data["instance_url"]
 
-def get_instance_url(base_domain: str) -> str:
-    """Convert a Lightning domain prefix to the REST API instance URL.
 
-    The Lightning URL uses *.lightning.force.com but the REST API
-    uses *.my.salesforce.com.
-    """
+def get_instance_url(base_domain: str) -> str:
+    """Convert a Lightning domain prefix to the REST API instance URL."""
     return f"https://{base_domain}.my.salesforce.com"

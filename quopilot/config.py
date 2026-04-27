@@ -2,9 +2,10 @@
 
 import os
 import sys
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
 def _require(name):
@@ -47,6 +48,14 @@ JIRA_ISSUE_TYPE = _optional("JIRA_ISSUE_TYPE", "Bug")
 # ── MongoDB ──
 MONGO_URI = _optional("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB_NAME = _optional("MONGO_DB_NAME", "quopilot")
+
+# ── Cache ──
+CACHE_BACKEND = _optional("CACHE_BACKEND", "memory")
+CACHE_TTL = _optional("CACHE_TTL", "3600")
+
+# ── Sync ──
+_raw_object_types = _optional("SYNC_OBJECT_TYPES", "Account")
+SYNC_OBJECT_TYPES = [t.strip() for t in _raw_object_types.split(",") if t.strip()]
 
 # ── Salesforce OAuth (end-user login) ──
 SF_OAUTH_CLIENT_ID = _optional("SF_OAUTH_CLIENT_ID") or SF_CLIENT_ID
