@@ -5,15 +5,80 @@ Create a Jira ticket when a validation error is reported.
 import json
 import requests
 import config
+from datetime import datetime, timezone
+from db import get_escalations
 
 
-def create_jira_ticket(record_id, rule, all_fields):
-    """Create a Jira ticket for a reported validation error.
+def _build_description(record_id, rule, all_fields):
+    """Build an Atlassian Document Format description."""
+    table_rows = []
+    for f in all_fields:
+        label = f.get("label")
+        if not label:
+            continue
+        value = f.get("value")
+        table_rows.append({
+            "type": "tableRow",
+            "content": [
+                {"type": "tableCell", "content": [
+                    {"type": "paragraph", "content": [
+                        {"type": "text", "text": label}
+                    ]}
+                ]},
+                {"type": "tableCell", "content": [
+                    {"type": "paragraph", "content": [
+                        {"type": "text", "text": str(value) if value is not None else ""}
+                    ]}
+                ]},
+            ],
+        })
+
+    table_header = {
+        "type": "tableRow",
+        "content": [
+            {"type": "tableHeader", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Field", "marks": [{"type": "strong"}]}
+                ]}
+            ]},
+            {"type": "tableHeader", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Value", "marks": [{"type": "strong"}]}
+                ]}
+            ]},
+        ],
+    }
+
+    return {
+        "version": 1,
+        "type": "doc",
+        "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Validation Rule: ", "marks": [{"type": "strong"}]},
+                {"type": "text", "text": rule or ""},
+            ]},
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Record ID: ", "marks": [{"type": "strong"}]},
+                {"type": "text", "text": record_id or ""},
+            ]},
+            {"type": "expand", "attrs": {"title": "Field Values at Time of Error"}, "content": [
+                {"type": "table", "attrs": {"layout": "default"}, "content": [
+                    table_header,
+                    *table_rows,
+                ]},
+            ]},
+        ],
+    }
+
+
+def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
+    """Create a Jira ticket and store the escalation in MongoDB.
 
     Args:
         record_id: The Salesforce record ID that failed validation.
         rule: The validation rule name that triggered.
         all_fields: List of field dicts from the browser extension payload.
+        salesforce_id: The Salesforce user ID of the person reporting.
 
     Returns:
         Dict with 'key' (Jira issue key) and 'url' (browse link).
@@ -21,29 +86,17 @@ def create_jira_ticket(record_id, rule, all_fields):
     base_url = config.JIRA_BASE_URL.rstrip("/")
     project_key = config.JIRA_PROJECT_KEY
 
-    fields_table = "\n".join(
-        f"| {f.get('label', '')} | {f.get('value', '')} |"
-        for f in all_fields
-        if f.get("label")
-    )
-    description = (
-        f"*Validation Rule:* {rule}\n"
-        f"*Record ID:* {record_id}\n\n"
-        f"h3. Field Values at Time of Error\n"
-        f"|| Field || Value ||\n{fields_table}"
-    )
-
     payload = {
         "fields": {
             "project": {"key": project_key},
             "summary": f"Validation error: {rule} on {record_id}",
-            "description": description,
+            "description": _build_description(record_id, rule, all_fields),
             "issuetype": {"name": getattr(config, "JIRA_ISSUE_TYPE", "Bug")},
         }
     }
 
     resp = requests.post(
-        f"{base_url}/rest/api/2/issue",
+        f"{base_url}/rest/api/3/issue",
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Basic {_basic_auth()}",
@@ -56,10 +109,56 @@ def create_jira_ticket(record_id, rule, all_fields):
         raise RuntimeError(f"Jira API error ({resp.status_code}): {resp.text}")
 
     data = resp.json()
+    jira_key = data["key"]
+    jira_url = f"{base_url}/browse/{jira_key}"
+
+    get_escalations().insert_one({
+        "salesforce_id": salesforce_id,
+        "record_id": record_id,
+        "rule": rule,
+        "jira_key": jira_key,
+        "jira_url": jira_url,
+        "created_at": datetime.now(timezone.utc),
+    })
+
     return {
-        "key": data["key"],
-        "url": f"{base_url}/browse/{data['key']}",
+        "key": jira_key,
+        "url": jira_url,
     }
+
+
+def get_jira_status(jira_key):
+    """Fetch the current status of a Jira issue."""
+    base_url = config.JIRA_BASE_URL.rstrip("/")
+    resp = requests.get(
+        f"{base_url}/rest/api/3/issue/{jira_key}?fields=status",
+        headers={
+            "Authorization": f"Basic {_basic_auth()}",
+            "Accept": "application/json",
+        },
+        timeout=15,
+    )
+    if resp.status_code != 200:
+        return "Unknown"
+    return resp.json().get("fields", {}).get("status", {}).get("name", "Unknown")
+
+
+def get_user_escalations(salesforce_id):
+    """Return all escalations for a user, enriched with current Jira status."""
+    escalations = list(
+        get_escalations()
+        .find({"salesforce_id": salesforce_id})
+        .sort("created_at", -1)
+    )
+
+    for esc in escalations:
+        esc["_id"] = str(esc["_id"])
+        esc["created_at"] = esc["created_at"].isoformat()
+        esc["status"] = get_jira_status(esc["jira_key"])
+
+    print(escalations)
+
+    return escalations
 
 
 def _basic_auth():

@@ -25,6 +25,7 @@ class Token:
 
 
 def tokenize(formula):
+    """Lex a Salesforce formula string into a list of Token objects."""
     tokens = []
     i = 0
     while i < len(formula):
@@ -232,12 +233,14 @@ class Parser:
 
 
 def parse_formula(formula):
+    """Parse a Salesforce formula string into an AST."""
     return Parser(tokenize(formula)).parse()
 
 
 # ── Evaluator ──
 
 def evaluate(node, record, is_new=True):
+    """Recursively evaluate an AST node against a Salesforce record dict."""
     if isinstance(node, Literal):
         return node.value
     if isinstance(node, FieldRef):
@@ -487,6 +490,7 @@ def evaluate(node, record, is_new=True):
 # ── AST helpers ──
 
 def extract_fields(node):
+    """Return the set of all field API names referenced in the AST."""
     if isinstance(node, FieldRef):
         return {node.name}
     if isinstance(node, Literal):
@@ -504,6 +508,7 @@ def extract_fields(node):
 
 
 def flatten_and(node):
+    """Flatten nested AND/&& chains into a list of individual conditions."""
     if isinstance(node, BinOp) and node.op == '&&':
         return flatten_and(node.left) + flatten_and(node.right)
     if isinstance(node, FuncCall) and node.name == 'AND':
@@ -706,6 +711,7 @@ def describe_rule(formula_str, label_map=None):
 # ── GitHub fetching ──
 
 def parse_github_url(url):
+    """Extract owner, repo, branch, and path from a GitHub URL."""
     url = url.rstrip('/')
     if url.endswith('.git'):
         url = url[:-4]
@@ -716,6 +722,7 @@ def parse_github_url(url):
 
 
 def fetch_validation_rules(github_repo_url, object_type, github_token=None):
+    """Fetch active validation rules from a GitHub repo's metadata XML files."""
     owner, repo, branch, path = parse_github_url(github_repo_url)
 
     if path and path.rstrip('/').endswith('validationRules'):

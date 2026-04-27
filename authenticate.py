@@ -9,7 +9,7 @@ import config
 
 
 def authenticate(base_domain):
-    # Authenticate — use existing token if available, otherwise do JWT Bearer flow
+    """Authenticate with Salesforce using a cached token or JWT Bearer flow."""
     access_token = config.SF_ACCESS_TOKEN
 
     if not access_token:
