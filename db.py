@@ -26,3 +26,8 @@ def get_users():
 def get_escalations():
     """Return the 'escalations' collection for storing reported Jira tickets."""
     return get_db()["escalations"]
+
+
+def get_product_rules():
+    """Return the 'product_rules' collection for cached CPQ product rules."""
+    return get_db()["product_rules"]

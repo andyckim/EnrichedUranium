@@ -1,6 +1,7 @@
 from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
 from preprocess import process_payload
+from product_rules import process_product_error, sync_product_rules, ensure_indexes
 from report import create_jira_ticket, get_user_escalations
 from auth import create_authorize_url, exchange_code, upsert_user
 
@@ -22,6 +23,37 @@ def explain():
     try:
         result = process_payload(payload)
         return jsonify(result)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/explain-product-error", methods=["POST", "OPTIONS"])
+def explain_product_error():
+    """Match a CPQ product rule toast to its rule and return an explanation."""
+    if request.method == "OPTIONS":
+        return "", 204
+
+    payload = request.get_json()
+    print(payload)
+    if not payload:
+        return jsonify({"error": "Missing JSON payload"}), 400
+
+    try:
+        result = process_product_error(payload)
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/sync-product-rules", methods=["POST", "OPTIONS"])
+def sync_rules():
+    """Fetch all CPQ product rules from Salesforce and cache them in MongoDB."""
+    if request.method == "OPTIONS":
+        return "", 204
+
+    try:
+        count = sync_product_rules()
+        return jsonify({"synced": count})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -122,4 +154,5 @@ def auth_me():
 
 
 if __name__ == "__main__":
+    ensure_indexes()
     app.run(port=5001, debug=True)
