@@ -155,4 +155,10 @@ def auth_me():
 
 if __name__ == "__main__":
     ensure_indexes()
+    print("Syncing product rules from Salesforce...")
+    try:
+        count = sync_product_rules()
+        print(f"Synced {count} product rule(s).")
+    except Exception as e:
+        print(f"Product rule sync failed (will retry on first request): {e}")
     app.run(port=5001, debug=True)

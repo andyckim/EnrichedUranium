@@ -271,6 +271,9 @@ def process_product_error(payload):
     """Match a product rule error toast against cached rules in MongoDB
     and return an explanation with fixes.
 
+    If the cache is empty (first request before any sync has run),
+    performs a one-time sync from Salesforce to populate it.
+
     Args:
         payload: Dict with 'errorMessage' (toast text) and optional context.
 
@@ -281,10 +284,12 @@ def process_product_error(payload):
     if not error_message:
         return {"errors": []}
 
-    rules = list(get_product_rules().find({}, {"_id": 0}))
+    collection = get_product_rules()
+    rules = list(collection.find({}, {"_id": 0}))
 
     if not rules:
-        return {"errors": [], "warning": "No product rules cached. Call /api/sync-product-rules first."}
+        sync_product_rules()
+        rules = list(collection.find({}, {"_id": 0}))
 
     matched = _match_rule(error_message, rules)
     if not matched:
