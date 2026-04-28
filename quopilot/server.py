@@ -1,5 +1,7 @@
 """Flask application and API routes."""
 
+import logging
+
 from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
 
@@ -8,8 +10,26 @@ from quopilot.rules.product import process_product_error, sync_product_rules
 from quopilot.jira import create_jira_ticket, get_user_escalations
 from quopilot.salesforce.oauth import create_authorize_url, exchange_code, upsert_user
 
+log = logging.getLogger("quopilot.server")
+
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": "*", "methods": ["GET", "POST", "OPTIONS"], "allow_headers": ["Content-Type", "Authorization", "X-Salesforce-Id"]}})
+
+
+def _resolve_org_id():
+    """Look up the caller's organization_id from the X-Salesforce-Id header."""
+    sf_id = request.headers.get("X-Salesforce-Id")
+    if not sf_id:
+        log.debug("No X-Salesforce-Id header — using global namespace")
+        return None
+    from quopilot.storage.db import get_users
+    user = get_users().find_one({"salesforce_id": sf_id}, {"organization_id": 1})
+    org_id = user.get("organization_id") if user else None
+    if org_id:
+        log.debug("Resolved org_id=%s from sf_id=%s", org_id, sf_id)
+    else:
+        log.warning("Could not resolve org_id for sf_id=%s (user not found)", sf_id)
+    return org_id
 
 
 @app.route("/api/explain", methods=["POST", "OPTIONS"])
@@ -20,12 +40,21 @@ def explain():
 
     payload = request.get_json()
     if not payload:
+        log.warning("POST /api/explain — empty payload")
         return jsonify({"error": "Missing JSON payload"}), 400
 
+    object_type = payload.get("objectType", "unknown")
+    record_id = payload.get("recordId", "unknown")
+    log.info("POST /api/explain — objectType=%s recordId=%s", object_type, record_id)
+
     try:
-        result = process_payload(payload)
+        org_id = _resolve_org_id()
+        result = process_payload(payload, org_id=org_id)
+        error_count = len(result.get("errors", [])) if isinstance(result, dict) else 0
+        log.info("POST /api/explain — returned %d error(s)", error_count)
         return jsonify(result)
     except Exception as e:
+        log.exception("POST /api/explain — failed")
         return jsonify({"error": str(e)}), 500
 
 
@@ -37,12 +66,20 @@ def explain_product_error():
 
     payload = request.get_json()
     if not payload:
+        log.warning("POST /api/explain-product-error — empty payload")
         return jsonify({"error": "Missing JSON payload"}), 400
 
+    error_msg = (payload.get("errorMessage") or "")[:80]
+    log.info("POST /api/explain-product-error — errorMessage='%s'", error_msg)
+
     try:
-        result = process_product_error(payload)
+        org_id = _resolve_org_id()
+        result = process_product_error(payload, org_id=org_id)
+        error_count = len(result.get("errors", []))
+        log.info("POST /api/explain-product-error — matched %d rule(s)", error_count)
         return jsonify(result)
     except Exception as e:
+        log.exception("POST /api/explain-product-error — failed")
         return jsonify({"error": str(e)}), 500
 
 
@@ -52,10 +89,15 @@ def sync_product():
     if request.method == "OPTIONS":
         return "", 204
 
+    log.info("POST /api/sync-product-rules — triggered")
+
     try:
-        count = sync_product_rules()
+        org_id = _resolve_org_id()
+        count = sync_product_rules(org_id=org_id)
+        log.info("POST /api/sync-product-rules — synced %d rule(s) (org=%s)", count, org_id or "global")
         return jsonify({"synced": count})
     except Exception as e:
+        log.exception("POST /api/sync-product-rules — failed")
         return jsonify({"error": str(e)}), 500
 
 
@@ -66,12 +108,16 @@ def sync_validation():
         return "", 204
 
     object_type = request.args.get("objectType")
+    log.info("POST /api/sync-validation-rules — objectType=%s", object_type or "all cached")
 
     try:
-        rule_count = sync_validation_rules(object_type)
-        meta_count = sync_field_metadata(object_type)
+        org_id = _resolve_org_id()
+        rule_count = sync_validation_rules(object_type, org_id=org_id)
+        meta_count = sync_field_metadata(object_type, org_id=org_id)
+        log.info("POST /api/sync-validation-rules — synced %d rule(s), %d object(s) (org=%s)", rule_count, meta_count, org_id or "global")
         return jsonify({"rules_synced": rule_count, "objects_synced": meta_count})
     except Exception as e:
+        log.exception("POST /api/sync-validation-rules — failed")
         return jsonify({"error": str(e)}), 500
 
 
@@ -83,7 +129,12 @@ def report_error():
 
     payload = request.get_json()
     if not payload:
+        log.warning("POST /api/report-error — empty payload")
         return jsonify({"error": "Missing JSON payload"}), 400
+
+    rule = payload.get("rule", "unknown")
+    record_id = payload.get("recordId", "unknown")
+    log.info("POST /api/report-error — rule='%s' recordId=%s", rule, record_id)
 
     try:
         result = create_jira_ticket(
@@ -92,8 +143,10 @@ def report_error():
             all_fields=payload.get("allFields", []),
             salesforce_id=payload.get("salesforce_id"),
         )
+        log.info("POST /api/report-error — created Jira ticket %s", result.get("key"))
         return jsonify(result)
     except Exception as e:
+        log.exception("POST /api/report-error — failed")
         return jsonify({"error": str(e)}), 500
 
 
@@ -105,18 +158,24 @@ def escalations():
 
     sf_id = request.args.get("salesforce_id")
     if not sf_id:
+        log.warning("GET /api/escalations — missing salesforce_id")
         return jsonify({"error": "Missing salesforce_id"}), 400
+
+    log.info("GET /api/escalations — salesforce_id=%s", sf_id)
 
     try:
         result = get_user_escalations(sf_id)
+        log.info("GET /api/escalations — returned %d escalation(s)", len(result))
         return jsonify(result)
     except Exception as e:
+        log.exception("GET /api/escalations — failed")
         return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/auth/login", methods=["GET"])
 def auth_login():
     """Redirect the user to the Salesforce OAuth authorization page."""
+    log.info("GET /api/auth/login — initiating OAuth flow")
     url, _ = create_authorize_url()
     return redirect(url)
 
@@ -127,11 +186,16 @@ def auth_callback():
     code = request.args.get("code")
     state = request.args.get("state")
     if not code:
+        log.warning("GET /api/auth/callback — missing authorization code")
         return jsonify({"error": "Missing authorization code"}), 400
+
+    log.info("GET /api/auth/callback — exchanging code (state=%s)", state)
 
     try:
         result = exchange_code(code, state)
         user = upsert_user(result["user"])
+        log.info("GET /api/auth/callback — authenticated user %s (org=%s)",
+                 user.get("username"), user.get("organization_id"))
 
         return f"""
         <html><body><script>
@@ -147,6 +211,7 @@ def auth_callback():
         </script><p>Logged in. You can close this window.</p></body></html>
         """
     except Exception as e:
+        log.exception("GET /api/auth/callback — failed")
         return jsonify({"error": str(e)}), 500
 
 
@@ -158,11 +223,15 @@ def auth_me():
 
     sf_id = request.headers.get("X-Salesforce-Id")
     if not sf_id:
+        log.debug("GET /api/auth/me — no X-Salesforce-Id header")
         return jsonify({"error": "Not authenticated"}), 401
+
+    log.info("GET /api/auth/me — sf_id=%s", sf_id)
 
     from quopilot.storage.db import get_users
     user = get_users().find_one({"salesforce_id": sf_id}, {"_id": 0})
     if not user:
+        log.warning("GET /api/auth/me — user not found for sf_id=%s", sf_id)
         return jsonify({"error": "User not found"}), 404
 
     user["created_at"] = user["created_at"].isoformat()

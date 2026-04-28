@@ -12,21 +12,24 @@ Two-phase design:
      message, and returns explanations with fixes.
 """
 
+import logging
 import re
 
 import requests
 
 from quopilot.salesforce.api import API_VERSION
-from quopilot.salesforce.auth import get_cached_auth
+from quopilot.salesforce.auth import get_cached_auth, get_org_auth
 from quopilot.rules.formula import _humanize_field
 from quopilot.storage import cache
+
+log = logging.getLogger("quopilot.rules.product")
 
 
 # ── Salesforce fetchers (used only during sync) ──
 
-def _sf_auth():
+def _sf_auth(org_id=None):
     """Return cached Salesforce credentials, refreshing if expired."""
-    return get_cached_auth()
+    return get_org_auth(org_id)
 
 
 def _sf_headers(access_token):
@@ -50,12 +53,16 @@ def _fetch_all_product_rules(instance_url, access_token):
         "WHERE SBQQ__Active__c = true AND SBQQ__Type__c = 'Validation'"
     )
     url = f"{instance_url}/services/data/{API_VERSION}/query/"
+    log.debug("Fetching product rules from %s", instance_url)
     resp = requests.get(
         url, headers=_sf_headers(access_token), params={"q": query}, timeout=30
     )
     if resp.status_code != 200:
+        log.error("Product rule query failed (%d): %s", resp.status_code, resp.text)
         raise RuntimeError(f"Product rule query failed ({resp.status_code}): {resp.text}")
-    return resp.json().get("records", [])
+    records = resp.json().get("records", [])
+    log.debug("Fetched %d product rule(s)", len(records))
+    return records
 
 
 def _fetch_error_conditions(instance_url, access_token, rule_id):
@@ -72,17 +79,24 @@ def _fetch_error_conditions(instance_url, access_token, rule_id):
         url, headers=_sf_headers(access_token), params={"q": query}, timeout=30
     )
     if resp.status_code != 200:
+        log.error("Error condition query failed for rule %s (%d): %s", rule_id, resp.status_code, resp.text)
         raise RuntimeError(f"Error condition query failed ({resp.status_code}): {resp.text}")
-    return resp.json().get("records", [])
+    records = resp.json().get("records", [])
+    log.debug("Fetched %d error condition(s) for rule %s", len(records), rule_id)
+    return records
 
 
 def _fetch_field_labels(instance_url, access_token, object_type):
     """Fetch api_name -> label map for an object via the Describe API."""
     url = f"{instance_url}/services/data/{API_VERSION}/sobjects/{object_type}/describe"
+    log.debug("Fetching field labels for %s", object_type)
     resp = requests.get(url, headers=_sf_headers(access_token), timeout=30)
     if resp.status_code != 200:
+        log.warning("Describe failed for %s (%d) — skipping field labels", object_type, resp.status_code)
         return {}
-    return {f["name"]: f["label"] for f in resp.json().get("fields", [])}
+    labels = {f["name"]: f["label"] for f in resp.json().get("fields", [])}
+    log.debug("Fetched %d field label(s) for %s", len(labels), object_type)
+    return labels
 
 
 _TESTED_OBJECT_TO_API = {
@@ -108,13 +122,14 @@ def _collect_tested_objects(conditions):
 
 # ── Sync ──
 
-def sync_product_rules():
+def sync_product_rules(org_id=None):
     """Fetch all product rules + conditions + field labels from Salesforce
     and store them in the configured cache backend.
 
     Returns the number of rules synced.
     """
-    access_token, instance_url = _sf_auth()
+    log.info("Starting product rule sync (org=%s)", org_id or "global")
+    access_token, instance_url = _sf_auth(org_id)
     rules = _fetch_all_product_rules(instance_url, access_token)
 
     all_conditions_by_rule = {}
@@ -125,6 +140,7 @@ def sync_product_rules():
         all_conditions_by_rule[rule["Id"]] = conditions
         all_tested_objects |= _collect_tested_objects(conditions)
 
+    log.debug("Fetching field labels for %d tested object(s): %s", len(all_tested_objects), all_tested_objects)
     label_map = {}
     for obj_api in all_tested_objects:
         label_map.update(_fetch_field_labels(instance_url, access_token, obj_api))
@@ -158,7 +174,8 @@ def sync_product_rules():
             },
         })
 
-    cache.store_product_rules(docs)
+    cache.store_product_rules(docs, org_id=org_id)
+    log.info("Product rule sync complete: %d rule(s) cached (org=%s)", len(docs), org_id or "global")
     return len(docs)
 
 
@@ -240,7 +257,7 @@ def _suggest_fixes(conditions, label_map=None):
     return suggestions
 
 
-def process_product_error(payload):
+def process_product_error(payload, org_id=None):
     """Match a product rule error toast against cached rules and return
     an explanation with fixes.
 
@@ -249,23 +266,32 @@ def process_product_error(payload):
 
     Args:
         payload: Dict with 'errorMessage' (toast text) and optional context.
+        org_id: Salesforce organization ID for tenant isolation.
 
     Returns:
         Dict with 'errors' list, each containing rule info, explanation, and fixes.
     """
     error_message = (payload.get("errorMessage") or "").strip()
     if not error_message:
+        log.debug("Empty errorMessage in payload — returning no errors")
         return {"errors": []}
 
-    rules = cache.load_product_rules()
+    log.info("Processing product error: '%s' (org=%s)", error_message[:80], org_id or "global")
+
+    rules = cache.load_product_rules(org_id=org_id)
 
     if not rules:
-        sync_product_rules()
-        rules = cache.load_product_rules()
+        log.info("Product rule cache empty — triggering lazy sync (org=%s)", org_id or "global")
+        sync_product_rules(org_id=org_id)
+        rules = cache.load_product_rules(org_id=org_id)
 
+    log.debug("Matching error against %d cached product rule(s)", len(rules))
     matched = _match_rule(error_message, rules)
     if not matched:
+        log.info("No matching product rule found for: '%s'", error_message[:80])
         return {"errors": []}
+
+    log.info("Matched product rule: '%s' (rule_id=%s)", matched.get("name"), matched.get("rule_id"))
 
     conditions = matched.get("conditions", [])
     conditions_met = matched.get("conditions_met", "All")

@@ -11,11 +11,13 @@ Two-phase design (same pattern as product.py):
      against the record, and returns explanations with fixes.
 """
 
+import logging
+
 import requests
 
 from quopilot import config
 from quopilot.salesforce.api import API_VERSION
-from quopilot.salesforce.auth import get_cached_auth
+from quopilot.salesforce.auth import get_cached_auth, get_org_auth
 from quopilot.storage import cache
 from quopilot.rules.formula import (
     explain_validation_errors,
@@ -23,6 +25,8 @@ from quopilot.rules.formula import (
     fetch_validation_rules,
     fetch_validation_rules_tooling,
 )
+
+log = logging.getLogger("quopilot.rules.validation")
 
 
 # ── Salesforce fetchers (used only during sync) ──
@@ -34,19 +38,22 @@ def _fetch_label_map(instance_url, access_token, object_type):
         "Authorization": f"Bearer {access_token}",
         "Accept": "application/json",
     }
+    log.debug("Fetching field metadata for %s from %s", object_type, instance_url)
     resp = requests.get(url, headers=headers, timeout=30)
     if resp.status_code != 200:
+        log.error("Describe failed for %s (%d): %s", object_type, resp.status_code, resp.text)
         raise RuntimeError(f"Describe failed ({resp.status_code}): {resp.text}")
 
     label_map = {}
     for field in resp.json()["fields"]:
         label_map[field["label"]] = field["name"]
+    log.debug("Fetched %d field(s) for %s", len(label_map), object_type)
     return label_map
 
 
 # ── Sync ──
 
-def sync_validation_rules(object_type=None):
+def sync_validation_rules(object_type=None, org_id=None):
     """Fetch validation rules from Salesforce and store in the cache.
 
     If object_type is provided, syncs only that object. Otherwise syncs
@@ -54,29 +61,35 @@ def sync_validation_rules(object_type=None):
 
     Returns the number of rules synced.
     """
-    access_token, instance_url = get_cached_auth()
+    access_token, instance_url = get_org_auth(org_id)
 
-    object_types = [object_type] if object_type else cache.get_cached_object_types()
+    object_types = [object_type] if object_type else cache.get_cached_object_types(org_id=org_id)
     if not object_types:
+        log.debug("No object types to sync validation rules for (org=%s)", org_id or "global")
         return 0
+
+    log.info("Starting validation rule sync for %s (org=%s)", object_types, org_id or "global")
 
     total = 0
     source = getattr(config, "VALIDATION_RULE_SOURCE", "tooling")
 
     for obj in object_types:
         if source == "github":
+            log.debug("Fetching validation rules for %s from GitHub", obj)
             github_token = getattr(config, "GITHUB_TOKEN", None)
             rules = fetch_validation_rules(config.GITHUB_REPO_URL, obj, github_token)
         else:
+            log.debug("Fetching validation rules for %s from Tooling API", obj)
             rules = fetch_validation_rules_tooling(instance_url, access_token, obj)
 
-        cache.store_validation_rules(obj, rules)
+        cache.store_validation_rules(obj, rules, org_id=org_id)
+        log.info("Synced %d validation rule(s) for %s (org=%s)", len(rules), obj, org_id or "global")
         total += len(rules)
 
     return total
 
 
-def sync_field_metadata(object_type=None):
+def sync_field_metadata(object_type=None, org_id=None):
     """Fetch field metadata (label -> API name) from the Describe API and cache it.
 
     If object_type is provided, syncs only that object. Otherwise syncs
@@ -84,42 +97,52 @@ def sync_field_metadata(object_type=None):
 
     Returns the number of object types synced.
     """
-    access_token, instance_url = get_cached_auth()
+    access_token, instance_url = get_org_auth(org_id)
 
-    object_types = [object_type] if object_type else cache.get_cached_object_types()
+    object_types = [object_type] if object_type else cache.get_cached_object_types(org_id=org_id)
     if not object_types:
+        log.debug("No object types to sync field metadata for (org=%s)", org_id or "global")
         return 0
+
+    log.info("Starting field metadata sync for %s (org=%s)", object_types, org_id or "global")
 
     for obj in object_types:
         label_map = _fetch_label_map(instance_url, access_token, obj)
-        cache.store_field_metadata(obj, label_map)
+        cache.store_field_metadata(obj, label_map, org_id=org_id)
+        log.info("Synced %d field(s) for %s (org=%s)", len(label_map), obj, org_id or "global")
 
     return len(object_types)
 
 
 # ── Cached lookups ──
 
-def _get_cached_rules(object_type):
+def _get_cached_rules(object_type, org_id=None):
     """Load validation rules for an object type from the cache.
 
     If no rules are cached for this object type, syncs from Salesforce first.
     """
-    rules = cache.load_validation_rules(object_type)
+    rules = cache.load_validation_rules(object_type, org_id=org_id)
     if not rules:
-        sync_validation_rules(object_type)
-        rules = cache.load_validation_rules(object_type)
+        log.info("Validation rule cache miss for %s — triggering lazy sync (org=%s)", object_type, org_id or "global")
+        sync_validation_rules(object_type, org_id=org_id)
+        rules = cache.load_validation_rules(object_type, org_id=org_id)
+    else:
+        log.debug("Validation rule cache hit for %s: %d rule(s) (org=%s)", object_type, len(rules), org_id or "global")
     return rules
 
 
-def _get_cached_label_map(object_type):
+def _get_cached_label_map(object_type, org_id=None):
     """Load field metadata for an object type from the cache.
 
     If no metadata is cached for this object type, syncs from Salesforce first.
     """
-    label_map = cache.load_field_metadata(object_type)
+    label_map = cache.load_field_metadata(object_type, org_id=org_id)
     if not label_map:
-        sync_field_metadata(object_type)
-        label_map = cache.load_field_metadata(object_type)
+        log.info("Field metadata cache miss for %s — triggering lazy sync (org=%s)", object_type, org_id or "global")
+        sync_field_metadata(object_type, org_id=org_id)
+        label_map = cache.load_field_metadata(object_type, org_id=org_id)
+    else:
+        log.debug("Field metadata cache hit for %s: %d field(s) (org=%s)", object_type, len(label_map), org_id or "global")
     return label_map
 
 
@@ -155,7 +178,7 @@ def update_record_with_error(record, highlighted_fields):
     return record
 
 
-def process_payload(payload):
+def process_payload(payload, org_id=None):
     """Take a content.js validation-error payload, convert it to a
     Salesforce record, and return the validation error explanation.
 
@@ -166,9 +189,16 @@ def process_payload(payload):
     """
     object_type = payload.get("objectType")
     if not object_type:
+        log.warning("Payload missing objectType")
         return "Error: payload is missing objectType."
 
-    label_map = _get_cached_label_map(object_type)
+    record_id = payload.get("recordId")
+    field_count = len(payload.get("allFields", []))
+    is_new = record_id is None
+    log.info("Processing validation error: objectType=%s recordId=%s fields=%d isNew=%s (org=%s)",
+             object_type, record_id, field_count, is_new, org_id or "global")
+
+    label_map = _get_cached_label_map(object_type, org_id=org_id)
     record = payload_to_record(payload)
 
     for label, api_name in label_map.items():
@@ -177,13 +207,14 @@ def process_payload(payload):
 
     highlighted_fields = payload.get("highlightedFields")
     if highlighted_fields:
+        log.debug("Applying %d highlighted field override(s)", len(highlighted_fields))
         record = update_record_with_error(record, highlighted_fields)
 
     api_to_label = {v: k for k, v in label_map.items()}
-    is_new = payload.get("recordId") is None
 
-    rules = _get_cached_rules(object_type)
+    rules = _get_cached_rules(object_type, org_id=org_id)
 
+    log.debug("Evaluating %d validation rule(s) against record", len(rules))
     errors = get_validation_error_details(record, rules, is_new=is_new, label_map=api_to_label)
 
     for error in errors:
@@ -191,6 +222,8 @@ def process_payload(payload):
             field['label'] = api_to_label.get(field['api_name'], field['api_name'])
 
     explanation = explain_validation_errors(record, rules, is_new=is_new, label_map=api_to_label)
+
+    log.info("Validation analysis complete: %d triggered rule(s) for %s/%s", len(errors), object_type, record_id)
 
     return {
         'explanation': explanation,

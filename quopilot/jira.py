@@ -2,11 +2,14 @@
 
 import json
 import base64
+import logging
 import requests
 from datetime import datetime, timezone
 
 from quopilot import config
 from quopilot.storage.db import get_escalations
+
+log = logging.getLogger("quopilot.jira")
 
 
 def _build_description(record_id, rule, all_fields):
@@ -93,6 +96,8 @@ def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
     base_url = config.JIRA_BASE_URL.rstrip("/")
     project_key = config.JIRA_PROJECT_KEY
 
+    log.info("Creating Jira ticket: rule='%s' recordId=%s project=%s", rule, record_id, project_key)
+
     payload = {
         "fields": {
             "project": {"key": project_key},
@@ -102,8 +107,11 @@ def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
         }
     }
 
+    api_url = f"{base_url}/rest/api/3/issue"
+    log.debug("POST %s", api_url)
+
     resp = requests.post(
-        f"{base_url}/rest/api/3/issue",
+        api_url,
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Basic {_basic_auth()}",
@@ -113,11 +121,14 @@ def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
     )
 
     if resp.status_code not in (200, 201):
+        log.error("Jira API error (%d): %s", resp.status_code, resp.text)
         raise RuntimeError(f"Jira API error ({resp.status_code}): {resp.text}")
 
     data = resp.json()
     jira_key = data["key"]
     jira_url = f"{base_url}/browse/{jira_key}"
+
+    log.info("Created Jira ticket %s — %s", jira_key, jira_url)
 
     get_escalations().insert_one({
         "salesforce_id": salesforce_id,
@@ -127,6 +138,7 @@ def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
         "jira_url": jira_url,
         "created_at": datetime.now(timezone.utc),
     })
+    log.debug("Stored escalation record for %s (sf_id=%s)", jira_key, salesforce_id)
 
     return {
         "key": jira_key,
@@ -137,6 +149,7 @@ def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
 def get_jira_status(jira_key):
     """Fetch the current status of a Jira issue."""
     base_url = config.JIRA_BASE_URL.rstrip("/")
+    log.debug("Fetching status for %s", jira_key)
     resp = requests.get(
         f"{base_url}/rest/api/3/issue/{jira_key}?fields=status",
         headers={
@@ -146,17 +159,23 @@ def get_jira_status(jira_key):
         timeout=15,
     )
     if resp.status_code != 200:
+        log.warning("Failed to fetch status for %s (%d)", jira_key, resp.status_code)
         return "Unknown"
-    return resp.json().get("fields", {}).get("status", {}).get("name", "Unknown")
+    status = resp.json().get("fields", {}).get("status", {}).get("name", "Unknown")
+    log.debug("Status for %s: %s", jira_key, status)
+    return status
 
 
 def get_user_escalations(salesforce_id):
     """Return all escalations for a user, enriched with current Jira status."""
+    log.info("Fetching escalations for sf_id=%s", salesforce_id)
     escalations = list(
         get_escalations()
         .find({"salesforce_id": salesforce_id})
         .sort("created_at", -1)
     )
+
+    log.debug("Found %d escalation(s) for sf_id=%s", len(escalations), salesforce_id)
 
     for esc in escalations:
         esc["_id"] = str(esc["_id"])

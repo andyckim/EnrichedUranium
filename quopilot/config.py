@@ -27,7 +27,7 @@ def _optional(name, default=""):
 SF_ACCESS_TOKEN = _optional("SF_ACCESS_TOKEN")
 SF_INSTANCE_URL = _optional("SF_INSTANCE_URL")
 SF_CLIENT_ID = _require("SF_CLIENT_ID")
-SF_USERNAME = _require("SF_USERNAME")
+SF_USERNAME = _optional("SF_USERNAME")
 SF_PRIVATE_KEY_FILE = _optional("SF_PRIVATE_KEY_FILE", "private.pem")
 SF_LOGIN_URL = _optional("SF_LOGIN_URL", "https://login.salesforce.com")
 
@@ -52,6 +52,7 @@ MONGO_DB_NAME = _optional("MONGO_DB_NAME", "quopilot")
 # ── Cache ──
 CACHE_BACKEND = _optional("CACHE_BACKEND", "memory")
 CACHE_TTL = _optional("CACHE_TTL", "3600")
+REDIS_URL = _optional("REDIS_URL", "redis://localhost:6379/0")
 
 # ── Sync ──
 _raw_object_types = _optional("SYNC_OBJECT_TYPES", "Account")

@@ -1,35 +1,51 @@
 """
 Caching layer for Salesforce rules and field metadata.
 
-Two backends, selected by CACHE_BACKEND in .env:
+Three backends, selected by CACHE_BACKEND in .env:
   - "memory" (default): In-process Python dicts with configurable TTL.
     Rules never touch disk — ideal for clients with data residency concerns.
   - "mongodb": Persisted in MongoDB collections. Survives restarts but
     stores rule data in the database.
+  - "redis": Shared across workers, supports tenant-namespaced keys.
 
-Both backends expose the same interface so callers don't need to know
-which is active.
+All backends expose the same interface. Every public function accepts an
+optional org_id parameter for multi-tenant isolation. When org_id is None,
+the "_global" namespace is used for backward compatibility.
 """
 
+import json
+import logging
 import threading
 from datetime import datetime, timezone
 
 from quopilot import config
 
+log = logging.getLogger("quopilot.storage.cache")
 
 _BACKEND = getattr(config, "CACHE_BACKEND", "memory")
 _TTL = int(getattr(config, "CACHE_TTL", "3600"))
+
+_GLOBAL_NS = "_global"
+
+
+def _ns(org_id):
+    return org_id or _GLOBAL_NS
 
 
 # ── In-memory backend ──
 
 _lock = threading.Lock()
-_mem = {
-    "product_rules": [],
-    "validation_rules": {},   # object_type -> list[dict]
-    "field_metadata": {},     # object_type -> label_to_api dict
-}
+_mem = {}   # namespace -> {"product_rules": [], "validation_rules": {}, "field_metadata": {}}
 _mem_ts = {}  # cache key -> datetime
+
+
+def _ensure_ns(ns):
+    if ns not in _mem:
+        _mem[ns] = {
+            "product_rules": [],
+            "validation_rules": {},
+            "field_metadata": {},
+        }
 
 
 def _touch(key):
@@ -43,94 +59,171 @@ def _is_fresh(key):
     return (datetime.now(timezone.utc) - ts).total_seconds() < _TTL
 
 
+# ── Redis helpers ──
+
+_redis_client = None
+
+
+def _get_redis():
+    global _redis_client
+    if _redis_client is None:
+        import redis
+        log.info("Connecting to Redis at %s", config.REDIS_URL)
+        _redis_client = redis.from_url(config.REDIS_URL, decode_responses=True)
+    return _redis_client
+
+
+def _redis_key(org_id, *parts):
+    return ":".join([_ns(org_id)] + list(parts))
+
+
 # ── Product rules ──
 
-def store_product_rules(rules):
+def store_product_rules(rules, org_id=None):
     """Replace all cached product rules."""
+    ns = _ns(org_id)
+    log.debug("Storing %d product rule(s) [backend=%s, ns=%s]", len(rules), _BACKEND, ns)
     if _BACKEND == "mongodb":
         return _mongo_store_product_rules(rules)
+    if _BACKEND == "redis":
+        return _redis_store_product_rules(rules, org_id)
     with _lock:
-        _mem["product_rules"] = list(rules)
-        _touch("product_rules")
+        _ensure_ns(ns)
+        _mem[ns]["product_rules"] = list(rules)
+        _touch(f"{ns}:product_rules")
 
 
-def load_product_rules():
+def load_product_rules(org_id=None):
     """Return all cached product rules, or empty list if cache is cold/expired."""
+    ns = _ns(org_id)
     if _BACKEND == "mongodb":
-        return _mongo_load_product_rules()
+        rules = _mongo_load_product_rules()
+        log.debug("Loaded %d product rule(s) from MongoDB", len(rules))
+        return rules
+    if _BACKEND == "redis":
+        rules = _redis_load_product_rules(org_id)
+        log.debug("Loaded %d product rule(s) from Redis [ns=%s]", len(rules), ns)
+        return rules
     with _lock:
-        if not _is_fresh("product_rules"):
+        _ensure_ns(ns)
+        if not _is_fresh(f"{ns}:product_rules"):
+            log.debug("Product rule cache expired or empty [ns=%s]", ns)
             return []
-        return list(_mem["product_rules"])
+        rules = list(_mem[ns]["product_rules"])
+        log.debug("Loaded %d product rule(s) from memory [ns=%s]", len(rules), ns)
+        return rules
 
 
 # ── Validation rules ──
 
-def store_validation_rules(object_type, rules):
+def store_validation_rules(object_type, rules, org_id=None):
     """Replace cached validation rules for an object type."""
+    ns = _ns(org_id)
+    log.debug("Storing %d validation rule(s) for %s [backend=%s, ns=%s]", len(rules), object_type, _BACKEND, ns)
     if _BACKEND == "mongodb":
         return _mongo_store_validation_rules(object_type, rules)
+    if _BACKEND == "redis":
+        return _redis_store_validation_rules(object_type, rules, org_id)
     with _lock:
-        _mem["validation_rules"][object_type] = list(rules)
-        _touch(f"validation_rules:{object_type}")
+        _ensure_ns(ns)
+        _mem[ns]["validation_rules"][object_type] = list(rules)
+        _touch(f"{ns}:validation_rules:{object_type}")
 
 
-def load_validation_rules(object_type):
+def load_validation_rules(object_type, org_id=None):
     """Return cached validation rules for an object type, or empty list."""
+    ns = _ns(org_id)
     if _BACKEND == "mongodb":
-        return _mongo_load_validation_rules(object_type)
+        rules = _mongo_load_validation_rules(object_type)
+        log.debug("Loaded %d validation rule(s) for %s from MongoDB", len(rules), object_type)
+        return rules
+    if _BACKEND == "redis":
+        rules = _redis_load_validation_rules(object_type, org_id)
+        log.debug("Loaded %d validation rule(s) for %s from Redis [ns=%s]", len(rules), object_type, ns)
+        return rules
     with _lock:
-        if not _is_fresh(f"validation_rules:{object_type}"):
+        _ensure_ns(ns)
+        if not _is_fresh(f"{ns}:validation_rules:{object_type}"):
+            log.debug("Validation rule cache expired or empty for %s [ns=%s]", object_type, ns)
             return []
-        return list(_mem["validation_rules"].get(object_type, []))
+        rules = list(_mem[ns]["validation_rules"].get(object_type, []))
+        log.debug("Loaded %d validation rule(s) for %s from memory [ns=%s]", len(rules), object_type, ns)
+        return rules
 
 
 # ── Field metadata ──
 
-def store_field_metadata(object_type, label_to_api):
+def store_field_metadata(object_type, label_to_api, org_id=None):
     """Replace cached field metadata (label -> API name map) for an object type."""
+    ns = _ns(org_id)
+    log.debug("Storing %d field metadata entries for %s [backend=%s, ns=%s]", len(label_to_api), object_type, _BACKEND, ns)
     if _BACKEND == "mongodb":
         return _mongo_store_field_metadata(object_type, label_to_api)
+    if _BACKEND == "redis":
+        return _redis_store_field_metadata(object_type, label_to_api, org_id)
     with _lock:
-        _mem["field_metadata"][object_type] = dict(label_to_api)
-        _touch(f"field_metadata:{object_type}")
+        _ensure_ns(ns)
+        _mem[ns]["field_metadata"][object_type] = dict(label_to_api)
+        _touch(f"{ns}:field_metadata:{object_type}")
 
 
-def load_field_metadata(object_type):
+def load_field_metadata(object_type, org_id=None):
     """Return cached label -> API name map for an object type, or empty dict."""
+    ns = _ns(org_id)
     if _BACKEND == "mongodb":
-        return _mongo_load_field_metadata(object_type)
+        meta = _mongo_load_field_metadata(object_type)
+        log.debug("Loaded %d field metadata entries for %s from MongoDB", len(meta), object_type)
+        return meta
+    if _BACKEND == "redis":
+        meta = _redis_load_field_metadata(object_type, org_id)
+        log.debug("Loaded %d field metadata entries for %s from Redis [ns=%s]", len(meta), object_type, ns)
+        return meta
     with _lock:
-        if not _is_fresh(f"field_metadata:{object_type}"):
+        _ensure_ns(ns)
+        if not _is_fresh(f"{ns}:field_metadata:{object_type}"):
+            log.debug("Field metadata cache expired or empty for %s [ns=%s]", object_type, ns)
             return {}
-        return dict(_mem["field_metadata"].get(object_type, {}))
+        meta = dict(_mem[ns]["field_metadata"].get(object_type, {}))
+        log.debug("Loaded %d field metadata entries for %s from memory [ns=%s]", len(meta), object_type, ns)
+        return meta
 
 
-def get_cached_object_types():
+def get_cached_object_types(org_id=None):
     """Return list of object types that have cached field metadata."""
+    ns = _ns(org_id)
     if _BACKEND == "mongodb":
-        return _mongo_get_cached_object_types()
+        types = _mongo_get_cached_object_types()
+        log.debug("Cached object types (MongoDB): %s", types)
+        return types
+    if _BACKEND == "redis":
+        types = _redis_get_cached_object_types(org_id)
+        log.debug("Cached object types (Redis, ns=%s): %s", ns, types)
+        return types
     with _lock:
-        return [
-            obj for obj in _mem["field_metadata"]
-            if _is_fresh(f"field_metadata:{obj}")
+        _ensure_ns(ns)
+        types = [
+            obj for obj in _mem[ns]["field_metadata"]
+            if _is_fresh(f"{ns}:field_metadata:{obj}")
         ]
+        log.debug("Cached object types (memory, ns=%s): %s", ns, types)
+        return types
 
 
 # ── Index setup ──
 
 def ensure_product_indexes():
-    """Create indexes for product rule storage. No-op for memory backend."""
+    """Create indexes for product rule storage. No-op for memory/redis backend."""
     if _BACKEND != "mongodb":
         return
     from quopilot.storage.db import get_product_rules
     coll = get_product_rules()
     coll.create_index("rule_id", unique=True)
     coll.create_index("error_message")
+    log.debug("Ensured product_rules indexes")
 
 
 def ensure_validation_indexes():
-    """Create indexes for validation rule and field metadata storage. No-op for memory backend."""
+    """Create indexes for validation rule and field metadata storage. No-op for memory/redis backend."""
     if _BACKEND != "mongodb":
         return
     from quopilot.storage.db import get_validation_rules, get_field_metadata
@@ -138,6 +231,55 @@ def ensure_validation_indexes():
         [("object_type", 1), ("name", 1)], unique=True
     )
     get_field_metadata().create_index("object_type", unique=True)
+    log.debug("Ensured validation_rules and field_metadata indexes")
+
+
+# ── Redis backend implementations ──
+
+def _redis_store_product_rules(rules, org_id):
+    r = _get_redis()
+    key = _redis_key(org_id, "product_rules")
+    r.set(key, json.dumps(rules), ex=_TTL)
+
+
+def _redis_load_product_rules(org_id):
+    r = _get_redis()
+    key = _redis_key(org_id, "product_rules")
+    data = r.get(key)
+    return json.loads(data) if data else []
+
+
+def _redis_store_validation_rules(object_type, rules, org_id):
+    r = _get_redis()
+    key = _redis_key(org_id, "validation_rules", object_type)
+    r.set(key, json.dumps(rules), ex=_TTL)
+
+
+def _redis_load_validation_rules(object_type, org_id):
+    r = _get_redis()
+    key = _redis_key(org_id, "validation_rules", object_type)
+    data = r.get(key)
+    return json.loads(data) if data else []
+
+
+def _redis_store_field_metadata(object_type, label_to_api, org_id):
+    r = _get_redis()
+    key = _redis_key(org_id, "field_metadata", object_type)
+    r.set(key, json.dumps(label_to_api), ex=_TTL)
+
+
+def _redis_load_field_metadata(object_type, org_id):
+    r = _get_redis()
+    key = _redis_key(org_id, "field_metadata", object_type)
+    data = r.get(key)
+    return json.loads(data) if data else {}
+
+
+def _redis_get_cached_object_types(org_id):
+    r = _get_redis()
+    prefix = _redis_key(org_id, "field_metadata") + ":"
+    keys = r.keys(prefix + "*")
+    return [k[len(prefix):] for k in keys]
 
 
 # ── MongoDB backend implementations ──

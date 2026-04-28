@@ -5,6 +5,7 @@ Tokens are reused until they expire. The JWT Bearer flow issues tokens
 valid for ~2 hours; we refresh 5 minutes early to avoid mid-request expiry.
 """
 
+import logging
 import sys
 import time
 
@@ -12,6 +13,8 @@ import jwt
 import requests
 
 from quopilot import config
+
+log = logging.getLogger("quopilot.salesforce.auth")
 
 _cached_token = None
 _cached_instance_url = None
@@ -25,7 +28,10 @@ def get_cached_auth():
     global _cached_token, _cached_instance_url, _token_expires_at
 
     if _cached_token and time.time() < _token_expires_at:
+        log.debug("JWT token cache hit (expires in %ds)", int(_token_expires_at - time.time()))
         return _cached_token, _cached_instance_url
+
+    log.info("JWT token expired or missing — authenticating via JWT Bearer flow (user=%s)", config.SF_USERNAME)
 
     access_token, instance_url = authenticate_jwt_bearer(
         config.SF_CLIENT_ID,
@@ -38,6 +44,7 @@ def get_cached_auth():
     _cached_instance_url = instance_url
     _token_expires_at = time.time() + 7200 - _REFRESH_MARGIN
 
+    log.info("JWT Bearer auth successful — instance_url=%s", instance_url)
     return _cached_token, _cached_instance_url
 
 
@@ -54,6 +61,7 @@ def authenticate(base_domain):
         access_token, instance_url = get_cached_auth()
     else:
         instance_url = config.SF_INSTANCE_URL
+        log.debug("Using pre-configured SF_ACCESS_TOKEN")
 
     return access_token, instance_url
 
@@ -69,6 +77,7 @@ def authenticate_jwt_bearer(
     Returns:
         Tuple of (access_token, instance_url).
     """
+    log.debug("Reading private key from %s", private_key_file)
     with open(private_key_file, "r") as f:
         private_key = f.read()
 
@@ -82,12 +91,15 @@ def authenticate_jwt_bearer(
     assertion = jwt.encode(claim_set, private_key, algorithm="RS256")
 
     token_url = f"{login_url}/services/oauth2/token"
+    log.debug("POST %s (grant_type=jwt-bearer, sub=%s)", token_url, username)
+
     payload = {
         "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
         "assertion": assertion,
     }
     resp = requests.post(token_url, data=payload, timeout=30)
     if resp.status_code != 200:
+        log.error("JWT auth failed (%d): %s", resp.status_code, resp.text)
         raise RuntimeError(
             f"JWT authentication failed ({resp.status_code}): {resp.text}"
         )
@@ -98,3 +110,68 @@ def authenticate_jwt_bearer(
 def get_instance_url(base_domain: str) -> str:
     """Convert a Lightning domain prefix to the REST API instance URL."""
     return f"https://{base_domain}.my.salesforce.com"
+
+
+# ── Per-org auth (multi-tenant) ──
+
+_org_tokens = {}  # org_id -> {"token": str, "instance_url": str, "expires_at": float}
+
+
+def get_org_auth(org_id):
+    """Return (access_token, instance_url) for a specific org using its stored
+    refresh token. Falls back to global JWT auth when org_id is None."""
+    if not org_id:
+        return get_cached_auth()
+
+    cached = _org_tokens.get(org_id)
+    if cached and time.time() < cached["expires_at"]:
+        log.debug("Org token cache hit for org=%s (expires in %ds)", org_id, int(cached["expires_at"] - time.time()))
+        return cached["token"], cached["instance_url"]
+
+    log.info("Org token expired or missing for org=%s — exchanging refresh token", org_id)
+
+    from quopilot.salesforce.oauth import load_org_credentials
+    creds = load_org_credentials(org_id)
+    if not creds:
+        log.error("No stored credentials for org=%s", org_id)
+        raise RuntimeError(
+            f"No stored credentials for org {org_id}. "
+            "A user from this org must log in via OAuth first."
+        )
+
+    access_token, instance_url = _exchange_refresh_token(
+        creds["refresh_token"], creds["instance_url"]
+    )
+
+    _org_tokens[org_id] = {
+        "token": access_token,
+        "instance_url": instance_url,
+        "expires_at": time.time() + 7200 - _REFRESH_MARGIN,
+    }
+
+    log.info("Refresh token exchange successful for org=%s — instance_url=%s", org_id, instance_url)
+    return access_token, instance_url
+
+
+def _exchange_refresh_token(refresh_token, instance_url):
+    """Exchange a refresh token for a fresh access token."""
+    token_url = f"{config.SF_LOGIN_URL}/services/oauth2/token"
+    log.debug("POST %s (grant_type=refresh_token)", token_url)
+
+    resp = requests.post(
+        token_url,
+        data={
+            "grant_type": "refresh_token",
+            "client_id": config.SF_OAUTH_CLIENT_ID,
+            "client_secret": config.SF_OAUTH_CLIENT_SECRET,
+            "refresh_token": refresh_token,
+        },
+        timeout=30,
+    )
+    if resp.status_code != 200:
+        log.error("Refresh token exchange failed (%d): %s", resp.status_code, resp.text)
+        raise RuntimeError(
+            f"Refresh token exchange failed ({resp.status_code}): {resp.text}"
+        )
+    data = resp.json()
+    return data["access_token"], data.get("instance_url", instance_url)

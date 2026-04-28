@@ -39,3 +39,8 @@ def get_validation_rules():
 def get_field_metadata():
     """Return the 'field_metadata' collection for cached Describe API results."""
     return get_db()["field_metadata"]
+
+
+def get_org_credentials():
+    """Return the 'org_credentials' collection for per-org OAuth refresh tokens."""
+    return get_db()["org_credentials"]

@@ -1,31 +1,25 @@
 """Entry point: python -m quopilot"""
 
+import logging
+
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+
 from quopilot import config
 from quopilot.server import app
 from quopilot.storage.cache import ensure_product_indexes, ensure_validation_indexes
-from quopilot.rules.validation import sync_validation_rules, sync_field_metadata
-from quopilot.rules.product import sync_product_rules
+from quopilot.salesforce.oauth import ensure_org_credentials_indexes
+
+log = logging.getLogger("quopilot")
 
 ensure_product_indexes()
 ensure_validation_indexes()
+ensure_org_credentials_indexes()
 
-print("Syncing product rules from Salesforce...")
-try:
-    count = sync_product_rules()
-    print(f"Synced {count} product rule(s).")
-except Exception as e:
-    print(f"Product rule sync failed (will retry on first request): {e}")
-
-if config.SYNC_OBJECT_TYPES:
-    print(f"Syncing validation rules for: {', '.join(config.SYNC_OBJECT_TYPES)}")
-    for obj in config.SYNC_OBJECT_TYPES:
-        try:
-            rule_count = sync_validation_rules(obj)
-            sync_field_metadata(obj)
-            print(f"  {obj}: {rule_count} rule(s)")
-        except Exception as e:
-            print(f"  {obj}: sync failed (will retry on first request): {e}")
-else:
-    print("No SYNC_OBJECT_TYPES configured — validation rules will sync on first request.")
+log.info("Cache backend: %s (TTL: %ss)", config.CACHE_BACKEND, config.CACHE_TTL)
+log.info("Multi-tenant mode: rules sync lazily on first request per org")
 
 app.run(port=5001, debug=True)

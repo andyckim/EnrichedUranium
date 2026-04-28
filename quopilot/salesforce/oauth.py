@@ -3,12 +3,15 @@
 import os
 import hashlib
 import base64
+import logging
 import urllib.parse
 import requests
 from datetime import datetime, timezone
 
 from quopilot import config
-from quopilot.storage.db import get_users
+from quopilot.storage.db import get_users, get_org_credentials
+
+log = logging.getLogger("quopilot.salesforce.oauth")
 
 _pending_verifiers = {}
 
@@ -38,12 +41,13 @@ def create_authorize_url():
         "response_type": "code",
         "client_id": config.SF_OAUTH_CLIENT_ID,
         "redirect_uri": config.SF_OAUTH_REDIRECT_URI,
-        "scope": "id api",
+        "scope": "id api refresh_token",
         "state": state,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     }
     url = f"{config.SF_LOGIN_URL}/services/oauth2/authorize?{urllib.parse.urlencode(params)}"
+    log.info("Generated OAuth authorize URL (state=%s)", state)
     return url, state
 
 
@@ -60,7 +64,10 @@ def exchange_code(code, state):
     """
     verifier = _pending_verifiers.pop(state, None)
     if not verifier:
+        log.error("Invalid or expired state parameter: %s", state)
         raise RuntimeError("Invalid or expired state parameter")
+
+    log.info("Exchanging authorization code for tokens (state=%s)", state)
 
     resp = requests.post(
         f"{config.SF_LOGIN_URL}/services/oauth2/token",
@@ -76,15 +83,30 @@ def exchange_code(code, state):
     )
 
     if resp.status_code != 200:
+        log.error("Token exchange failed (%d): %s", resp.status_code, resp.text)
         raise RuntimeError(f"Token exchange failed ({resp.status_code}): {resp.text}")
 
     token_data = resp.json()
+    log.info("Token exchange successful — instance_url=%s", token_data.get("instance_url"))
 
+    log.debug("Fetching user identity from %s", token_data["id"])
     identity = requests.get(
         token_data["id"],
         headers={"Authorization": f"Bearer {token_data['access_token']}"},
         timeout=30,
     ).json()
+
+    org_id = identity.get("organization_id")
+    refresh_token = token_data.get("refresh_token")
+    if org_id and refresh_token:
+        log.info("Storing refresh token for org=%s", org_id)
+        _store_org_credentials(
+            org_id=org_id,
+            refresh_token=refresh_token,
+            instance_url=token_data["instance_url"],
+        )
+    elif not refresh_token:
+        log.warning("No refresh_token in token response — org credentials not stored")
 
     return {
         "access_token": token_data["access_token"],
@@ -117,6 +139,8 @@ def upsert_user(identity):
             "last_login": now,
         }
         users.insert_one(user)
+        log.info("Created new user: %s (sf_id=%s, org=%s)",
+                 user.get("username"), sf_user_id, user.get("organization_id"))
     else:
         users.update_one(
             {"_id": user["_id"]},
@@ -129,5 +153,39 @@ def upsert_user(identity):
             }},
         )
         user = users.find_one({"_id": user["_id"]})
+        log.info("Updated existing user: %s (sf_id=%s)", user.get("username"), sf_user_id)
 
     return user
+
+
+def _store_org_credentials(org_id, refresh_token, instance_url):
+    """Upsert per-org OAuth credentials (one refresh token per Salesforce org)."""
+    coll = get_org_credentials()
+    now = datetime.now(timezone.utc)
+    coll.update_one(
+        {"org_id": org_id},
+        {"$set": {
+            "org_id": org_id,
+            "refresh_token": refresh_token,
+            "instance_url": instance_url,
+            "updated_at": now,
+        }},
+        upsert=True,
+    )
+    log.debug("Upserted org credentials for org=%s", org_id)
+
+
+def load_org_credentials(org_id):
+    """Return the stored credentials for an org, or None."""
+    creds = get_org_credentials().find_one({"org_id": org_id}, {"_id": 0})
+    if creds:
+        log.debug("Loaded org credentials for org=%s", org_id)
+    else:
+        log.debug("No org credentials found for org=%s", org_id)
+    return creds
+
+
+def ensure_org_credentials_indexes():
+    """Create indexes for org credentials collection."""
+    get_org_credentials().create_index("org_id", unique=True)
+    log.debug("Ensured org_credentials indexes")

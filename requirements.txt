@@ -15,6 +15,7 @@ pycparser==3.0
 PyJWT==2.12.1
 pymongo==4.17.0
 python-dotenv==1.2.2
+redis>=5.0.0
 requests==2.33.1
 urllib3==2.6.3
 Werkzeug==3.1.8
