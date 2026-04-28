@@ -2,8 +2,9 @@
 
 import logging
 
-from flask import Flask, request, jsonify, redirect
+from flask import Flask, request, jsonify, redirect, Response
 from flask_cors import CORS
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 
 from quopilot.rules.validation import process_payload, sync_validation_rules, sync_field_metadata
 from quopilot.rules.product import process_product_error, sync_product_rules
@@ -137,11 +138,13 @@ def report_error():
     log.info("POST /api/report-error — rule='%s' recordId=%s", rule, record_id)
 
     try:
+        org_id = _resolve_org_id()
         result = create_jira_ticket(
             record_id=payload.get("recordId"),
             rule=payload.get("rule"),
             all_fields=payload.get("allFields", []),
             salesforce_id=payload.get("salesforce_id"),
+            org_id=org_id,
         )
         log.info("POST /api/report-error — created Jira ticket %s", result.get("key"))
         return jsonify(result)
@@ -237,3 +240,9 @@ def auth_me():
     user["created_at"] = user["created_at"].isoformat()
     user["last_login"] = user["last_login"].isoformat()
     return jsonify(user)
+
+
+@app.route("/metrics")
+def metrics():
+    """Prometheus metrics scrape endpoint."""
+    return Response(generate_latest(), mimetype=CONTENT_TYPE_LATEST)

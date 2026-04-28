@@ -19,6 +19,7 @@ from quopilot import config
 from quopilot.salesforce.api import API_VERSION
 from quopilot.salesforce.auth import get_cached_auth, get_org_auth
 from quopilot.storage import cache
+from quopilot.metrics import rule_triggers, explain_duration, sync_duration
 from quopilot.rules.formula import (
     explain_validation_errors,
     get_validation_error_details,
@@ -69,18 +70,22 @@ def sync_validation_rules(object_type=None, org_id=None):
         return 0
 
     log.info("Starting validation rule sync for %s (org=%s)", object_types, org_id or "global")
+    _org_label = org_id or "global"
 
     total = 0
     source = getattr(config, "VALIDATION_RULE_SOURCE", "tooling")
 
     for obj in object_types:
-        if source == "github":
-            log.debug("Fetching validation rules for %s from GitHub", obj)
-            github_token = getattr(config, "GITHUB_TOKEN", None)
-            rules = fetch_validation_rules(config.GITHUB_REPO_URL, obj, github_token)
-        else:
-            log.debug("Fetching validation rules for %s from Tooling API", obj)
-            rules = fetch_validation_rules_tooling(instance_url, access_token, obj)
+
+        # Increment Prometheus metric for sync duration
+        with sync_duration.labels(sync_type="validation_rules", org_id=_org_label).time():
+            if source == "github":
+                log.debug("Fetching validation rules for %s from GitHub", obj)
+                github_token = getattr(config, "GITHUB_TOKEN", None)
+                rules = fetch_validation_rules(config.GITHUB_REPO_URL, obj, github_token)
+            else:
+                log.debug("Fetching validation rules for %s from Tooling API", obj)
+                rules = fetch_validation_rules_tooling(instance_url, access_token, obj)
 
         cache.store_validation_rules(obj, rules, org_id=org_id)
         log.info("Synced %d validation rule(s) for %s (org=%s)", len(rules), obj, org_id or "global")
@@ -215,13 +220,22 @@ def process_payload(payload, org_id=None):
     rules = _get_cached_rules(object_type, org_id=org_id)
 
     log.debug("Evaluating %d validation rule(s) against record", len(rules))
-    errors = get_validation_error_details(record, rules, is_new=is_new, label_map=api_to_label)
+
+    # Increment Prometheus metric for explanation request time
+    with explain_duration.labels(object_type=object_type).time():
+        errors = get_validation_error_details(record, rules, is_new=is_new, label_map=api_to_label)
+        explanation = explain_validation_errors(record, rules, is_new=is_new, label_map=api_to_label)
 
     for error in errors:
         for field in error['fields']:
             field['label'] = api_to_label.get(field['api_name'], field['api_name'])
 
-    explanation = explain_validation_errors(record, rules, is_new=is_new, label_map=api_to_label)
+        # Increment Prometheus metric
+        rule_triggers.labels(
+            rule_name=error.get("rule", "unknown"),
+            object_type=object_type,
+            org_id=org_id or "global",
+        ).inc()
 
     log.info("Validation analysis complete: %d triggered rule(s) for %s/%s", len(errors), object_type, record_id)
 

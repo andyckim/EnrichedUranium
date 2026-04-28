@@ -7,6 +7,7 @@ import requests
 from datetime import datetime, timezone
 
 from quopilot import config
+from quopilot.metrics import escalations_total
 from quopilot.storage.db import get_escalations
 
 log = logging.getLogger("quopilot.jira")
@@ -81,7 +82,7 @@ def _basic_auth():
     return base64.b64encode(f"{email}:{token}".encode()).decode()
 
 
-def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
+def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None, org_id=None):
     """Create a Jira ticket and store the escalation in MongoDB.
 
     Args:
@@ -129,6 +130,12 @@ def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None):
     jira_url = f"{base_url}/browse/{jira_key}"
 
     log.info("Created Jira ticket %s — %s", jira_key, jira_url)
+
+    # Increment Prometheus metric
+    escalations_total.labels(
+        salesforce_id=salesforce_id or "unknown",
+        org_id=org_id or "global",
+    ).inc()
 
     get_escalations().insert_one({
         "salesforce_id": salesforce_id,
