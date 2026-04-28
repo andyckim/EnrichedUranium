@@ -14,7 +14,6 @@ import sys
 import json
 import xml.etree.ElementTree as ET
 import requests
-from quopilot import config
 
 
 # ── Tokenizer ──
@@ -964,6 +963,7 @@ if __name__ == '__main__':
             record = json.load(f)
 
     object_type = record.get('attributes', {}).get('type')
+    from quopilot import config
     token = getattr(config, 'GITHUB_TOKEN', None)
     rules = fetch_validation_rules(sys.argv[2], object_type, token)
     print(explain_validation_errors(record, rules))
