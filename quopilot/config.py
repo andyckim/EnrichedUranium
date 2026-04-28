@@ -54,6 +54,9 @@ CACHE_BACKEND = _optional("CACHE_BACKEND", "memory")
 CACHE_TTL = _optional("CACHE_TTL", "3600")
 REDIS_URL = _optional("REDIS_URL", "redis://localhost:6379/0")
 
+# ── Logging ──
+LOG_LEVEL = _optional("LOG_LEVEL", "INFO")
+
 # ── Sync ──
 _raw_object_types = _optional("SYNC_OBJECT_TYPES", "Account")
 SYNC_OBJECT_TYPES = [t.strip() for t in _raw_object_types.split(",") if t.strip()]

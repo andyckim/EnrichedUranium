@@ -148,6 +148,7 @@ def upsert_user(identity):
                 "username": identity.get("username"),
                 "email": identity.get("email"),
                 "display_name": identity.get("display_name"),
+                "organization_id": identity.get("organization_id"),
                 "profile_photo": identity.get("photos", {}).get("thumbnail"),
                 "last_login": now,
             }},

@@ -2,13 +2,13 @@
 
 import logging
 
+from quopilot import config
+
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=getattr(logging, config.LOG_LEVEL.upper(), logging.INFO),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-
-from quopilot import config
 from quopilot.server import app
 from quopilot.storage.cache import ensure_product_indexes, ensure_validation_indexes
 from quopilot.salesforce.oauth import ensure_org_credentials_indexes
