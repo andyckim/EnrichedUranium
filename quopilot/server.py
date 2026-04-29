@@ -1,10 +1,14 @@
 """Flask application and API routes."""
 
+import json
 import logging
+import threading
 
 from flask import Flask, request, jsonify, redirect, Response
 from flask_cors import CORS
 from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+
+from quopilot import config, sanitize
 
 from quopilot.rules.validation import process_payload, sync_validation_rules, sync_field_metadata
 from quopilot.rules.product import process_product_error, sync_product_rules
@@ -22,6 +26,11 @@ def _resolve_org_id():
     sf_id = request.headers.get("X-Salesforce-Id")
     if not sf_id:
         log.debug("No X-Salesforce-Id header — using global namespace")
+        return None
+    try:
+        sf_id = sanitize.salesforce_id(sf_id)
+    except ValueError:
+        log.warning("Invalid X-Salesforce-Id header format — using global namespace")
         return None
     from quopilot.storage.db import get_users
     user = get_users().find_one({"salesforce_id": sf_id}, {"organization_id": 1})
@@ -43,6 +52,15 @@ def explain():
     if not payload:
         log.warning("POST /api/explain — empty payload")
         return jsonify({"error": "Missing JSON payload"}), 400
+
+    try:
+        if payload.get("objectType"):
+            payload["objectType"] = sanitize.object_type(payload["objectType"])
+        if payload.get("recordId"):
+            payload["recordId"] = sanitize.salesforce_id(payload["recordId"])
+    except ValueError as e:
+        log.warning("POST /api/explain — invalid input: %s", e)
+        return jsonify({"error": str(e)}), 400
 
     object_type = payload.get("objectType", "unknown")
     record_id = payload.get("recordId", "unknown")
@@ -69,6 +87,9 @@ def explain_product_error():
     if not payload:
         log.warning("POST /api/explain-product-error — empty payload")
         return jsonify({"error": "Missing JSON payload"}), 400
+
+    if payload.get("errorMessage"):
+        payload["errorMessage"] = sanitize.text(payload["errorMessage"], max_len=500)
 
     error_msg = (payload.get("errorMessage") or "")[:80]
     log.info("POST /api/explain-product-error — errorMessage='%s'", error_msg)
@@ -109,6 +130,12 @@ def sync_validation():
         return "", 204
 
     object_type = request.args.get("objectType")
+    if object_type:
+        try:
+            object_type = sanitize.object_type(object_type)
+        except ValueError as e:
+            log.warning("POST /api/sync-validation-rules — invalid objectType: %s", e)
+            return jsonify({"error": str(e)}), 400
     log.info("POST /api/sync-validation-rules — objectType=%s", object_type or "all cached")
 
     try:
@@ -132,6 +159,17 @@ def report_error():
     if not payload:
         log.warning("POST /api/report-error — empty payload")
         return jsonify({"error": "Missing JSON payload"}), 400
+
+    try:
+        if payload.get("recordId"):
+            payload["recordId"] = sanitize.salesforce_id(payload["recordId"])
+        if payload.get("salesforce_id"):
+            payload["salesforce_id"] = sanitize.salesforce_id(payload["salesforce_id"])
+        if payload.get("rule"):
+            payload["rule"] = sanitize.text(payload["rule"], max_len=255)
+    except ValueError as e:
+        log.warning("POST /api/report-error — invalid input: %s", e)
+        return jsonify({"error": str(e)}), 400
 
     rule = payload.get("rule", "unknown")
     record_id = payload.get("recordId", "unknown")
@@ -164,6 +202,12 @@ def escalations():
         log.warning("GET /api/escalations — missing salesforce_id")
         return jsonify({"error": "Missing salesforce_id"}), 400
 
+    try:
+        sf_id = sanitize.salesforce_id(sf_id)
+    except ValueError as e:
+        log.warning("GET /api/escalations — invalid salesforce_id: %s", e)
+        return jsonify({"error": str(e)}), 400
+
     log.info("GET /api/escalations — salesforce_id=%s", sf_id)
 
     try:
@@ -192,6 +236,14 @@ def auth_callback():
         log.warning("GET /api/auth/callback — missing authorization code")
         return jsonify({"error": "Missing authorization code"}), 400
 
+    try:
+        code = sanitize.oauth_token(code)
+        if state:
+            state = sanitize.oauth_token(state)
+    except ValueError as e:
+        log.warning("GET /api/auth/callback — invalid token: %s", e)
+        return jsonify({"error": str(e)}), 400
+
     log.info("GET /api/auth/callback — exchanging code (state=%s)", state)
 
     try:
@@ -200,15 +252,16 @@ def auth_callback():
         log.info("GET /api/auth/callback — authenticated user %s (org=%s)",
                  user.get("username"), user.get("organization_id"))
 
+        user_json = json.dumps({
+            "salesforce_id": user["salesforce_id"],
+            "display_name": user.get("display_name", ""),
+            "email": user.get("email", ""),
+        })
         return f"""
         <html><body><script>
             window.opener?.postMessage({{
                 type: "sfx-login",
-                user: {{
-                    salesforce_id: "{user['salesforce_id']}",
-                    display_name: "{user.get('display_name', '')}",
-                    email: "{user.get('email', '')}"
-                }}
+                user: {user_json}
             }}, "*");
             window.close();
         </script><p>Logged in. You can close this window.</p></body></html>
@@ -229,6 +282,12 @@ def auth_me():
         log.debug("GET /api/auth/me — no X-Salesforce-Id header")
         return jsonify({"error": "Not authenticated"}), 401
 
+    try:
+        sf_id = sanitize.salesforce_id(sf_id)
+    except ValueError as e:
+        log.warning("GET /api/auth/me — invalid X-Salesforce-Id: %s", e)
+        return jsonify({"error": str(e)}), 400
+
     log.info("GET /api/auth/me — sf_id=%s", sf_id)
 
     from quopilot.storage.db import get_users
@@ -240,6 +299,69 @@ def auth_me():
     user["created_at"] = user["created_at"].isoformat()
     user["last_login"] = user["last_login"].isoformat()
     return jsonify(user)
+
+
+@app.route("/api/webhook/rule-change", methods=["POST"])
+def webhook_rule_change():
+    """Accept a rule-change notification from Salesforce and queue a background re-sync.
+
+    Salesforce Flow calls this when SBQQ__ProductRule__c records are created,
+    updated, or deleted. ValidationRule changes are handled separately by the
+    background polling watcher.
+
+    Expected JSON body:
+        { "orgId": "00D...", "ruleType": "product" | "validation", "objectType": "..." }
+
+    Authorization: Bearer <WEBHOOK_SECRET>
+    """
+    secret = config.WEBHOOK_SECRET
+    if secret:
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or auth[7:] != secret:
+            log.warning("Webhook rejected — invalid or missing secret")
+            return jsonify({"error": "Unauthorized"}), 401
+
+    payload = request.get_json()
+    if not payload:
+        return jsonify({"error": "Missing JSON payload"}), 400
+
+    org_id = payload.get("orgId")
+    rule_type = (payload.get("ruleType") or "validation").lower()
+    object_type = payload.get("objectType")
+
+    if not org_id:
+        log.warning("Webhook received with no orgId")
+        return jsonify({"error": "Missing orgId"}), 400
+
+    try:
+        org_id = sanitize.salesforce_id(org_id)
+        rule_type = sanitize.text(rule_type, max_len=50)
+        if object_type:
+            object_type = sanitize.object_type(object_type)
+    except ValueError as e:
+        log.warning("Webhook rule-change — invalid input: %s", e)
+        return jsonify({"error": str(e)}), 400
+
+    log.info("Webhook: rule-change received (org=%s ruleType=%s objectType=%s)",
+             org_id, rule_type, object_type)
+
+    def _do_sync():
+        try:
+            if rule_type == "product":
+                from quopilot.rules.product import sync_product_rules
+                count = sync_product_rules(org_id=org_id)
+                log.info("Webhook sync: %d product rule(s) re-synced for org=%s", count, org_id)
+            else:
+                from quopilot.rules.validation import sync_validation_rules, sync_field_metadata
+                count = sync_validation_rules(object_type, org_id=org_id)
+                sync_field_metadata(object_type, org_id=org_id)
+                log.info("Webhook sync: %d validation rule(s) re-synced for org=%s objectType=%s",
+                         count, org_id, object_type)
+        except Exception as e:
+            log.error("Webhook sync failed for org=%s: %s", org_id, e)
+
+    threading.Thread(target=_do_sync, daemon=True).start()
+    return jsonify({"status": "sync queued"}), 202
 
 
 @app.route("/metrics")
