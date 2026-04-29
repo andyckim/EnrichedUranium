@@ -628,6 +628,8 @@ def describe_formula(node, label_map=None):
             return f"{left} divided by {right}"
         if node.op == '&':
             return f"{left} concatenated with {right}"
+        if node.op == '^':
+            return f"{left} to the power of {right}"
 
     if isinstance(node, FuncCall):
         n = node.name
@@ -694,6 +696,93 @@ def describe_formula(node, label_map=None):
                 i += 2
             default = describe_formula(a[-1], lm)
             return f"when {field} is {'; '.join(pairs)}; otherwise {default}"
+
+        # ── Math functions ──
+        if n == 'ABS':
+            return f"the absolute value of {describe_formula(a[0], lm)}"
+        if n == 'CEILING':
+            return f"ceiling of {describe_formula(a[0], lm)}"
+        if n == 'FLOOR':
+            return f"floor of {describe_formula(a[0], lm)}"
+        if n == 'ROUND':
+            return f"{describe_formula(a[0], lm)} rounded to {describe_formula(a[1], lm)} decimal places"
+        if n == 'MOD':
+            return f"{describe_formula(a[0], lm)} modulo {describe_formula(a[1], lm)}"
+        if n == 'SQRT':
+            return f"the square root of {describe_formula(a[0], lm)}"
+        if n == 'MAX':
+            parts = [describe_formula(x, lm) for x in a]
+            return f"the maximum of {', '.join(parts)}"
+        if n == 'MIN':
+            parts = [describe_formula(x, lm) for x in a]
+            return f"the minimum of {', '.join(parts)}"
+        if n == 'LN':
+            return f"the natural log of {describe_formula(a[0], lm)}"
+        if n == 'LOG':
+            return f"the log base 10 of {describe_formula(a[0], lm)}"
+        if n == 'EXP':
+            return f"e to the power of {describe_formula(a[0], lm)}"
+        if n == 'TRUNC':
+            if len(a) > 1:
+                return f"{describe_formula(a[0], lm)} truncated to {describe_formula(a[1], lm)} decimal places"
+            return f"{describe_formula(a[0], lm)} truncated"
+        if n == 'VALUE':
+            return f"the numeric value of {describe_formula(a[0], lm)}"
+        if n == 'PI':
+            return "π"
+        if n == 'ACOS':
+            return f"arccosine of {describe_formula(a[0], lm)}"
+        if n == 'ASIN':
+            return f"arcsine of {describe_formula(a[0], lm)}"
+        if n == 'ATAN':
+            return f"arctangent of {describe_formula(a[0], lm)}"
+        if n == 'COS':
+            return f"cosine of {describe_formula(a[0], lm)}"
+        if n == 'SIN':
+            return f"sine of {describe_formula(a[0], lm)}"
+        if n == 'TAN':
+            return f"tangent of {describe_formula(a[0], lm)}"
+
+        # ── Text functions ──
+        if n == 'LEFT':
+            return f"the first {describe_formula(a[1], lm)} characters of {describe_formula(a[0], lm)}"
+        if n == 'RIGHT':
+            return f"the last {describe_formula(a[1], lm)} characters of {describe_formula(a[0], lm)}"
+        if n == 'MID':
+            return f"{describe_formula(a[2], lm)} characters from {describe_formula(a[0], lm)} starting at position {describe_formula(a[1], lm)}"
+        if n == 'TRIM':
+            return f"{describe_formula(a[0], lm)} (trimmed)"
+        if n == 'UPPER':
+            return f"{describe_formula(a[0], lm)} in uppercase"
+        if n == 'LOWER':
+            return f"{describe_formula(a[0], lm)} in lowercase"
+        if n == 'SUBSTITUTE':
+            return f"{describe_formula(a[0], lm)} with {describe_formula(a[1], lm)} replaced by {describe_formula(a[2], lm)}"
+        if n == 'FIND':
+            base = f"the position of {describe_formula(a[0], lm)} in {describe_formula(a[1], lm)}"
+            if len(a) > 2:
+                return f"{base} starting at position {describe_formula(a[2], lm)}"
+            return base
+        if n == 'INCLUDES':
+            return f"{describe_formula(a[0], lm)} includes {describe_formula(a[1], lm)}"
+        if n == 'ISNUMBER':
+            return f"{describe_formula(a[0], lm)} is a number"
+        if n == 'RPAD':
+            return f"{describe_formula(a[0], lm)} right-padded to {describe_formula(a[1], lm)} characters"
+        if n == 'LPAD':
+            return f"{describe_formula(a[0], lm)} left-padded to {describe_formula(a[1], lm)} characters"
+        if n == 'REVERSE':
+            return f"{describe_formula(a[0], lm)} reversed"
+        if n == 'BR':
+            return "a line break"
+        if n == 'CASESAFEID':
+            return f"the 18-character ID of {describe_formula(a[0], lm)}"
+
+        # ── Change-tracking functions ──
+        if n == 'ISCHANGED':
+            return f"{describe_formula(a[0], lm)} has changed"
+        if n == 'PRIORVALUE':
+            return f"the prior value of {describe_formula(a[0], lm)}"
 
     return str(node)
 
