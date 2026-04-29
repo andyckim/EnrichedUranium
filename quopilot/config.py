@@ -57,6 +57,10 @@ REDIS_URL = _optional("REDIS_URL", "redis://localhost:6379/0")
 # ── Logging ──
 LOG_LEVEL = _optional("LOG_LEVEL", "INFO")
 
+# ── Webhooks / cache invalidation ──
+WEBHOOK_SECRET = _optional("WEBHOOK_SECRET")
+RULE_POLL_INTERVAL = _optional("RULE_POLL_INTERVAL", "300")
+
 # ── Sync ──
 _raw_object_types = _optional("SYNC_OBJECT_TYPES", "Account")
 SYNC_OBJECT_TYPES = [t.strip() for t in _raw_object_types.split(",") if t.strip()]

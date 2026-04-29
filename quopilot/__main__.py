@@ -12,6 +12,7 @@ logging.basicConfig(
 from quopilot.server import app
 from quopilot.storage.cache import ensure_product_indexes, ensure_validation_indexes
 from quopilot.salesforce.oauth import ensure_org_credentials_indexes
+from quopilot.rules.watcher import start_watcher
 
 log = logging.getLogger("quopilot")
 
@@ -21,5 +22,7 @@ ensure_org_credentials_indexes()
 
 log.info("Cache backend: %s (TTL: %ss)", config.CACHE_BACKEND, config.CACHE_TTL)
 log.info("Multi-tenant mode: rules sync lazily on first request per org")
+
+# start_watcher()
 
 app.run(port=5001, debug=True)
