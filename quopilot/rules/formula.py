@@ -239,6 +239,19 @@ def parse_formula(formula):
 
 # ── Evaluator ──
 
+def _to_num(v):
+    """Coerce a value to a number for numeric comparisons and arithmetic."""
+    if v is None:
+        return 0
+    if isinstance(v, (int, float)):
+        return v
+    try:
+        s = str(v).strip().replace(',', '')
+        return float(s) if '.' in s else int(s)
+    except (ValueError, TypeError):
+        return 0
+
+
 def evaluate(node, record, is_new=True):
     """Recursively evaluate an AST node against a Salesforce record dict."""
     if isinstance(node, Literal):
@@ -263,23 +276,24 @@ def evaluate(node, record, is_new=True):
         if node.op == '!=':
             return left != right
         if node.op == '<':
-            return (left or 0) < (right or 0)
+            return _to_num(left) < _to_num(right)
         if node.op == '>':
-            return (left or 0) > (right or 0)
+            return _to_num(left) > _to_num(right)
         if node.op == '<=':
-            return (left or 0) <= (right or 0)
+            return _to_num(left) <= _to_num(right)
         if node.op == '>=':
-            return (left or 0) >= (right or 0)
+            return _to_num(left) >= _to_num(right)
         if node.op == '+':
-            return (left or 0) + (right or 0)
+            return _to_num(left) + _to_num(right)
         if node.op == '-':
-            return (left or 0) - (right or 0)
+            return _to_num(left) - _to_num(right)
         if node.op == '*':
-            return (left or 0) * (right or 0)
+            return _to_num(left) * _to_num(right)
         if node.op == '/':
-            return (left or 0) / (right or 1)
+            r = _to_num(right)
+            return _to_num(left) / r if r else 0
         if node.op == '^':
-            return (left or 0) ** (right or 0)
+            return _to_num(left) ** _to_num(right)
         if node.op == '&':
             return str(left or '') + str(right or '')
     if isinstance(node, FuncCall):
@@ -420,7 +434,10 @@ def evaluate(node, record, is_new=True):
             v = evaluate(a[0], record, is_new)
             return str(v).lower() if v is not None else ''
         if n == 'SUBSTITUTE':
-            s = str(evaluate(a[0], record, is_new) or '')
+            v = evaluate(a[0], record, is_new)
+            if v is None:
+                return None
+            s = str(v)
             old = str(evaluate(a[1], record, is_new) or '')
             new = str(evaluate(a[2], record, is_new) or '')
             return s.replace(old, new) if old else s
@@ -473,9 +490,9 @@ def evaluate(node, record, is_new=True):
 
         # ── Logical / informational functions ──
         if n == 'ISCHANGED':
-            if not isinstance(a[0], FieldRef):
+            if not isinstance(a[0], FieldRef) or '_prior' not in record:
                 return False
-            prior = record.get('_prior', {})
+            prior = record['_prior']
             return prior.get(a[0].name) != record.get(a[0].name)
         if n == 'PRIORVALUE':
             if not isinstance(a[0], FieldRef):
@@ -523,7 +540,88 @@ def flatten_and(node):
     return [node]
 
 
+def flatten_or(node):
+    """Flatten nested OR/|| chains into a list of individual branches."""
+    if isinstance(node, BinOp) and node.op == '||':
+        return flatten_or(node.left) + flatten_or(node.right)
+    if isinstance(node, FuncCall) and node.name == 'OR':
+        result = []
+        for arg in node.args:
+            result.extend(flatten_or(arg))
+        return result
+    return [node]
+
+
 # ── Plain-English formula description ──
+
+_CHARSETS = [
+    ('[A-Z0-9]',   'uppercase letters or digits'),
+    ('[A-Za-z0-9]','letters or digits'),
+    ('[a-zA-Z0-9]','letters or digits'),
+    ('[A-Z]',      'uppercase letters'),
+    ('[a-z]',      'lowercase letters'),
+    ('[A-Za-z]',   'letters'),
+    ('[a-zA-Z]',   'letters'),
+    ('[0-9]',      'digits'),
+    ('\\d',        'digits'),
+    ('\\w',        'word characters'),
+]
+
+
+def _regex_to_plain_english(pattern):
+    """Convert a regex pattern string to a plain-English description."""
+    p = pattern.strip()
+    has_start = p.startswith('^')
+    has_end = p.endswith('$')
+    core = p.lstrip('^').rstrip('$')
+
+    def _quant(q, name):
+        m = re.match(r'\{(\d+),(\d+)\}', q)
+        if m:
+            return f'between {m.group(1)} and {m.group(2)} {name}'
+        m = re.match(r'\{(\d+),\}', q)
+        if m:
+            return f'at least {m.group(1)} {name}'
+        m = re.match(r'\{(\d+)\}', q)
+        if m:
+            n = int(m.group(1))
+            singular = name.rstrip('s') if name.endswith('s') else name
+            return f'exactly {n} {name if n != 1 else singular}'
+        if q == '+':
+            return f'one or more {name}'
+        if q == '*':
+            return f'zero or more {name}'
+        if q == '?':
+            return f'an optional {name}'
+        return name
+
+    for cs, cs_name in _CHARSETS:
+        escaped = re.escape(cs)
+        m = re.match(rf'^{escaped}(\{{[\d,]+\}}|\+|\*|\?)?$', core)
+        if m:
+            q = m.group(1) or ''
+            desc = _quant(q, cs_name) if q else f'one {cs_name}'
+            if has_start and has_end:
+                return desc
+            if has_start:
+                return f'starting with {desc}'
+            if has_end:
+                return f'ending with {desc}'
+            return desc
+
+    # Known full-pattern shorthands
+    shorthands = {
+        r'^\S+@\S+\.\S+$': 'a valid email address',
+        r'^\d{3}-\d{3}-\d{4}$': 'a phone number (XXX-XXX-XXXX)',
+        r'^\d{5}(-\d{4})?$': 'a ZIP code (5 digits, optionally XXXXX-XXXX)',
+        r'^[A-Z]{2}$': 'a 2-letter country or state code',
+        r'^\d{4}$': 'a 4-digit number',
+    }
+    if pattern in shorthands:
+        return shorthands[pattern]
+
+    return f'the pattern {pattern}'
+
 
 def _humanize_field(name, label_map=None):
     """Return the display label for an API name, using label_map if available."""
@@ -531,6 +629,124 @@ def _humanize_field(name, label_map=None):
         return label_map[name]
     base = re.sub(r'__[a-zA-Z]+$', '', name)
     return re.sub(r'_+', ' ', base).strip()
+
+
+def _get_field_name(node):
+    """Return the field API name if node is a FieldRef or TEXT(FieldRef), else None."""
+    if isinstance(node, FieldRef):
+        return node.name
+    if isinstance(node, FuncCall) and node.name == 'TEXT' and node.args:
+        return _get_field_name(node.args[0])
+    return None
+
+
+def _fix_for_condition(node, record, label_map=None):
+    """Return a one-line fix suggestion for a single triggered condition node."""
+    lm = label_map
+
+    if isinstance(node, FuncCall):
+        n = node.name
+        a = node.args
+
+        if n == 'ISPICKVAL':
+            field_name = _get_field_name(a[0])
+            field = _humanize_field(field_name, lm) if field_name else describe_formula(a[0], lm)
+            val = describe_formula(a[1], lm)
+            current = record.get(field_name) if field_name else None
+            suffix = f' (currently {json.dumps(current)})' if current is not None else ''
+            return f'Change {field}{suffix} to a value other than {val}'
+
+        if n in ('ISBLANK', 'ISNULL'):
+            return f'Fill in {describe_formula(a[0], lm)}'
+
+        if n == 'NOT' and a:
+            inner = a[0]
+            if isinstance(inner, FuncCall) and inner.name in ('ISBLANK', 'ISNULL'):
+                return f'Clear {describe_formula(inner.args[0], lm)}'
+
+        if n == 'BEGINS':
+            return f'Change {describe_formula(a[0], lm)} so it does not start with {describe_formula(a[1], lm)}'
+
+        if n == 'CONTAINS':
+            return f'Remove {describe_formula(a[1], lm)} from {describe_formula(a[0], lm)}'
+
+        if n == 'ISNUMBER':
+            return f'Ensure {describe_formula(a[0], lm)} contains only a number'
+
+        if n == 'REGEX':
+            field = describe_formula(a[0], lm)
+            plain = _regex_to_plain_english(a[1].value) if isinstance(a[1], Literal) and isinstance(a[1].value, str) else describe_formula(a[1], lm)
+            return f'{field} must be {plain}'
+
+    if isinstance(node, UnaryOp) and node.op == '!':
+        inner = node.operand
+        if isinstance(inner, FuncCall) and inner.name in ('ISBLANK', 'ISNULL'):
+            return f'Clear {describe_formula(inner.args[0], lm)}'
+
+    if isinstance(node, BinOp):
+        op = node.op
+
+        # CASE(...) = value — picklist match pattern
+        if op == '=' and isinstance(node.left, FuncCall) and node.left.name == 'CASE':
+            case_args = node.left.args
+            field_name = _get_field_name(case_args[0])
+            field = _humanize_field(field_name, lm) if field_name else describe_formula(case_args[0], lm)
+            matching = []
+            i = 1
+            while i < len(case_args) - 1:
+                result_node = case_args[i + 1]
+                if isinstance(result_node, Literal) and isinstance(node.right, Literal) and result_node.value == node.right.value:
+                    matching.append(describe_formula(case_args[i], lm))
+                i += 2
+            if matching:
+                current = record.get(field_name) if field_name else None
+                suffix = f' (currently {json.dumps(current)})' if current is not None else ''
+                return f'Change {field}{suffix} to a value other than {", ".join(matching)}'
+
+        # REGEX(...) = FALSE
+        if op == '=' and isinstance(node.left, FuncCall) and node.left.name == 'REGEX':
+            if isinstance(node.right, Literal) and node.right.value is False:
+                field = describe_formula(node.left.args[0], lm)
+                a1 = node.left.args[1]
+                plain = _regex_to_plain_english(a1.value) if isinstance(a1, Literal) and isinstance(a1.value, str) else describe_formula(a1, lm)
+                return f'{field} must be {plain}'
+
+        left_name = _get_field_name(node.left)
+        if left_name:
+            field = _humanize_field(left_name, lm)
+            current = record.get(left_name)
+            suffix = f' (currently {json.dumps(current)})' if current is not None else ''
+            right_desc = describe_formula(node.right, lm)
+
+            if op == '=' and isinstance(node.right, Literal):
+                if node.right.value is True:
+                    return f'Uncheck {field}{suffix}'
+                if node.right.value is False:
+                    return f'Check {field}{suffix}'
+            if op == '=':
+                return f'Change {field}{suffix} to a value other than {right_desc}'
+            if op == '!=':
+                return f'Set {field} to {right_desc}{suffix}'
+            if op == '>':
+                return f'Decrease {field}{suffix} to {right_desc} or less'
+            if op == '>=':
+                return f'Decrease {field}{suffix} to less than {right_desc}'
+            if op == '<':
+                return f'Increase {field}{suffix} to at least {right_desc}'
+            if op == '<=':
+                return f'Increase {field}{suffix} above {right_desc}'
+
+    # Generic fallback: list fields with current values
+    fields = extract_fields(node)
+    if fields:
+        parts = []
+        for f in sorted(fields):
+            label = _humanize_field(f, lm)
+            val = record.get(f)
+            parts.append(f'{label} = {json.dumps(val)}' if val is not None else label)
+        return f'Adjust: {", ".join(parts)}'
+
+    return None
 
 
 def _describe_case_match(case_node, match_val, lm=None):
@@ -598,6 +814,13 @@ def describe_formula(node, label_map=None):
             case_desc = _describe_case_match(node.left, node.right, lm)
             if case_desc:
                 return case_desc
+
+        if node.op == '=' and isinstance(node.left, FuncCall) and node.left.name == 'REGEX':
+            if isinstance(node.right, Literal) and node.right.value is False:
+                a = node.left.args
+                field = describe_formula(a[0], lm)
+                plain = _regex_to_plain_english(a[1].value) if isinstance(a[1], Literal) and isinstance(a[1].value, str) else describe_formula(a[1], lm)
+                return f"{field} does not match {plain}"
 
         left = describe_formula(node.left, lm)
         right = describe_formula(node.right, lm)
@@ -680,7 +903,9 @@ def describe_formula(node, label_map=None):
             return f"{describe_formula(a[0], lm)} contains {describe_formula(a[1], lm)}"
 
         if n == 'REGEX':
-            return f"{describe_formula(a[0], lm)} matches the pattern {describe_formula(a[1], lm)}"
+            field = describe_formula(a[0], lm)
+            plain = _regex_to_plain_english(a[1].value) if isinstance(a[1], Literal) and isinstance(a[1].value, str) else describe_formula(a[1], lm)
+            return f"{field} matches {plain}"
 
         if n in ('NULLVALUE', 'BLANKVALUE'):
             return f"{describe_formula(a[0], lm)} (defaulting to {describe_formula(a[1], lm)} if blank)"
@@ -797,6 +1022,42 @@ def describe_rule(formula_str, label_map=None):
         return None
 
 
+def describe_triggered_branches(formula_str, record, is_new=True, label_map=None):
+    """Find which top-level OR branches triggered and return targeted descriptions + fixes.
+
+    Returns a list of dicts: {'description': str, 'fixes': [str, ...]}.
+    Each entry corresponds to one triggered branch. For AND branches, fixes are
+    alternatives — the user only needs to address one of them.
+    """
+    try:
+        ast = parse_formula(formula_str)
+    except Exception:
+        return []
+
+    results = []
+    for branch in flatten_or(ast):
+        try:
+            triggered = evaluate(branch, record, is_new)
+        except Exception:
+            continue
+        if not triggered:
+            continue
+
+        description = describe_formula(branch, label_map)
+
+        fixes = []
+        seen_fixes = set()
+        for cond in flatten_and(branch):
+            fix = _fix_for_condition(cond, record, label_map)
+            if fix and fix not in seen_fixes:
+                seen_fixes.add(fix)
+                fixes.append(fix)
+
+        results.append({'description': description, 'fixes': fixes})
+
+    return results
+
+
 # ── GitHub fetching ──
 
 def parse_github_url(url):
@@ -911,84 +1172,41 @@ def fetch_validation_rules_tooling(instance_url, access_token, object_type):
 
 # ── Main function ──
 
-def explain_validation_errors(record, rules, is_new=True, label_map=None):
-    """
-    Evaluate validation rules for the record's object type and return
-    a string explaining any failures with suggested fixes.
+def explain_validation_errors(errors, object_type=None, rule_count=0):
+    """Format pre-computed validation error details as a human-readable string.
 
     Args:
-        record: Salesforce record dict (must include attributes.type).
-        rules: List of rule dicts with 'name', 'formula', 'error_message'.
-        is_new: Whether the record is being created (affects ISNEW()).
+        errors: Output of get_validation_error_details().
+        object_type: Salesforce object type name (used in 'no errors' messaging).
+        rule_count: Total number of rules evaluated (used in 'all passed' messaging).
 
     Returns:
         A string describing each validation error and how to fix it.
     """
-    object_type = record.get('attributes', {}).get('type')
-    if not object_type:
-        return "Error: Record is missing attributes.type — cannot determine object type."
-    if not rules:
-        return f"No active validation rules found for {object_type}."
-
-    failures = []
-    for rule in rules:
-        try:
-            ast = parse_formula(rule['formula'])
-            if evaluate(ast, record, is_new):
-                failures.append({
-                    'rule': rule,
-                    'fields': extract_fields(ast),
-                    'conditions': flatten_and(ast),
-                })
-        except Exception as e:
-            failures.append({
-                'rule': rule,
-                'fields': set(),
-                'conditions': [],
-                'parse_error': str(e),
-            })
-
-    if not failures:
-        return f"No validation errors. All {len(rules)} active rule(s) passed."
+    if not errors:
+        if object_type and not rule_count:
+            return f"No active validation rules found for {object_type}."
+        count_str = f"All {rule_count} active rule(s) passed." if rule_count else "All rules passed."
+        return f"No validation errors. {count_str}"
 
     parts = []
-    for f in failures:
-        rule = f['rule']
-        lines = [f"VALIDATION ERROR: {rule['name']}"]
-        description = describe_rule(rule['formula'], label_map) or rule['error_message']
-        lines.append(f"  {description}")
-
-        if 'parse_error' in f:
-            lines.append(f"  (Could not evaluate formula: {f['parse_error']})")
-            lines.append(f"  Formula: {rule['formula']}")
+    for error in errors:
+        lines = [f"VALIDATION ERROR: {error['rule']}"]
+        branches = error.get('triggered_branches') or []
+        if branches:
+            label = "reason" if len(branches) == 1 else "reasons"
+            lines.append(f"  Why it failed ({len(branches)} {label}):")
+            for i, branch in enumerate(branches, 1):
+                lines.append(f"    {i}. {branch['description']}")
+                if branch['fixes']:
+                    if len(branch['fixes']) == 1:
+                        lines.append(f"       Fix: {branch['fixes'][0]}")
+                    else:
+                        lines.append("       Fix (change any one):")
+                        for fix in branch['fixes']:
+                            lines.append(f"         - {fix}")
         else:
-            field_values = {
-                field: record.get(field)
-                for field in f['fields']
-                if field in record
-            }
-
-            if field_values:
-                lines.append("  Fields involved:")
-                for field, val in field_values.items():
-                    lines.append(f"    {field} = {json.dumps(val)}")
-
-            seen = set()
-            suggestions = []
-            for cond in f['conditions']:
-                for field in extract_fields(cond):
-                    val = record.get(field)
-                    if val is not None and field not in seen:
-                        seen.add(field)
-                        suggestions.append(
-                            f"Change {field} from {json.dumps(val)} to a different value"
-                        )
-
-            if suggestions:
-                lines.append("  Suggested fix (change any one):")
-                for s in suggestions:
-                    lines.append(f"    - {s}")
-
+            lines.append(f"  {error['message']}")
         parts.append('\n'.join(lines))
 
     return '\n\n'.join(parts)
@@ -1014,24 +1232,37 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
         except Exception:
             continue
 
-        conditions = flatten_and(ast)
+        branches = describe_triggered_branches(rule['formula'], record, is_new, label_map)
+
         seen = set()
         fields = []
-        for cond in conditions:
-            for field_name in extract_fields(cond):
-                val = record.get(field_name)
-                if val is not None and field_name not in seen:
-                    seen.add(field_name)
-                    fields.append({
-                        'api_name': field_name,
-                        'value': val,
-                        'suggestion': f'Change from {json.dumps(val)} to a different value',
-                    })
+        for branch_node in flatten_or(ast):
+            try:
+                if not evaluate(branch_node, record, is_new):
+                    continue
+            except Exception:
+                continue
+            for cond in flatten_and(branch_node):
+                fix = _fix_for_condition(cond, record, label_map)
+                for field_name in extract_fields(cond):
+                    val = record.get(field_name)
+                    if field_name not in seen and (val is not None or fix):
+                        seen.add(field_name)
+                        fields.append({
+                            'api_name': field_name,
+                            'value': val,
+                            'suggestion': fix or f'Change from {json.dumps(val)} to a different value',
+                        })
 
-        description = describe_rule(rule['formula'], label_map) or rule['error_message']
+        if branches:
+            message = '\n'.join(b['description'] for b in branches)
+        else:
+            message = rule['error_message']
+
         results.append({
             'rule': rule['name'],
-            'message': description,
+            'message': message,
+            'triggered_branches': branches,
             'fields': fields,
         })
 
@@ -1055,4 +1286,5 @@ if __name__ == '__main__':
     from quopilot import config
     token = getattr(config, 'GITHUB_TOKEN', None)
     rules = fetch_validation_rules(sys.argv[2], object_type, token)
-    print(explain_validation_errors(record, rules))
+    errors = get_validation_error_details(record, rules)
+    print(explain_validation_errors(errors, object_type=object_type, rule_count=len(rules)))
