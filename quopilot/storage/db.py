@@ -44,3 +44,8 @@ def get_field_metadata():
 def get_org_credentials():
     """Return the 'org_credentials' collection for per-org OAuth refresh tokens."""
     return get_db()["org_credentials"]
+
+
+def get_org_subscriptions():
+    """Return the 'org_subscriptions' collection for per-org subscription state."""
+    return get_db()["org_subscriptions"]

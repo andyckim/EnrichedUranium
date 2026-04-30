@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from quopilot import config
 from quopilot.storage.db import get_users, get_org_credentials
+from quopilot.subscription import ensure_trial
 
 log = logging.getLogger("quopilot.salesforce.oauth")
 
@@ -155,6 +156,10 @@ def upsert_user(identity):
         )
         user = users.find_one({"_id": user["_id"]})
         log.info("Updated existing user: %s (sf_id=%s)", user.get("username"), sf_user_id)
+
+    org_id = user.get("organization_id")
+    if org_id:
+        ensure_trial(org_id)
 
     return user
 

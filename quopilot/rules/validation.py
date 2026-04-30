@@ -224,7 +224,7 @@ def process_payload(payload, org_id=None):
     # Increment Prometheus metric for explanation request time
     with explain_duration.labels(object_type=object_type).time():
         errors = get_validation_error_details(record, rules, is_new=is_new, label_map=api_to_label)
-        explanation = explain_validation_errors(record, rules, is_new=is_new, label_map=api_to_label)
+        explanation = explain_validation_errors(errors, object_type=object_type, rule_count=len(rules))
 
     for error in errors:
         for field in error['fields']:

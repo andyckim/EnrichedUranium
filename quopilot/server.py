@@ -9,6 +9,7 @@ from flask_cors import CORS
 from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 
 from quopilot import config, sanitize
+from quopilot.subscription import get_org_subscription, subscription_info, is_active, activate_org
 
 from quopilot.rules.validation import process_payload, sync_validation_rules, sync_field_metadata
 from quopilot.rules.product import process_product_error, sync_product_rules
@@ -42,6 +43,16 @@ def _resolve_org_id():
     return org_id
 
 
+def _check_subscription(org_id):
+    """Return a 403 response if the org's subscription is not active, else None."""
+    sub = get_org_subscription(org_id) if org_id else None
+    if not is_active(sub):
+        status = subscription_info(sub)["status"]
+        log.warning("Subscription check failed for org=%s (status=%s)", org_id, status)
+        return jsonify({"error": "subscription_inactive", "status": status}), 403
+    return None
+
+
 @app.route("/api/explain", methods=["POST", "OPTIONS"])
 def explain():
     """Accept a validation-error payload from the extension and return explanations."""
@@ -68,6 +79,9 @@ def explain():
 
     try:
         org_id = _resolve_org_id()
+        denied = _check_subscription(org_id)
+        if denied:
+            return denied
         result = process_payload(payload, org_id=org_id)
         error_count = len(result.get("errors", [])) if isinstance(result, dict) else 0
         log.info("POST /api/explain — returned %d error(s)", error_count)
@@ -96,6 +110,9 @@ def explain_product_error():
 
     try:
         org_id = _resolve_org_id()
+        denied = _check_subscription(org_id)
+        if denied:
+            return denied
         result = process_product_error(payload, org_id=org_id)
         error_count = len(result.get("errors", []))
         log.info("POST /api/explain-product-error — matched %d rule(s)", error_count)
@@ -252,10 +269,13 @@ def auth_callback():
         log.info("GET /api/auth/callback — authenticated user %s (org=%s)",
                  user.get("username"), user.get("organization_id"))
 
+        org_id = user.get("organization_id")
+        sub = get_org_subscription(org_id) if org_id else None
         user_json = json.dumps({
             "salesforce_id": user["salesforce_id"],
             "display_name": user.get("display_name", ""),
             "email": user.get("email", ""),
+            "subscription": subscription_info(sub),
         })
         return f"""
         <html><body><script>
@@ -298,6 +318,8 @@ def auth_me():
 
     user["created_at"] = user["created_at"].isoformat()
     user["last_login"] = user["last_login"].isoformat()
+    org_id = user.get("organization_id")
+    user["subscription"] = subscription_info(get_org_subscription(org_id) if org_id else None)
     return jsonify(user)
 
 
@@ -362,6 +384,41 @@ def webhook_rule_change():
 
     threading.Thread(target=_do_sync, daemon=True).start()
     return jsonify({"status": "sync queued"}), 202
+
+
+@app.route("/api/admin/activate-org", methods=["POST"])
+def admin_activate_org():
+    """Activate a subscription for an org (sales-led provisioning).
+
+    Authorization: Bearer <WEBHOOK_SECRET>
+    Body: { "orgId": "00D...", "plan": "standard" }
+    """
+    secret = config.WEBHOOK_SECRET
+    if secret:
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or auth[7:] != secret:
+            log.warning("Admin activate-org rejected — invalid or missing secret")
+            return jsonify({"error": "Unauthorized"}), 401
+
+    payload = request.get_json()
+    if not payload:
+        return jsonify({"error": "Missing JSON payload"}), 400
+
+    org_id = payload.get("orgId")
+    plan = payload.get("plan", "standard")
+
+    if not org_id:
+        return jsonify({"error": "Missing orgId"}), 400
+
+    try:
+        org_id = sanitize.salesforce_id(org_id)
+        plan = sanitize.text(plan, max_len=50)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    activate_org(org_id, plan=plan)
+    log.info("Admin activated subscription for org=%s (plan=%s)", org_id, plan)
+    return jsonify({"status": "activated", "org_id": org_id, "plan": plan})
 
 
 @app.route("/metrics")
