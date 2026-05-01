@@ -8,12 +8,16 @@ Usage:
     python -m quopilot.rules.formula <record_json_file> <github_repo_url>
 """
 
+import hashlib
+import logging
 import math
 import re
 import sys
 import json
 import xml.etree.ElementTree as ET
 import requests
+
+log = logging.getLogger("quopilot.rules.formula")
 
 
 # ── Tokenizer ──
@@ -1022,6 +1026,137 @@ def describe_rule(formula_str, label_map=None):
         return None
 
 
+_INADEQUATE_FUNCS = {
+    'ISCHANGED', 'PRIORVALUE', 'ISNEW',
+    'NULLVALUE', 'BLANKVALUE',
+    'ABS', 'MAX', 'MIN', 'CEILING', 'FLOOR', 'ROUND', 'SQRT', 'LOG', 'LN',
+}
+_LEAKED_TERMS = {'PRIORVALUE', 'ISCHANGED', 'NULLVALUE', 'BLANKVALUE', 'CASESAFEID', '__c'}
+
+_llm_cache = {}
+_LLM_CACHE_MAX = 512
+
+
+def _contains_func(node, names):
+    """Return True if the AST subtree contains any FuncCall with a name in names."""
+    if isinstance(node, FuncCall):
+        if node.name in names:
+            return True
+        return any(_contains_func(a, names) for a in node.args)
+    if isinstance(node, BinOp):
+        return _contains_func(node.left, names) or _contains_func(node.right, names)
+    if isinstance(node, UnaryOp):
+        return _contains_func(node.operand, names)
+    return False
+
+
+def _ast_depth(node, _d=0):
+    """Return the maximum nesting depth of the AST."""
+    if isinstance(node, (Literal, FieldRef)):
+        return _d
+    if isinstance(node, UnaryOp):
+        return _ast_depth(node.operand, _d + 1)
+    if isinstance(node, BinOp):
+        return max(_ast_depth(node.left, _d + 1), _ast_depth(node.right, _d + 1))
+    if isinstance(node, FuncCall):
+        if not node.args:
+            return _d
+        return max(_ast_depth(a, _d + 1) for a in node.args)
+    return _d
+
+
+def _condition_count(node):
+    """Count the number of leaf conditions (non-logical nodes) in the AST."""
+    if isinstance(node, (Literal, FieldRef)):
+        return 1
+    if isinstance(node, UnaryOp):
+        return _condition_count(node.operand)
+    if isinstance(node, BinOp):
+        if node.op in ('&&', '||'):
+            return _condition_count(node.left) + _condition_count(node.right)
+        return 1
+    if isinstance(node, FuncCall):
+        if node.name in ('AND', 'OR', 'NOT', 'IF'):
+            return sum(_condition_count(a) for a in node.args)
+        return 1
+    return 1
+
+
+def _is_adequate(description, branch_node, fixes):
+    """Return False if the non-LLM explanation is too weak to show the user."""
+    if _contains_func(branch_node, _INADEQUATE_FUNCS):
+        return False
+    if _ast_depth(branch_node) > 2:
+        return False
+    if any(term in description for term in _LEAKED_TERMS):
+        return False
+    if not fixes and _condition_count(branch_node) > 1:
+        return False
+    return True
+
+
+def _llm_explain_branch(description, branch_node, record, label_map):
+    """Call Claude to rewrite an inadequate branch explanation. Returns {description, fix} or None."""
+    from quopilot import config
+    if not config.ANTHROPIC_API_KEY:
+        return None
+
+    field_names = extract_fields(branch_node)
+    field_values = {
+        (label_map.get(f) or f): record.get(f)
+        for f in sorted(field_names)
+    }
+    cache_key = hashlib.sha256(
+        (description + json.dumps(field_values, sort_keys=True, default=str)).encode()
+    ).hexdigest()
+
+    if cache_key in _llm_cache:
+        return _llm_cache[cache_key]
+
+    field_lines = '\n'.join(
+        f"  {name}: {json.dumps(val, default=str)}"
+        for name, val in field_values.items()
+    )
+
+    try:
+        import anthropic
+        client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
+        response = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=256,
+            system=(
+                "You are a Salesforce validation rule explainer. Convert technical validation "
+                "conditions into plain English for non-technical business users.\n"
+                "Output ONLY valid JSON with exactly two keys:\n"
+                '  "description": one clear sentence explaining why the record failed\n'
+                '  "fix": one actionable sentence telling the user exactly what to change\n'
+                "Do not use technical terms like ISCHANGED, PRIORVALUE, NULLVALUE, formula syntax, "
+                "or API names ending in __c. Synthesize all conditions into a single coherent meaning."
+            ),
+            messages=[{
+                "role": "user",
+                "content": (
+                    f"This validation condition failed:\n\n"
+                    f"Technical description: {description}\n\n"
+                    f"Field values at time of failure:\n{field_lines}\n\n"
+                    f"Rewrite as a plain-English explanation and fix for the end user."
+                ),
+            }],
+        )
+        raw = response.content[0].text.strip()
+        result = json.loads(raw)
+        if 'description' not in result or 'fix' not in result:
+            raise ValueError("Missing required keys")
+    except Exception as e:
+        log.warning("LLM explain fallback failed: %s", e)
+        return None
+
+    if len(_llm_cache) >= _LLM_CACHE_MAX:
+        _llm_cache.pop(next(iter(_llm_cache)))
+    _llm_cache[cache_key] = result
+    return result
+
+
 def describe_triggered_branches(formula_str, record, is_new=True, label_map=None):
     """Find which top-level OR branches triggered and return targeted descriptions + fixes.
 
@@ -1052,6 +1187,13 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
             if fix and fix not in seen_fixes:
                 seen_fixes.add(fix)
                 fixes.append(fix)
+
+        if not _is_adequate(description, branch, fixes):
+            llm = _llm_explain_branch(description, branch, record, label_map)
+            if llm:
+                log.debug("LLM fallback used for branch: %s", description[:60])
+                description = llm['description']
+                fixes = [llm['fix']]
 
         results.append({'description': description, 'fixes': fixes})
 
