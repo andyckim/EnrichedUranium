@@ -35,7 +35,7 @@ def _ns(org_id):
 # ── In-memory backend ──
 
 _lock = threading.Lock()
-_mem = {}   # namespace -> {"product_rules": [], "validation_rules": {}, "field_metadata": {}}
+_mem = {}   # namespace -> {"product_rules": [], "validation_rules_by_name": {}, "rule_message_index": {}, "field_metadata": {}}
 _mem_ts = {}  # cache key -> datetime
 
 
@@ -43,7 +43,8 @@ def _ensure_ns(ns):
     if ns not in _mem:
         _mem[ns] = {
             "product_rules": [],
-            "validation_rules": {},
+            "validation_rules_by_name": {},
+            "rule_message_index": {},
             "field_metadata": {},
         }
 
@@ -126,8 +127,14 @@ def store_validation_rules(object_type, rules, org_id=None):
         return _redis_store_validation_rules(object_type, rules, org_id)
     with _lock:
         _ensure_ns(ns)
-        _mem[ns]["validation_rules"][object_type] = list(rules)
-        _touch(f"{ns}:validation_rules:{object_type}")
+        _mem[ns]["validation_rules_by_name"][object_type] = {r["name"]: r for r in rules if r.get("name")}
+        index = {}
+        for r in rules:
+            msg = r.get("error_message", "")
+            if msg and r.get("name"):
+                index.setdefault(msg, []).append(r["name"])
+        _mem[ns]["rule_message_index"][object_type] = index
+        _touch(f"{ns}:validation_rules_by_name:{object_type}")
 
 
 def load_validation_rules(object_type, org_id=None):
@@ -143,12 +150,46 @@ def load_validation_rules(object_type, org_id=None):
         return rules
     with _lock:
         _ensure_ns(ns)
-        if not _is_fresh(f"{ns}:validation_rules:{object_type}"):
+        if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
             log.debug("Validation rule cache expired or empty for %s [ns=%s]", object_type, ns)
             return []
-        rules = list(_mem[ns]["validation_rules"].get(object_type, []))
+        rules = list(_mem[ns]["validation_rules_by_name"].get(object_type, {}).values())
         log.debug("Loaded %d validation rule(s) for %s from memory [ns=%s]", len(rules), object_type, ns)
         return rules
+
+
+def load_rules_by_messages(object_type, messages, org_id=None):
+    """Return cached validation rules whose error_message matches any of the given messages.
+
+    Uses a pre-built message→name index at lookup time so no rule scanning is needed.
+    Returns empty list if no rules match (caller should fall back to all rules).
+    """
+    if not messages:
+        return []
+    ns = _ns(org_id)
+    if _BACKEND == "mongodb":
+        rules = _mongo_load_rules_by_messages(object_type, messages)
+        log.debug("Message-matched %d rule(s) for %s from MongoDB", len(rules), object_type)
+        return rules
+    if _BACKEND == "redis":
+        rules = _redis_load_rules_by_messages(object_type, messages, org_id)
+        log.debug("Message-matched %d rule(s) for %s from Redis [ns=%s]", len(rules), object_type, ns)
+        return rules
+    with _lock:
+        _ensure_ns(ns)
+        if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
+            return []
+        index = _mem[ns]["rule_message_index"].get(object_type, {})
+        by_name = _mem[ns]["validation_rules_by_name"].get(object_type, {})
+        matched = []
+        seen = set()
+        for msg in messages:
+            for name in index.get(msg, []):
+                if name not in seen and name in by_name:
+                    matched.append(by_name[name])
+                    seen.add(name)
+        log.debug("Message-matched %d rule(s) for %s from memory [ns=%s]", len(matched), object_type, ns)
+        return matched
 
 
 # ── Field metadata ──
@@ -251,15 +292,38 @@ def _redis_load_product_rules(org_id):
 
 def _redis_store_validation_rules(object_type, rules, org_id):
     r = _get_redis()
-    key = _redis_key(org_id, "validation_rules", object_type)
-    r.set(key, json.dumps(rules), ex=_TTL)
+    by_name = {rule["name"]: rule for rule in rules if rule.get("name")}
+    r.set(_redis_key(org_id, "validation_rules_by_name", object_type), json.dumps(by_name), ex=_TTL)
+    index = {}
+    for rule in rules:
+        msg = rule.get("error_message", "")
+        if msg and rule.get("name"):
+            index.setdefault(msg, []).append(rule["name"])
+    r.set(_redis_key(org_id, "rule_message_index", object_type), json.dumps(index), ex=_TTL)
 
 
 def _redis_load_validation_rules(object_type, org_id):
     r = _get_redis()
-    key = _redis_key(org_id, "validation_rules", object_type)
-    data = r.get(key)
-    return json.loads(data) if data else []
+    data = r.get(_redis_key(org_id, "validation_rules_by_name", object_type))
+    return list(json.loads(data).values()) if data else []
+
+
+def _redis_load_rules_by_messages(object_type, messages, org_id):
+    r = _get_redis()
+    index_data = r.get(_redis_key(org_id, "rule_message_index", object_type))
+    by_name_data = r.get(_redis_key(org_id, "validation_rules_by_name", object_type))
+    if not index_data or not by_name_data:
+        return []
+    index = json.loads(index_data)
+    by_name = json.loads(by_name_data)
+    matched = []
+    seen = set()
+    for msg in messages:
+        for name in index.get(msg, []):
+            if name not in seen and name in by_name:
+                matched.append(by_name[name])
+                seen.add(name)
+    return matched
 
 
 def _redis_store_field_metadata(object_type, label_to_api, org_id):
@@ -348,6 +412,14 @@ def _mongo_store_field_metadata(object_type, label_to_api):
         }},
         upsert=True,
     )
+
+
+def _mongo_load_rules_by_messages(object_type, messages):
+    from quopilot.storage.db import get_validation_rules
+    return list(get_validation_rules().find(
+        {"object_type": object_type, "error_message": {"$in": list(messages)}},
+        {"_id": 0},
+    ))
 
 
 def _mongo_load_field_metadata(object_type):

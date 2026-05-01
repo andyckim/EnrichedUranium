@@ -174,15 +174,6 @@ def payload_to_record(payload):
     return record
 
 
-def update_record_with_error(record, highlighted_fields):
-    """Overwrite record values with the highlighted (errored) field values."""
-    for field in highlighted_fields:
-        name = field.get("name")
-        if name and name in record:
-            record[name] = field.get("value")
-    return record
-
-
 def process_payload(payload, org_id=None):
     """Take a content.js validation-error payload, convert it to a
     Salesforce record, and return the validation error explanation.
@@ -210,14 +201,15 @@ def process_payload(payload, org_id=None):
         if label in record and api_name not in record:
             record[api_name] = record[label]
 
-    highlighted_fields = payload.get("highlightedFields")
-    if highlighted_fields:
-        log.debug("Applying %d highlighted field override(s)", len(highlighted_fields))
-        record = update_record_with_error(record, highlighted_fields)
-
     api_to_label = {v: k for k, v in label_map.items()}
 
-    rules = _get_cached_rules(object_type, org_id=org_id)
+    error_messages = set(m.strip() for m in payload.get("errorMessages", []) if m and m.strip())
+    candidate_rules = cache.load_rules_by_messages(object_type, error_messages, org_id=org_id)
+    if candidate_rules:
+        log.info("Matched %d rule(s) by error message — skipping full rule scan (org=%s)", len(candidate_rules), org_id or "global")
+        rules = candidate_rules
+    else:
+        rules = _get_cached_rules(object_type, org_id=org_id)
 
     log.debug("Evaluating %d validation rule(s) against record", len(rules))
 
