@@ -12,6 +12,7 @@ from quopilot import config, sanitize
 from quopilot.subscription import get_org_subscription, subscription_info, is_active, activate_org
 
 from quopilot.rules.validation import process_payload, sync_validation_rules, sync_field_metadata
+from quopilot.storage import cache
 from quopilot.rules.product import process_product_error, sync_product_rules
 from quopilot.jira import create_jira_ticket, get_user_escalations
 from quopilot.salesforce.oauth import create_authorize_url, exchange_code, upsert_user
@@ -51,6 +52,24 @@ def _check_subscription(org_id):
         log.warning("Subscription check failed for org=%s (status=%s)", org_id, status)
         return jsonify({"error": "subscription_inactive", "status": status}), 403
     return None
+
+
+def _lazy_sync_org(org_id):
+    """Background sync of all SYNC_OBJECT_TYPES for an org whose cache is cold."""
+    def _run():
+        for object_type in config.SYNC_OBJECT_TYPES:
+            if cache.load_validation_rules(object_type, org_id):
+                log.debug("Cache already warm for org=%s objectType=%s — skipping", org_id, object_type)
+                continue
+            try:
+                rule_count = sync_validation_rules(object_type, org_id=org_id)
+                meta_count = sync_field_metadata(object_type, org_id=org_id)
+                log.info("Lazy sync complete for org=%s objectType=%s: %d rule(s), %d field(s)",
+                         org_id, object_type, rule_count, meta_count)
+            except Exception as e:
+                log.error("Lazy sync failed for org=%s objectType=%s: %s", org_id, object_type, e)
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 @app.route("/api/explain", methods=["POST", "OPTIONS"])
@@ -270,6 +289,8 @@ def auth_callback():
                  user.get("username"), user.get("organization_id"))
 
         org_id = user.get("organization_id")
+        if org_id:
+            _lazy_sync_org(org_id)
         sub = get_org_subscription(org_id) if org_id else None
         user_json = json.dumps({
             "salesforce_id": user["salesforce_id"],
