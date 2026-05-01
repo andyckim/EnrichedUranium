@@ -13,7 +13,7 @@ from quopilot.storage.db import get_escalations
 log = logging.getLogger("quopilot.jira")
 
 
-def _build_description(record_id, rule, all_fields):
+def _build_description(record_id, rule, all_fields, error_message=None):
     """Build an Atlassian Document Format description."""
     table_rows = []
     for f in all_fields:
@@ -53,26 +53,33 @@ def _build_description(record_id, rule, all_fields):
         ],
     }
 
-    return {
-        "version": 1,
-        "type": "doc",
-        "content": [
-            {"type": "paragraph", "content": [
-                {"type": "text", "text": "Validation Rule: ", "marks": [{"type": "strong"}]},
-                {"type": "text", "text": rule or ""},
-            ]},
-            {"type": "paragraph", "content": [
-                {"type": "text", "text": "Record ID: ", "marks": [{"type": "strong"}]},
-                {"type": "text", "text": record_id or ""},
-            ]},
-            {"type": "expand", "attrs": {"title": "Field Values at Time of Error"}, "content": [
-                {"type": "table", "attrs": {"layout": "default"}, "content": [
-                    table_header,
-                    *table_rows,
-                ]},
-            ]},
-        ],
-    }
+    content = []
+
+    if rule:
+        content.append({"type": "paragraph", "content": [
+            {"type": "text", "text": "Validation Rule: ", "marks": [{"type": "strong"}]},
+            {"type": "text", "text": rule},
+        ]})
+
+    content.append({"type": "paragraph", "content": [
+        {"type": "text", "text": "Record ID: ", "marks": [{"type": "strong"}]},
+        {"type": "text", "text": record_id or ""},
+    ]})
+
+    if error_message:
+        content.append({"type": "paragraph", "content": [
+            {"type": "text", "text": "Salesforce Error: ", "marks": [{"type": "strong"}]},
+            {"type": "text", "text": error_message},
+        ]})
+
+    content.append({"type": "expand", "attrs": {"title": "Field Values at Time of Error"}, "content": [
+        {"type": "table", "attrs": {"layout": "default"}, "content": [
+            table_header,
+            *table_rows,
+        ]},
+    ]})
+
+    return {"version": 1, "type": "doc", "content": content}
 
 
 def _basic_auth():
@@ -82,7 +89,7 @@ def _basic_auth():
     return base64.b64encode(f"{email}:{token}".encode()).decode()
 
 
-def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None, org_id=None):
+def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None, org_id=None, error_message=None):
     """Create a Jira ticket and store the escalation in MongoDB.
 
     Args:
@@ -99,11 +106,12 @@ def create_jira_ticket(record_id, rule, all_fields, salesforce_id=None, org_id=N
 
     log.info("Creating Jira ticket: rule='%s' recordId=%s project=%s", rule, record_id, project_key)
 
+    summary = f"Validation error: {rule} on {record_id}" if rule else f"Unmatched validation error on {record_id}"
     payload = {
         "fields": {
             "project": {"key": project_key},
-            "summary": f"Validation error: {rule} on {record_id}",
-            "description": _build_description(record_id, rule, all_fields),
+            "summary": summary,
+            "description": _build_description(record_id, rule, all_fields, error_message=error_message),
             "issuetype": {"name": getattr(config, "JIRA_ISSUE_TYPE", "Bug")},
         }
     }

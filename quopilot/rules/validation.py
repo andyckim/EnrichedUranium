@@ -237,6 +237,18 @@ def process_payload(payload, org_id=None):
             org_id=org_id or "global",
         ).inc()
 
+    if not errors:
+        raw_messages = [m for m in payload.get("errorMessages", []) if m]
+        if raw_messages:
+            log.warning("No rules matched for %s/%s — returning unmatched fallback", object_type, record_id)
+            errors = [{
+                'rule': None,
+                'message': ' '.join(raw_messages),
+                'triggered_branches': [],
+                'fields': [],
+                'unmatched': True,
+            }]
+
     log.info("Validation analysis complete: %d triggered rule(s) for %s/%s", len(errors), object_type, record_id)
 
     return {

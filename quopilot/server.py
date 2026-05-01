@@ -203,11 +203,13 @@ def report_error():
             payload["salesforce_id"] = sanitize.salesforce_id(payload["salesforce_id"])
         if payload.get("rule"):
             payload["rule"] = sanitize.text(payload["rule"], max_len=255)
+        if payload.get("errorMessage"):
+            payload["errorMessage"] = sanitize.text(payload["errorMessage"], max_len=500)
     except ValueError as e:
         log.warning("POST /api/report-error — invalid input: %s", e)
         return jsonify({"error": str(e)}), 400
 
-    rule = payload.get("rule", "unknown")
+    rule = payload.get("rule") or "unmatched"
     record_id = payload.get("recordId", "unknown")
     log.info("POST /api/report-error — rule='%s' recordId=%s", rule, record_id)
 
@@ -219,6 +221,7 @@ def report_error():
             all_fields=payload.get("allFields", []),
             salesforce_id=payload.get("salesforce_id"),
             org_id=org_id,
+            error_message=payload.get("errorMessage"),
         )
         log.info("POST /api/report-error — created Jira ticket %s", result.get("key"))
         return jsonify(result)
