@@ -1438,6 +1438,22 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
     return results
 
 
+def _extract_field_ref(node):
+    """Return the first FieldRef api_name found anywhere in an AST node, or None."""
+    if isinstance(node, FieldRef):
+        return node.name
+    if isinstance(node, BinOp):
+        return _extract_field_ref(node.left) or _extract_field_ref(node.right)
+    if isinstance(node, UnaryOp):
+        return _extract_field_ref(node.operand)
+    if isinstance(node, FuncCall):
+        for arg in node.args:
+            result = _extract_field_ref(arg)
+            if result:
+                return result
+    return None
+
+
 def get_at_risk_details(record, rules, is_new=True, label_map=None):
     """Return rules that are one field change away from firing.
 
@@ -1475,10 +1491,8 @@ def get_at_risk_details(record, rules, is_new=True, label_map=None):
             if len(unsatisfied) == 1:
                 cond = unsatisfied[0]
                 description = describe_formula(cond, label_map)
-                fix = _fix_for_condition(cond, record, label_map)
                 at_risk_branches.append({
                     'description': description,
-                    'fix': fix,
                 })
 
         if at_risk_branches:
