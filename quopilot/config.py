@@ -68,6 +68,9 @@ SYNC_OBJECT_TYPES = [t.strip() for t in _raw_object_types.split(",") if t.strip(
 # ── Anthropic (LLM fallback for formula explanations) ──
 ANTHROPIC_API_KEY = _optional("ANTHROPIC_API_KEY")
 
+# ── Feature flags ──
+QUOTE_HEALTH_ENABLED = _optional("QUOTE_HEALTH_ENABLED", "true").lower() == "true"
+
 # ── Salesforce OAuth (end-user login) ──
 SF_OAUTH_CLIENT_ID = _optional("SF_OAUTH_CLIENT_ID") or SF_CLIENT_ID
 SF_OAUTH_CLIENT_SECRET = _require("SF_OAUTH_CLIENT_SECRET")

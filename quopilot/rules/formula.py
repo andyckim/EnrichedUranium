@@ -719,7 +719,12 @@ def _fix_for_condition(node, record, label_map=None):
         if left_name:
             field = _humanize_field(left_name, lm)
             current = record.get(left_name)
-            suffix = f' (currently {json.dumps(current)})' if current is not None else ''
+            if isinstance(current, bool):
+                suffix = f' (currently {"checked" if current else "unchecked"})'
+            elif current is not None:
+                suffix = f' (currently {json.dumps(current)})'
+            else:
+                suffix = ''
             right_desc = describe_formula(node.right, lm)
 
             if op == '=' and isinstance(node.right, Literal):
@@ -794,9 +799,9 @@ def describe_formula(node, label_map=None):
 
     if isinstance(node, Literal):
         if node.value is True:
-            return "always"
+            return "true"
         if node.value is False:
-            return "never"
+            return "false"
         if node.value is None:
             return "blank"
         if isinstance(node.value, str):
@@ -807,6 +812,10 @@ def describe_formula(node, label_map=None):
         return _humanize_field(node.name, lm)
 
     if isinstance(node, UnaryOp):
+        if node.op == '!' and isinstance(node.operand, FuncCall) and node.operand.name == 'ISPICKVAL':
+            field = describe_formula(node.operand.args[0], lm)
+            val = describe_formula(node.operand.args[1], lm)
+            return f"{field} is not set to {val}"
         inner = describe_formula(node.operand, lm)
         if node.op == '!':
             return f"it is not the case that {inner}"
@@ -825,6 +834,13 @@ def describe_formula(node, label_map=None):
                 field = describe_formula(a[0], lm)
                 plain = _regex_to_plain_english(a[1].value) if isinstance(a[1], Literal) and isinstance(a[1].value, str) else describe_formula(a[1], lm)
                 return f"{field} does not match {plain}"
+
+        if node.op == '=' and isinstance(node.right, Literal) and isinstance(node.right.value, bool):
+            field = describe_formula(node.left, lm)
+            return f"{field} is {'checked' if node.right.value else 'unchecked'}"
+        if node.op == '!=' and isinstance(node.right, Literal) and isinstance(node.right.value, bool):
+            field = describe_formula(node.left, lm)
+            return f"{field} is {'unchecked' if node.right.value else 'checked'}"
 
         left = describe_formula(node.left, lm)
         right = describe_formula(node.right, lm)
@@ -872,6 +888,12 @@ def describe_formula(node, label_map=None):
             return describe_formula(a[0], lm)
 
         if n == 'AND':
+            blank_args = [x for x in a if isinstance(x, FuncCall) and x.name in ('ISBLANK', 'ISNULL')]
+            guard_args = [x for x in a if x not in blank_args]
+            if blank_args and guard_args:
+                guards = ', '.join(describe_formula(x, lm) for x in guard_args)
+                field = describe_formula(blank_args[0].args[0], lm)
+                return f"If {guards}, {field} cannot be blank"
             parts = [describe_formula(x, lm) for x in a]
             if len(parts) == 2:
                 return f"{parts[0]}, and {parts[1]}"
@@ -884,14 +906,19 @@ def describe_formula(node, label_map=None):
             return 'either ' + ', '.join(parts[:-1]) + f', or {parts[-1]}'
 
         if n == 'NOT':
-            return f"it is not the case that {describe_formula(a[0], lm)}"
+            inner = a[0]
+            if isinstance(inner, FuncCall) and inner.name == 'ISPICKVAL':
+                field = describe_formula(inner.args[0], lm)
+                val = describe_formula(inner.args[1], lm)
+                return f"{field} is not set to {val}"
+            return f"it is not the case that {describe_formula(inner, lm)}"
 
         if n == 'IF':
             cond = describe_formula(a[0], lm)
+            if isinstance(a[1], Literal) and a[1].value is True and isinstance(a[2], Literal) and a[2].value is False:
+                return cond
             then = describe_formula(a[1], lm)
             els = describe_formula(a[2], lm)
-            if then == "always" and els == "never":
-                return cond
             return f"if {cond} then {then}, otherwise {els}"
 
         if n in ('ISBLANK', 'ISNULL'):
@@ -1407,6 +1434,59 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
             'triggered_branches': branches,
             'fields': fields,
         })
+
+    return results
+
+
+def get_at_risk_details(record, rules, is_new=True, label_map=None):
+    """Return rules that are one field change away from firing.
+
+    For each rule that does not currently fire, inspects every OR branch.
+    If all AND conditions in a branch are satisfied except exactly one,
+    that branch is 'at risk'. Returns a list of at-risk rule dicts with
+    the unsatisfied condition described and the fix suggestion.
+    """
+    results = []
+    for rule in rules:
+        try:
+            ast = parse_formula(rule['formula'])
+            if evaluate(ast, record, is_new):
+                continue
+        except Exception:
+            continue
+
+        at_risk_branches = []
+        for branch_node in flatten_or(ast):
+            try:
+                if evaluate(branch_node, record, is_new):
+                    continue
+            except Exception:
+                continue
+
+            conditions = list(flatten_and(branch_node))
+            unsatisfied = []
+            for cond in conditions:
+                try:
+                    if not evaluate(cond, record, is_new):
+                        unsatisfied.append(cond)
+                except Exception:
+                    unsatisfied.append(cond)
+
+            if len(unsatisfied) == 1:
+                cond = unsatisfied[0]
+                description = describe_formula(cond, label_map)
+                fix = _fix_for_condition(cond, record, label_map)
+                at_risk_branches.append({
+                    'description': description,
+                    'fix': fix,
+                })
+
+        if at_risk_branches:
+            results.append({
+                'rule': rule['name'],
+                'error_message': rule.get('error_message', ''),
+                'at_risk_branches': at_risk_branches,
+            })
 
     return results
 

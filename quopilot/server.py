@@ -11,7 +11,7 @@ from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 from quopilot import config, sanitize
 from quopilot.subscription import get_org_subscription, subscription_info, is_active, activate_org
 
-from quopilot.rules.validation import process_payload, sync_validation_rules, sync_field_metadata
+from quopilot.rules.validation import process_payload, process_health_payload, sync_validation_rules, sync_field_metadata
 from quopilot.storage import cache
 from quopilot.rules.product import process_product_error, sync_product_rules
 from quopilot.jira import create_jira_ticket, get_user_escalations
@@ -107,6 +107,38 @@ def explain():
         return jsonify(result)
     except Exception as e:
         log.exception("POST /api/explain — failed")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/quote-health", methods=["POST", "OPTIONS"])
+def quote_health():
+    """Return a health score for the current quote field state."""
+    if request.method == "OPTIONS":
+        return "", 204
+    if not config.QUOTE_HEALTH_ENABLED:
+        return jsonify({"error": "feature_disabled"}), 404
+
+    payload = request.get_json()
+    if not payload:
+        return jsonify({"error": "Missing JSON payload"}), 400
+
+    try:
+        if payload.get("objectType"):
+            payload["objectType"] = sanitize.object_type(payload["objectType"])
+        if payload.get("recordId"):
+            payload["recordId"] = sanitize.salesforce_id(payload["recordId"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    try:
+        org_id = _resolve_org_id()
+        denied = _check_subscription(org_id)
+        if denied:
+            return denied
+        result = process_health_payload(payload, org_id=org_id)
+        return jsonify(result)
+    except Exception as e:
+        log.exception("POST /api/quote-health — failed")
         return jsonify({"error": str(e)}), 500
 
 

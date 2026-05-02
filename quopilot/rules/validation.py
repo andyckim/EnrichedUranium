@@ -23,6 +23,7 @@ from quopilot.metrics import rule_triggers, explain_duration, sync_duration
 from quopilot.rules.formula import (
     explain_validation_errors,
     get_validation_error_details,
+    get_at_risk_details,
     fetch_validation_rules,
     fetch_validation_rules_tooling,
 )
@@ -246,4 +247,54 @@ def process_payload(payload, org_id=None):
     return {
         'explanation': explanation,
         'errors': errors,
+    }
+
+
+def process_health_payload(payload, org_id=None):
+    """Evaluate current field values against all cached rules and return health status.
+
+    Returns:
+        Dict with:
+          - 'status': 'green' | 'yellow' | 'red'
+          - 'failing': list of rules currently firing (would fail on save)
+          - 'at_risk': list of rules one field change away from firing
+    """
+    object_type = payload.get("objectType")
+    if not object_type:
+        return {"status": "green", "failing": [], "at_risk": []}
+
+    record_id = payload.get("recordId")
+    is_new = record_id is None
+    log.info("Health check: objectType=%s recordId=%s (org=%s)", object_type, record_id, org_id or "global")
+
+    label_map = _get_cached_label_map(object_type, org_id=org_id)
+    record = payload_to_record(payload)
+
+    for label, api_name in label_map.items():
+        if label in record and api_name not in record:
+            record[api_name] = record[label]
+
+    api_to_label = {v: k for k, v in label_map.items()}
+    rules = _get_cached_rules(object_type, org_id=org_id)
+
+    failing = get_validation_error_details(record, rules, is_new=is_new, label_map=api_to_label)
+    for error in failing:
+        for field in error['fields']:
+            field['label'] = api_to_label.get(field['api_name'], field['api_name'])
+
+    at_risk = get_at_risk_details(record, rules, is_new=is_new, label_map=api_to_label)
+
+    if failing:
+        status = 'red'
+    elif at_risk:
+        status = 'yellow'
+    else:
+        status = 'green'
+
+    log.info("Health check result: status=%s failing=%d at_risk=%d", status, len(failing), len(at_risk))
+
+    return {
+        'status': status,
+        'failing': failing,
+        'at_risk': at_risk,
     }
