@@ -16,6 +16,7 @@ the "_global" namespace is used for backward compatibility.
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timezone
 
 from quopilot import config
@@ -35,7 +36,7 @@ def _ns(org_id):
 # ── In-memory backend ──
 
 _lock = threading.Lock()
-_mem = {}   # namespace -> {"product_rules": [], "validation_rules_by_name": {}, "rule_message_index": {}, "field_metadata": {}}
+_mem = {}   # namespace -> {"product_rules": [], "validation_rules_by_name": {}, "rule_message_index": {}, "prior_field_index": {}, "field_metadata": {}}
 _mem_ts = {}  # cache key -> datetime
 
 
@@ -45,6 +46,7 @@ def _ensure_ns(ns):
             "product_rules": [],
             "validation_rules_by_name": {},
             "rule_message_index": {},
+            "prior_field_index": {},
             "field_metadata": {},
         }
 
@@ -76,6 +78,38 @@ def _get_redis():
 
 def _redis_key(org_id, *parts):
     return ":".join([_ns(org_id)] + list(parts))
+
+
+# ── L1 in-process cache (Redis backend only) ──
+# Eliminates Redis round-trips for stable metadata (field maps, validation rules).
+# Sits in front of Redis: hit → return immediately, miss → fetch Redis + populate.
+# Evicted explicitly on store so syncs propagate without waiting for TTL.
+
+_L1_TTL = 300  # 5 minutes
+_l1_lock = threading.Lock()
+_l1: dict = {}
+_l1_ts: dict = {}
+
+
+def _l1_get(key):
+    with _l1_lock:
+        ts = _l1_ts.get(key)
+        if ts and (time.time() - ts) < _L1_TTL:
+            return _l1.get(key)
+    return None
+
+
+def _l1_set(key, value):
+    with _l1_lock:
+        _l1[key] = value
+        _l1_ts[key] = time.time()
+
+
+def _l1_evict(*keys):
+    with _l1_lock:
+        for key in keys:
+            _l1.pop(key, None)
+            _l1_ts.pop(key, None)
 
 
 # ── Product rules ──
@@ -129,11 +163,14 @@ def store_validation_rules(object_type, rules, org_id=None):
         _ensure_ns(ns)
         _mem[ns]["validation_rules_by_name"][object_type] = {r["name"]: r for r in rules if r.get("name")}
         index = {}
+        prior_fields_union = set()
         for r in rules:
             msg = r.get("error_message", "")
             if msg and r.get("name"):
                 index.setdefault(msg, []).append(r["name"])
+            prior_fields_union |= set(r.get("prior_fields") or [])
         _mem[ns]["rule_message_index"][object_type] = index
+        _mem[ns]["prior_field_index"][object_type] = sorted(prior_fields_union)
         _touch(f"{ns}:validation_rules_by_name:{object_type}")
 
 
@@ -190,6 +227,28 @@ def load_rules_by_messages(object_type, messages, org_id=None):
                     seen.add(name)
         log.debug("Message-matched %d rule(s) for %s from memory [ns=%s]", len(matched), object_type, ns)
         return matched
+
+
+def load_prior_field_index(object_type, org_id=None):
+    """Return the union of fields referenced by PRIORVALUE/ISCHANGED across all rules
+    for this object type. Empty list if no rules need prior values.
+
+    Built at sync time so request-time prior-value fetches don't require iterating rules.
+    """
+    ns = _ns(org_id)
+    if _BACKEND == "mongodb":
+        fields = _mongo_load_prior_field_index(object_type)
+        log.debug("Prior field index for %s from MongoDB: %s", object_type, fields)
+        return fields
+    if _BACKEND == "redis":
+        fields = _redis_load_prior_field_index(object_type, org_id)
+        log.debug("Prior field index for %s from Redis [ns=%s]: %s", object_type, ns, fields)
+        return fields
+    with _lock:
+        _ensure_ns(ns)
+        if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
+            return []
+        return list(_mem[ns]["prior_field_index"].get(object_type, []))
 
 
 # ── Field metadata ──
@@ -291,52 +350,98 @@ def _redis_load_product_rules(org_id):
 
 
 def _redis_store_validation_rules(object_type, rules, org_id):
+    _l1_evict(
+        ("validation_rules_by_name", org_id, object_type),
+        ("rule_message_index", org_id, object_type),
+        ("prior_field_index", org_id, object_type),
+    )
     r = _get_redis()
     by_name = {rule["name"]: rule for rule in rules if rule.get("name")}
     r.set(_redis_key(org_id, "validation_rules_by_name", object_type), json.dumps(by_name), ex=_TTL)
     index = {}
+    prior_fields_union = set()
     for rule in rules:
         msg = rule.get("error_message", "")
         if msg and rule.get("name"):
             index.setdefault(msg, []).append(rule["name"])
+        prior_fields_union |= set(rule.get("prior_fields") or [])
     r.set(_redis_key(org_id, "rule_message_index", object_type), json.dumps(index), ex=_TTL)
+    r.set(_redis_key(org_id, "prior_field_index", object_type), json.dumps(sorted(prior_fields_union)), ex=_TTL)
 
 
 def _redis_load_validation_rules(object_type, org_id):
+    l1_key = ("validation_rules_by_name", org_id, object_type)
+    cached = _l1_get(l1_key)
+    if cached is not None:
+        log.debug("L1 hit: validation_rules_by_name for %s (org=%s)", object_type, org_id or "global")
+        return list(cached.values())
     r = _get_redis()
     data = r.get(_redis_key(org_id, "validation_rules_by_name", object_type))
-    return list(json.loads(data).values()) if data else []
+    if not data:
+        return []
+    by_name = json.loads(data)
+    _l1_set(l1_key, by_name)
+    return list(by_name.values())
 
 
 def _redis_load_rules_by_messages(object_type, messages, org_id):
-    r = _get_redis()
-    index_data = r.get(_redis_key(org_id, "rule_message_index", object_type))
-    by_name_data = r.get(_redis_key(org_id, "validation_rules_by_name", object_type))
-    if not index_data or not by_name_data:
-        return []
-    index = json.loads(index_data)
-    by_name = json.loads(by_name_data)
+    by_name_key = ("validation_rules_by_name", org_id, object_type)
+    index_key = ("rule_message_index", org_id, object_type)
+    cached_by_name = _l1_get(by_name_key)
+    cached_index = _l1_get(index_key)
+    if cached_by_name is not None and cached_index is not None:
+        log.debug("L1 hit: rule_message_index for %s (org=%s)", object_type, org_id or "global")
+    else:
+        r = _get_redis()
+        index_data = r.get(_redis_key(org_id, "rule_message_index", object_type))
+        by_name_data = r.get(_redis_key(org_id, "validation_rules_by_name", object_type))
+        if not index_data or not by_name_data:
+            return []
+        cached_index = json.loads(index_data)
+        cached_by_name = json.loads(by_name_data)
+        _l1_set(by_name_key, cached_by_name)
+        _l1_set(index_key, cached_index)
     matched = []
     seen = set()
     for msg in messages:
-        for name in index.get(msg, []):
-            if name not in seen and name in by_name:
-                matched.append(by_name[name])
+        for name in cached_index.get(msg, []):
+            if name not in seen and name in cached_by_name:
+                matched.append(cached_by_name[name])
                 seen.add(name)
     return matched
 
 
-def _redis_store_field_metadata(object_type, label_to_api, org_id):
+def _redis_load_prior_field_index(object_type, org_id):
+    l1_key = ("prior_field_index", org_id, object_type)
+    cached = _l1_get(l1_key)
+    if cached is not None:
+        log.debug("L1 hit: prior_field_index for %s (org=%s)", object_type, org_id or "global")
+        return cached
     r = _get_redis()
-    key = _redis_key(org_id, "field_metadata", object_type)
-    r.set(key, json.dumps(label_to_api), ex=_TTL)
+    data = r.get(_redis_key(org_id, "prior_field_index", object_type))
+    fields = json.loads(data) if data else []
+    _l1_set(l1_key, fields)
+    return fields
+
+
+def _redis_store_field_metadata(object_type, label_to_api, org_id):
+    _l1_evict(("field_metadata", org_id, object_type))
+    r = _get_redis()
+    r.set(_redis_key(org_id, "field_metadata", object_type), json.dumps(label_to_api), ex=_TTL)
 
 
 def _redis_load_field_metadata(object_type, org_id):
+    l1_key = ("field_metadata", org_id, object_type)
+    cached = _l1_get(l1_key)
+    if cached is not None:
+        log.debug("L1 hit: field_metadata for %s (org=%s)", object_type, org_id or "global")
+        return cached
     r = _get_redis()
-    key = _redis_key(org_id, "field_metadata", object_type)
-    data = r.get(key)
-    return json.loads(data) if data else {}
+    data = r.get(_redis_key(org_id, "field_metadata", object_type))
+    result = json.loads(data) if data else {}
+    if result:
+        _l1_set(l1_key, result)
+    return result
 
 
 def _redis_get_cached_object_types(org_id):
@@ -380,6 +485,7 @@ def _mongo_store_validation_rules(object_type, rules):
             "name": rule.get("name", ""),
             "formula": rule.get("formula", ""),
             "error_message": rule.get("error_message", ""),
+            "prior_fields": rule.get("prior_fields") or [],
             "synced_at": now,
         }
         coll.update_one(
@@ -392,6 +498,14 @@ def _mongo_store_validation_rules(object_type, rules):
         "object_type": object_type,
         "name": {"$nin": list(names)},
     })
+
+
+def _mongo_load_prior_field_index(object_type):
+    from quopilot.storage.db import get_validation_rules
+    rules = list(get_validation_rules().find(
+        {"object_type": object_type}, {"_id": 0, "prior_fields": 1}
+    ))
+    return sorted({f for r in rules for f in r.get("prior_fields") or []})
 
 
 def _mongo_load_validation_rules(object_type):

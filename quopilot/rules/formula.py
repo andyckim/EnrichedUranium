@@ -528,6 +528,26 @@ def extract_fields(node):
     return set()
 
 
+def extract_prior_value_fields(node):
+    """Return the set of field API names referenced by PRIORVALUE() or ISCHANGED().
+
+    These are the fields that need their persisted (prior) values fetched from
+    Salesforce before the formula can be evaluated correctly.
+    """
+    if isinstance(node, FuncCall):
+        result = set()
+        if node.name in ('PRIORVALUE', 'ISCHANGED') and node.args and isinstance(node.args[0], FieldRef):
+            result.add(node.args[0].name)
+        for arg in node.args:
+            result |= extract_prior_value_fields(arg)
+        return result
+    if isinstance(node, BinOp):
+        return extract_prior_value_fields(node.left) | extract_prior_value_fields(node.right)
+    if isinstance(node, UnaryOp):
+        return extract_prior_value_fields(node.operand)
+    return set()
+
+
 def flatten_and(node):
     """Flatten nested AND/&& chains into a list of individual conditions."""
     if isinstance(node, BinOp) and node.op == '&&':
@@ -788,6 +808,39 @@ def _describe_case_match(case_node, match_val, lm=None):
     return f"{field} is one of {', '.join(matching)}"
 
 
+_VIOLATION_TO_REQUIREMENT = {
+    '<': 'should be at least',
+    '>': 'should be at most',
+    '<=': 'should be greater than',
+    '>=': 'should be less than',
+    '=': 'should not be',
+    '!=': 'should be',
+}
+
+
+def _not_blank_field_name(node):
+    """Return the API field name X if node is NOT(ISBLANK(X)), !ISBLANK(X), or the ISNULL variants. Else None."""
+    inner = None
+    if isinstance(node, UnaryOp) and node.op == '!' \
+            and isinstance(node.operand, FuncCall) and node.operand.name in ('ISBLANK', 'ISNULL'):
+        inner = node.operand
+    elif isinstance(node, FuncCall) and node.name == 'NOT' and len(node.args) == 1 \
+            and isinstance(node.args[0], FuncCall) and node.args[0].name in ('ISBLANK', 'ISNULL'):
+        inner = node.args[0]
+    if inner is None or len(inner.args) != 1 or not isinstance(inner.args[0], FieldRef):
+        return None
+    return inner.args[0].name
+
+
+def _describe_requirement(node, field_name, lm):
+    """If node is a comparison BinOp on field_name, return 'X should be <inverse-op> Y'. Else None."""
+    if not isinstance(node, BinOp) or node.op not in _VIOLATION_TO_REQUIREMENT:
+        return None
+    if isinstance(node.left, FieldRef) and node.left.name == field_name:
+        return f"{describe_formula(node.left, lm)} {_VIOLATION_TO_REQUIREMENT[node.op]} {describe_formula(node.right, lm)}"
+    return None
+
+
 def describe_formula(node, label_map=None):
     """Walk an AST and return a plain-English description of the condition.
 
@@ -888,6 +941,18 @@ def describe_formula(node, label_map=None):
             return describe_formula(a[0], lm)
 
         if n == 'AND':
+            # Detect AND(NOT(ISBLANK(X)), <X violation>, ...) and reframe as a requirement.
+            for i, arg in enumerate(a):
+                field_name = _not_blank_field_name(arg)
+                if field_name is None:
+                    continue
+                others = [x for j, x in enumerate(a) if j != i]
+                requirements = [_describe_requirement(x, field_name, lm) for x in others]
+                if requirements and all(r is not None for r in requirements):
+                    field_label = _humanize_field(field_name, lm)
+                    return f"If {field_label} is not blank, {' and '.join(requirements)}"
+                break
+
             blank_args = [x for x in a if isinstance(x, FuncCall) and x.name in ('ISBLANK', 'ISNULL')]
             guard_args = [x for x in a if x not in blank_args]
             if blank_args and guard_args:
@@ -915,7 +980,9 @@ def describe_formula(node, label_map=None):
 
         if n == 'IF':
             cond = describe_formula(a[0], lm)
-            if isinstance(a[1], Literal) and a[1].value is True and isinstance(a[2], Literal) and a[2].value is False:
+            then_true = isinstance(a[1], Literal) and a[1].value is True
+            else_falsy = isinstance(a[2], Literal) and a[2].value in (False, None)
+            if then_true and else_falsy:
                 return cond
             then = describe_formula(a[1], lm)
             els = describe_formula(a[2], lm)
@@ -1147,16 +1214,21 @@ def _llm_explain_branch(description, branch_node, record, label_map):
 
     try:
         import anthropic
+        from pydantic import BaseModel
+
+        class _ExplainResult(BaseModel):
+            description: str
+            fix: str
+
         client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
-        response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=256,
+        response = client.messages.parse(
+            model="claude-haiku-4-5",
+            max_tokens=1024,
             system=(
                 "You are a Salesforce validation rule explainer. Convert technical validation "
-                "conditions into plain English for non-technical business users.\n"
-                "Output ONLY valid JSON with exactly two keys:\n"
-                '  "description": one clear sentence explaining why the record failed\n'
-                '  "fix": one actionable sentence telling the user exactly what to change\n'
+                "conditions into plain English for non-technical business users. "
+                "Populate `description` with one clear sentence explaining why the record failed, "
+                "and `fix` with one actionable sentence telling the user exactly what to change. "
                 "Do not use technical terms like ISCHANGED, PRIORVALUE, NULLVALUE, formula syntax, "
                 "or API names ending in __c. Synthesize all conditions into a single coherent meaning."
             ),
@@ -1169,11 +1241,14 @@ def _llm_explain_branch(description, branch_node, record, label_map):
                     f"Rewrite as a plain-English explanation and fix for the end user."
                 ),
             }],
+            output_format=_ExplainResult,
         )
-        raw = response.content[0].text.strip()
-        result = json.loads(raw)
-        if 'description' not in result or 'fix' not in result:
-            raise ValueError("Missing required keys")
+        parsed = response.parsed_output
+        if parsed is None:
+            log.warning("LLM explain fallback returned no parsed output (stop_reason=%s)",
+                        getattr(response, "stop_reason", None))
+            return None
+        result = {"description": parsed.description, "fix": parsed.fix}
     except Exception as e:
         log.warning("LLM explain fallback failed: %s", e)
         return None
@@ -1216,6 +1291,7 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
                 fixes.append(fix)
 
         if not _is_adequate(description, branch, fixes):
+            log.debug("llm is being called")
             llm = _llm_explain_branch(description, branch, record, label_map)
             if llm:
                 log.debug("LLM fallback used for branch: %s", description[:60])
