@@ -31,6 +31,7 @@ from quopilot.rules.formula import (
     fetch_validation_rules_tooling,
     parse_formula,
     extract_prior_value_fields,
+    extract_fields,
 )
 
 log = logging.getLogger("quopilot.rules.validation")
@@ -48,7 +49,7 @@ _PRIOR_CACHE_TTL = 30  # seconds
 
 
 def _record_fingerprint(record: dict) -> str:
-    skip = {'attributes', 'Id'}
+    skip = {'attributes', 'Id', '_hydrated_fields'}
     items = []
     for k, v in record.items():
         if k in skip:
@@ -61,43 +62,95 @@ def _record_fingerprint(record: dict) -> str:
     return hashlib.md5(json.dumps(items).encode()).hexdigest()
 
 
-def _fetch_prior_values(record_id, object_type, fields, org_id):
-    """Fetch persisted (prior) values for specific fields. Cached for _PRIOR_CACHE_TTL."""
+def _fetch_persisted_values(record_id, object_type, fields, org_id):
+    """One Salesforce REST GET for the requested fields, cached for _PRIOR_CACHE_TTL.
+
+    Used for both PRIORVALUE/ISCHANGED context and for hydrating fields the page-scraped
+    payload was missing — both come from the same persisted record state.
+    """
     if not fields or not record_id:
         return {}
     key = (org_id, object_type, record_id, tuple(sorted(fields)))
     entry = _prior_cache.get(key)
     if entry and time.time() - entry['ts'] < _PRIOR_CACHE_TTL:
-        log.debug("Prior cache hit for %s/%s (org=%s)", object_type, record_id, org_id or "global")
+        log.debug("Persisted-values cache hit for %s/%s (org=%s)", object_type, record_id, org_id or "global")
         return entry['result']
 
     try:
         access_token, instance_url = get_org_auth(org_id)
         rec = fetch_record(instance_url, access_token, object_type, record_id, list(fields))
     except Exception as e:
-        log.warning("Prior fetch failed for %s/%s (org=%s): %s",
+        log.warning("Persisted-values fetch failed for %s/%s (org=%s): %s",
                     object_type, record_id, org_id or "global", e)
         return {}
 
-    prior = {f: rec.get(f) for f in fields}
-    _prior_cache[key] = {'ts': time.time(), 'result': prior}
-    log.debug("Fetched prior values for %s/%s: %d field(s)", object_type, record_id, len(prior))
-    return prior
+    persisted = {f: rec.get(f) for f in fields}
+    _prior_cache[key] = {'ts': time.time(), 'result': persisted}
+    log.debug("Fetched persisted values for %s/%s: %d field(s)", object_type, record_id, len(persisted))
+    return persisted
 
 
-def _attach_prior_values(record, object_type, record_id, org_id):
-    """If any cached rule for this object references PRIORVALUE/ISCHANGED, fetch the
-    persisted values for those fields and attach as record['_prior']. No-op for new
-    records or when no rules need prior values.
+def _attach_persisted_state(record, object_type, record_id, org_id):
+    """Hydrate the record with persisted Salesforce values for two purposes:
+
+    - Fields referenced by PRIORVALUE/ISCHANGED → record['_prior'] (drives change detection)
+    - Fields referenced by any rule but missing from the page-scraped payload → record[field]
+      (closes the "field not on layout" blind spot — without this, rules that depend on
+      off-layout fields silently evaluate to False)
+
+    Both are populated from a single Salesforce GET. Hydrated fields are listed in
+    record['_hydrated_fields'] so triggered errors can be flagged as unfixable in the UI:
+    the user can't change a field they can't see.
+
+    No-op for new records (record_id is None) or when no rule needs anything from SF.
     """
     if record_id is None:
         return
-    prior_fields = cache.load_prior_field_index(object_type, org_id=org_id)
-    if not prior_fields:
+
+    prior_fields = set(cache.load_prior_field_index(object_type, org_id=org_id) or [])
+    formula_fields = set(cache.load_formula_field_index(object_type, org_id=org_id) or [])
+    missing_from_payload = sorted(formula_fields - set(record.keys()))
+    fields_to_fetch = sorted(prior_fields | set(missing_from_payload))
+
+    if not fields_to_fetch:
         return
-    prior = _fetch_prior_values(record_id, object_type, prior_fields, org_id)
-    if prior:
-        record['_prior'] = prior
+
+    persisted = _fetch_persisted_values(record_id, object_type, fields_to_fetch, org_id)
+    if not persisted:
+        return
+
+    if prior_fields:
+        record['_prior'] = {f: persisted.get(f) for f in prior_fields}
+
+    hydrated = []
+    for f in missing_from_payload:
+        if f in persisted:
+            record[f] = persisted[f]
+            hydrated.append(f)
+
+    if hydrated:
+        record['_hydrated_fields'] = hydrated
+        log.info("Hydrated %d field(s) from Salesforce for %s/%s (off-layout): %s",
+                 len(hydrated), object_type, record_id, hydrated)
+
+
+def _mark_unfixable_errors(errors, record):
+    """Flag each error that depends on a field hydrated from Salesforce — i.e., a field
+    not present on the user's current page layout. These errors can be EXPLAINED but
+    not fixed inline: the user has no control over fields they can't see. Idempotent:
+    tags or untags based on the request's current `_hydrated_fields`, so cached errors
+    from a prior request with a different layout get re-tagged correctly.
+    """
+    hydrated = set(record.get('_hydrated_fields') or [])
+    for error in errors:
+        error_field_names = {f.get('api_name') for f in error.get('fields') or [] if f.get('api_name')}
+        hidden = error_field_names & hydrated
+        if hidden:
+            error['unfixable'] = True
+            error['hidden_fields'] = sorted(hidden)
+        else:
+            error.pop('unfixable', None)
+            error.pop('hidden_fields', None)
 
 
 def _get_cached_eval(org_id, object_type, record):
@@ -175,8 +228,10 @@ def sync_validation_rules(object_type=None, org_id=None):
             try:
                 ast = parse_formula(rule.get("formula", ""))
                 rule["prior_fields"] = sorted(extract_prior_value_fields(ast))
+                rule["formula_fields"] = sorted(extract_fields(ast))
             except Exception:
                 rule["prior_fields"] = []
+                rule["formula_fields"] = []
 
         cache.store_validation_rules(obj, rules, org_id=org_id)
         log.info("Synced %d validation rule(s) for %s (org=%s)", len(rules), obj, org_id or "global")
@@ -294,7 +349,7 @@ def process_payload(payload, org_id=None):
 
     api_to_label = {v: k for k, v in label_map.items()}
 
-    _attach_prior_values(record, object_type, record_id, org_id)
+    _attach_persisted_state(record, object_type, record_id, org_id)
 
     error_messages = set(m.strip() for m in payload.get("errorMessages", []) if m and m.strip())
 
@@ -302,10 +357,31 @@ def process_payload(payload, org_id=None):
     #    Filter the cached result to what Salesforce actually reported; no rule
     #    loading or formula evaluation needed.
     errors = _get_cached_eval(org_id, object_type, record)
+
+    # Treat stale cache entries (cached before the error_message field was added) as a
+    # miss so we re-evaluate instead of dropping every error in the message-text filter.
+    if errors and not any('error_message' in e for e in errors):
+        log.info("Eval cache hit but stale (pre-error_message field) — re-evaluating (org=%s)",
+                 org_id or "global")
+        errors = None
+
     if errors is not None:
         log.info("Eval cache hit for explain — skipping rule evaluation (org=%s)", org_id or "global")
-        if error_messages:
-            errors = [e for e in errors if e.get('message') in error_messages]
+        if error_messages and errors:
+            filtered = [e for e in errors if e.get('error_message') in error_messages]
+            if filtered:
+                # SF-reported text matched at least one cached error → narrow as intended.
+                errors = filtered
+            else:
+                # Filter would empty everything: SF-scraped text drifted from the rule's
+                # stored error_message (whitespace, localization, truncation). Surface the
+                # full cached set rather than fall through to the "couldn't identify" path —
+                # showing too much is recoverable; showing nothing isn't.
+                log.warning(
+                    "Eval cache filter found no message match (errorMessages=%r) — "
+                    "returning all %d cached error(s) instead of dropping them",
+                    list(error_messages)[:2], len(errors),
+                )
         rule_count = len(errors)
     else:
         # 2. Message-index — load only the 1–2 rules matching the error message.
@@ -322,8 +398,53 @@ def process_payload(payload, org_id=None):
         for error in errors:
             for field in error['fields']:
                 field['label'] = api_to_label.get(field['api_name'], field['api_name'])
-        _set_cached_eval(org_id, object_type, record, errors)
+        # Only cache non-empty results. Empty results are cheap to recompute and one
+        # bad evaluation (e.g., a transient hydration miss or a pre-fix _to_num) would
+        # otherwise poison the cache for the full TTL window.
+        if rules and errors:
+            _set_cached_eval(org_id, object_type, record, errors)
         rule_count = len(rules)
+
+        # Diagnostic: when SF flagged an error but our evaluation found nothing, dump
+        # per-branch results for the candidate rules so we can see exactly which branch
+        # evaluated wrong and what record values it saw.
+        if error_messages and not errors and rules:
+            from quopilot.rules.formula import parse_formula, flatten_or, evaluate as _eval, _to_num
+            log.warning("DIAGNOSTIC: SF reported error but evaluator found no triggered rules.")
+            log.warning("  payload errorMessages (what extension scraped from SF):")
+            for em in list(error_messages)[:5]:
+                log.warning("    %r", em[:300])
+            log.warning("  record['SBQQ__CustomerDiscount__c'] = %r (type=%s, _to_num=%r)",
+                        record.get('SBQQ__CustomerDiscount__c'),
+                        type(record.get('SBQQ__CustomerDiscount__c')).__name__,
+                        _to_num(record.get('SBQQ__CustomerDiscount__c')))
+            log.warning("  record['SBQQ__BillingCountry__c']   = %r", record.get('SBQQ__BillingCountry__c'))
+            log.warning("  record['SBQQ__BillingState__c']     = %r", record.get('SBQQ__BillingState__c'))
+            log.warning("  record['SBQQ__ShippingCountry__c']  = %r", record.get('SBQQ__ShippingCountry__c'))
+            log.warning("  record['SBQQ__ShippingState__c']    = %r", record.get('SBQQ__ShippingState__c'))
+            log.warning("  record['SBQQ__Primary__c']          = %r (prior=%r)",
+                        record.get('SBQQ__Primary__c'),
+                        record.get('_prior', {}).get('SBQQ__Primary__c'))
+            log.warning("  record['SBQQ__Status__c']           = %r (prior=%r)",
+                        record.get('SBQQ__Status__c'),
+                        record.get('_prior', {}).get('SBQQ__Status__c'))
+            log.warning("  rule(s) matched by message-index: %s", [r.get('name') for r in rules])
+            for rule in rules[:3]:
+                log.warning("  --- evaluating %s ---", rule.get('name'))
+                try:
+                    branches = list(flatten_or(parse_formula(rule['formula'])))
+                except Exception as e:
+                    log.warning("    parse failed: %s", e)
+                    continue
+                for i, br in enumerate(branches, 1):
+                    try:
+                        v = _eval(br, record, is_new=is_new)
+                        if v is True:
+                            log.warning("    Branch %2d: TRUE (fires)", i)
+                    except Exception as e:
+                        log.warning("    Branch %2d: ERROR %s", i, e)
+
+    _mark_unfixable_errors(errors, record)
 
     with explain_duration.labels(object_type=object_type).time():
         explanation = explain_validation_errors(errors, object_type=object_type, rule_count=rule_count)
@@ -381,7 +502,7 @@ def process_health_payload(payload, org_id=None):
 
     api_to_label = {v: k for k, v in label_map.items()}
 
-    _attach_prior_values(record, object_type, record_id, org_id)
+    _attach_persisted_state(record, object_type, record_id, org_id)
 
     rules = _get_cached_rules(object_type, org_id=org_id)
 
@@ -391,7 +512,11 @@ def process_health_payload(payload, org_id=None):
         for error in failing:
             for field in error['fields']:
                 field['label'] = api_to_label.get(field['api_name'], field['api_name'])
-        _set_cached_eval(org_id, object_type, record, failing)
+        # Only cache non-empty results — see process_payload for rationale.
+        if rules and failing:
+            _set_cached_eval(org_id, object_type, record, failing)
+
+    _mark_unfixable_errors(failing, record)
 
     at_risk = get_at_risk_details(record, rules, is_new=is_new, label_map=api_to_label)
 

@@ -54,20 +54,51 @@ def _check_subscription(org_id):
     return None
 
 
-def _lazy_sync_org(org_id):
-    """Background sync of all SYNC_OBJECT_TYPES for an org whose cache is cold."""
+_warmup_lock = threading.Lock()
+_warmup_in_progress: set = set()
+
+
+def _do_warmup_sync(org_id):
+    """Sync validation rules + field metadata for any cold object types in this org.
+    Idempotent: per-object cache check skips already-warm entries."""
+    for object_type in config.SYNC_OBJECT_TYPES:
+        if cache.load_validation_rules(object_type, org_id=org_id):
+            log.debug("Cache already warm for org=%s objectType=%s — skipping", org_id, object_type)
+            continue
+        try:
+            rule_count = sync_validation_rules(object_type, org_id=org_id)
+            meta_count = sync_field_metadata(object_type, org_id=org_id)
+            log.info("Warmup sync complete for org=%s objectType=%s: %d rule(s), %d field(s)",
+                     org_id, object_type, rule_count, meta_count)
+        except Exception as e:
+            log.error("Warmup sync failed for org=%s objectType=%s: %s", org_id, object_type, e)
+
+
+def _ensure_org_warmup(org_id):
+    """Spawn a background sync if any SYNC_OBJECT_TYPES is cold for this org.
+    Deduped per-org so a burst of concurrent /api/auth/me hits doesn't fan out to N
+    parallel Tooling-API floods. Safe to call from every authenticated request — the
+    precheck uses the in-process L1 cache and short-circuits when everything is warm.
+    """
+    if not org_id:
+        return
+    cold = [obj for obj in config.SYNC_OBJECT_TYPES
+            if not cache.load_validation_rules(obj, org_id=org_id)]
+    if not cold:
+        return
+    with _warmup_lock:
+        if org_id in _warmup_in_progress:
+            return
+        _warmup_in_progress.add(org_id)
+
+    log.info("Cold cache for org=%s, objects=%s — triggering background sync", org_id, cold)
+
     def _run():
-        for object_type in config.SYNC_OBJECT_TYPES:
-            if cache.load_validation_rules(object_type, org_id):
-                log.debug("Cache already warm for org=%s objectType=%s — skipping", org_id, object_type)
-                continue
-            try:
-                rule_count = sync_validation_rules(object_type, org_id=org_id)
-                meta_count = sync_field_metadata(object_type, org_id=org_id)
-                log.info("Lazy sync complete for org=%s objectType=%s: %d rule(s), %d field(s)",
-                         org_id, object_type, rule_count, meta_count)
-            except Exception as e:
-                log.error("Lazy sync failed for org=%s objectType=%s: %s", org_id, object_type, e)
+        try:
+            _do_warmup_sync(org_id)
+        finally:
+            with _warmup_lock:
+                _warmup_in_progress.discard(org_id)
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -325,7 +356,7 @@ def auth_callback():
 
         org_id = user.get("organization_id")
         if org_id:
-            _lazy_sync_org(org_id)
+            _ensure_org_warmup(org_id)
         sub = get_org_subscription(org_id) if org_id else None
         user_json = json.dumps({
             "salesforce_id": user["salesforce_id"],
@@ -376,6 +407,8 @@ def auth_me():
     user["last_login"] = user["last_login"].isoformat()
     org_id = user.get("organization_id")
     user["subscription"] = subscription_info(get_org_subscription(org_id) if org_id else None)
+    if org_id:
+        _ensure_org_warmup(org_id)
     return jsonify(user)
 
 
@@ -475,6 +508,26 @@ def admin_activate_org():
     activate_org(org_id, plan=plan)
     log.info("Admin activated subscription for org=%s (plan=%s)", org_id, plan)
     return jsonify({"status": "activated", "org_id": org_id, "plan": plan})
+
+
+@app.route("/api/admin/cache-clear", methods=["POST"])
+def admin_cache_clear():
+    """Flush the in-process eval/prior caches. Safe to hit any time —
+    only takes the next request slightly longer (re-evaluation, re-fetch).
+    Auth-gated by WEBHOOK_SECRET."""
+    secret = config.WEBHOOK_SECRET
+    if secret:
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or auth[7:] != secret:
+            return jsonify({"error": "Unauthorized"}), 401
+
+    from quopilot.rules.validation import _eval_cache, _prior_cache
+    eval_count = len(_eval_cache)
+    prior_count = len(_prior_cache)
+    _eval_cache.clear()
+    _prior_cache.clear()
+    log.info("Admin cleared in-process caches: eval=%d prior=%d", eval_count, prior_count)
+    return jsonify({"cleared": {"eval_cache": eval_count, "prior_cache": prior_count}})
 
 
 @app.route("/metrics")

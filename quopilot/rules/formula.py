@@ -243,17 +243,73 @@ def parse_formula(formula):
 
 # ── Evaluator ──
 
-def _to_num(v):
-    """Coerce a value to a number for numeric comparisons and arithmetic."""
+_CURRENCY_PREFIXES = ('$', '€', '£', '¥', '₹', '₩', 'A$', 'C$', 'NZ$', 'HK$', 'S$', 'CHF', 'kr')
+
+
+def _try_to_num(v):
+    """Parse v as a number, returning None when it isn't cleanly parseable.
+
+    Distinguishes "couldn't parse" from "parsed as zero" — important for
+    change-detection comparisons where 0.0 and "$0.00" are equivalent but
+    "Approved" and 0 are not.
+    """
     if v is None:
-        return 0
+        return None
+    if isinstance(v, bool):
+        return 1 if v else 0
     if isinstance(v, (int, float)):
         return v
     try:
         s = str(v).strip().replace(',', '')
+    except Exception:
+        return None
+    if s.startswith('(') and s.endswith(')'):
+        s = '-' + s[1:-1].strip()
+    if s.endswith('%'):
+        s = s[:-1].rstrip()
+    for prefix in _CURRENCY_PREFIXES:
+        if s.startswith(prefix):
+            s = s[len(prefix):].lstrip()
+            break
+    if not s:
+        return None
+    try:
         return float(s) if '.' in s else int(s)
     except (ValueError, TypeError):
-        return 0
+        return None
+
+
+def _to_num(v):
+    """Coerce a value to a number for numeric comparisons and arithmetic.
+
+    Tolerates Salesforce display formatting that the browser extension scrapes
+    verbatim from the DOM: percent suffix ("55.00%"), currency prefix ("$1,234.56"),
+    accounting parens for negatives ("(123)"), and thousands separators. Returns 0
+    for unparseable values; use _try_to_num when you need to distinguish unparseable
+    from zero.
+    """
+    n = _try_to_num(v)
+    return n if n is not None else 0
+
+
+def _values_equivalent(a, b):
+    """Compare two Salesforce field values tolerantly for change detection.
+
+    The DOM-scraped payload often surfaces values in their rendered form ("$0.00",
+    "55.00%", "1") while the persisted state from the REST API is the raw type
+    (0.0, 55.0, 1). Treat these as equivalent so ISCHANGED doesn't false-positive
+    on what is in fact the same value. Also collapses null/"" to a single "blank"
+    state, matching Salesforce's own treatment.
+    """
+    if a == b:
+        return True
+    if (a is None or a == '') and (b is None or b == ''):
+        return True
+    a_num = _try_to_num(a)
+    b_num = _try_to_num(b)
+    if a_num is not None and b_num is not None and a_num == b_num:
+        return True
+    return False
 
 
 def evaluate(node, record, is_new=True):
@@ -496,8 +552,8 @@ def evaluate(node, record, is_new=True):
         if n == 'ISCHANGED':
             if not isinstance(a[0], FieldRef) or '_prior' not in record:
                 return False
-            prior = record['_prior']
-            return prior.get(a[0].name) != record.get(a[0].name)
+            name = a[0].name
+            return not _values_equivalent(record['_prior'].get(name), record.get(name))
         if n == 'PRIORVALUE':
             if not isinstance(a[0], FieldRef):
                 return None
@@ -764,16 +820,6 @@ def _fix_for_condition(node, record, label_map=None):
                 return f'Increase {field}{suffix} to at least {right_desc}'
             if op == '<=':
                 return f'Increase {field}{suffix} above {right_desc}'
-
-    # Generic fallback: list fields with current values
-    fields = extract_fields(node)
-    if fields:
-        parts = []
-        for f in sorted(fields):
-            label = _humanize_field(f, lm)
-            val = record.get(f)
-            parts.append(f'{label} = {json.dumps(val)}' if val is not None else label)
-        return f'Adjust: {", ".join(parts)}'
 
     return None
 
@@ -1291,10 +1337,9 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
                 fixes.append(fix)
 
         if not _is_adequate(description, branch, fixes):
-            log.debug("llm is being called")
             llm = _llm_explain_branch(description, branch, record, label_map)
             if llm:
-                log.debug("LLM fallback used for branch: %s", description[:60])
+                log.info("LLM fallback used for branch: %s", description[:60])
                 description = llm['description']
                 fixes = [llm['fix']]
 
@@ -1393,14 +1438,23 @@ def fetch_validation_rules_tooling(instance_url, access_token, object_type):
     if resp.status_code != 200:
         raise RuntimeError(f"Tooling API query failed ({resp.status_code}): {resp.text}")
 
+    listing = resp.json().get("records", [])
     rules = []
-    for record in resp.json().get("records", []):
+    skipped_status = 0
+    skipped_no_formula = 0
+    for record in listing:
         detail_url = (
             f"{instance_url}/services/data/{API_VERSION}"
             f"/tooling/sobjects/ValidationRule/{record['Id']}"
         )
         detail = requests.get(detail_url, headers=headers, timeout=30)
         if detail.status_code != 200:
+            log.warning(
+                "Tooling API detail fetch failed for %s rule %s (%s, status=%d): %s",
+                object_type, record.get("ValidationName", ""), record["Id"],
+                detail.status_code, detail.text[:200],
+            )
+            skipped_status += 1
             continue
 
         metadata = detail.json().get("Metadata", {})
@@ -1411,6 +1465,24 @@ def fetch_validation_rules_tooling(instance_url, access_token, object_type):
                 "formula": formula.strip(),
                 "error_message": metadata.get("errorMessage", record.get("ErrorMessage", "")),
             })
+        else:
+            log.warning(
+                "Tooling API returned no errorConditionFormula for %s rule %s (%s)",
+                object_type, record.get("ValidationName", ""), record["Id"],
+            )
+            skipped_no_formula += 1
+
+    if listing and not rules:
+        log.error(
+            "Tooling API listed %d rule(s) for %s but produced 0 cacheable rules "
+            "(detail-fetch failures=%d, missing-formula=%d)",
+            len(listing), object_type, skipped_status, skipped_no_formula,
+        )
+    elif skipped_status or skipped_no_formula:
+        log.warning(
+            "Tooling API sync for %s skipped %d rule(s): %d on detail-fetch, %d on missing formula",
+            object_type, skipped_status + skipped_no_formula, skipped_status, skipped_no_formula,
+        )
 
     return rules
 
@@ -1496,7 +1568,7 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
                         fields.append({
                             'api_name': field_name,
                             'value': val,
-                            'suggestion': fix or f'Change from {json.dumps(val)} to a different value',
+                            'suggestion': fix,
                         })
 
         if branches:
@@ -1506,6 +1578,7 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
 
         results.append({
             'rule': rule['name'],
+            'error_message': rule.get('error_message', ''),
             'message': message,
             'triggered_branches': branches,
             'fields': fields,
@@ -1579,24 +1652,3 @@ def get_at_risk_details(record, rules, is_new=True, label_map=None):
             })
 
     return results
-
-
-if __name__ == '__main__':
-    if len(sys.argv) < 3:
-        print(f"Usage: python {sys.argv[0]} <record.json> <github_repo_url>")
-        print(f"       python {sys.argv[0]} - <github_repo_url>  (read from stdin)")
-        sys.exit(1)
-
-    source = sys.argv[1]
-    if source == '-':
-        record = json.load(sys.stdin)
-    else:
-        with open(source) as f:
-            record = json.load(f)
-
-    object_type = record.get('attributes', {}).get('type')
-    from quopilot import config
-    token = getattr(config, 'GITHUB_TOKEN', None)
-    rules = fetch_validation_rules(sys.argv[2], object_type, token)
-    errors = get_validation_error_details(record, rules)
-    print(explain_validation_errors(errors, object_type=object_type, rule_count=len(rules)))
