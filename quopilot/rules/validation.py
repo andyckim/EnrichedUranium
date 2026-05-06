@@ -541,6 +541,14 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
         # fallback (no rule attribution) and skip when org_id isn't resolved
         # (record_error_event no-ops in that case anyway).
         if error.get("rule"):
+            # Project triggered_branches to the {index, description} pairs the
+            # event store cares about. Branch identity is the integer index;
+            # the description is a snapshot for display only.
+            branches_for_event = [
+                {"index": b["index"], "description": b.get("description")}
+                for b in (error.get("triggered_branches") or [])
+                if isinstance(b.get("index"), int)
+            ]
             record_error_event(
                 org_id=org_id,
                 rule_name=error["rule"],
@@ -549,6 +557,7 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
                 salesforce_user_id=salesforce_user_id,
                 record_id=ctx.record_id,
                 error_message=error.get("error_message") or error.get("message"),
+                branches=branches_for_event,
             )
 
     if not errors:

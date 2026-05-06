@@ -636,6 +636,50 @@ def admin_rule_timeseries():
     return jsonify({"rule": rule, "days": days, "points": rows})
 
 
+@app.route("/api/admin/top-branches", methods=["GET", "OPTIONS"])
+def admin_top_branches():
+    """Top (rule, branch_index) pairs by event count.
+
+    Branch identity is the integer index into flatten_or(ast); the description
+    is included for display only. Aggregating by description would conflate /
+    split rows due to LLM-rewrite nondeterminism, so the underlying aggregation
+    groups strictly by index.
+    """
+    if request.method == "OPTIONS":
+        return "", 204
+    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
+    user, err = _require_admin(sf_id)
+    if err:
+        return err
+    days = int(request.args.get("days", 30))
+    from quopilot.storage.events import top_branches
+    rows = top_branches(user["organization_id"], days=days, limit=20)
+    return jsonify({"days": days, "branches": rows})
+
+
+@app.route("/api/admin/branch-timeseries", methods=["GET", "OPTIONS"])
+def admin_branch_timeseries():
+    """Daily event counts for a single (rule, branch_index) pair."""
+    if request.method == "OPTIONS":
+        return "", 204
+    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
+    user, err = _require_admin(sf_id)
+    if err:
+        return err
+    rule = request.args.get("rule")
+    branch_index_raw = request.args.get("branch")
+    if not rule or branch_index_raw is None:
+        return jsonify({"error": "missing_rule_or_branch"}), 400
+    try:
+        branch_index = int(branch_index_raw)
+    except ValueError:
+        return jsonify({"error": "invalid_branch"}), 400
+    days = int(request.args.get("days", 30))
+    from quopilot.storage.events import branch_timeseries
+    rows = branch_timeseries(user["organization_id"], rule, branch_index, days=days)
+    return jsonify({"rule": rule, "branch": branch_index, "days": days, "points": rows})
+
+
 @app.route("/admin/dashboard", methods=["GET"])
 def admin_dashboard():
     """Server-rendered dashboard. Auth-gates via ?sf_id=… ; the embedded JS
@@ -730,6 +774,20 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 
   <section class="card full">
+    <h2>Top Branches <span class="meta">— specific OR-branches firing within rules</span></h2>
+    <table id="branches-table">
+      <thead><tr>
+        <th>Rule</th>
+        <th>Branch</th>
+        <th>Description</th>
+        <th>Events</th>
+        <th>Reps</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card full">
     <h2>Daily Volume <span id="ts-rule" class="meta"></span></h2>
     <canvas id="ts-chart"></canvas>
   </section>
@@ -792,29 +850,70 @@ async function loadUsers() {
   }
 }
 
+function renderChart(labels, counts, suffix) {
+  document.getElementById("ts-rule").textContent = suffix ? `· ${suffix}` : "";
+  const ctx = document.getElementById("ts-chart");
+  if (chart) chart.destroy();
+  chart = new Chart(ctx, {
+    type: "line",
+    data: { labels, datasets: [{ label: "Events", data: counts, borderColor: "#4DA3FF",
+            backgroundColor: "rgba(77,163,255,0.15)", fill: true, tension: 0.25 }] },
+    options: { plugins: { legend: { display: false } },
+               scales: { x: { ticks: { color: "#8A94A0" }, grid: { color: "#2A2E38" } },
+                         y: { beginAtZero: true, ticks: { color: "#8A94A0" }, grid: { color: "#2A2E38" } } } }
+  });
+}
+
 async function loadTimeseries(rule) {
-  document.getElementById("ts-rule").textContent = rule ? `· ${rule}` : "";
-  if (!rule) return;
+  if (!rule) { document.getElementById("ts-rule").textContent = ""; return; }
   try {
     const data = await fetchJSON(`/api/admin/rule-timeseries?rule=${encodeURIComponent(rule)}&days=${days()}`);
-    const labels = data.points.map(p => p.date);
-    const counts = data.points.map(p => p.count);
-    const ctx = document.getElementById("ts-chart");
-    if (chart) chart.destroy();
-    chart = new Chart(ctx, {
-      type: "line",
-      data: { labels, datasets: [{ label: "Events", data: counts, borderColor: "#4DA3FF",
-              backgroundColor: "rgba(77,163,255,0.15)", fill: true, tension: 0.25 }] },
-      options: { plugins: { legend: { display: false } },
-                 scales: { x: { ticks: { color: "#8A94A0" }, grid: { color: "#2A2E38" } },
-                           y: { beginAtZero: true, ticks: { color: "#8A94A0" }, grid: { color: "#2A2E38" } } } }
-    });
+    renderChart(data.points.map(p => p.date), data.points.map(p => p.count), rule);
   } catch (e) {
-    console.warn("timeseries failed:", e);
+    console.warn("rule timeseries failed:", e);
   }
 }
 
-function refreshAll() { loadRules(); loadUsers(); }
+async function loadBranchTimeseries(rule, branchIndex) {
+  try {
+    const data = await fetchJSON(
+      `/api/admin/branch-timeseries?rule=${encodeURIComponent(rule)}&branch=${branchIndex}&days=${days()}`
+    );
+    renderChart(data.points.map(p => p.date), data.points.map(p => p.count),
+                `${rule} · branch ${branchIndex}`);
+  } catch (e) {
+    console.warn("branch timeseries failed:", e);
+  }
+}
+
+async function loadBranches() {
+  const tbody = document.querySelector("#branches-table tbody");
+  tbody.innerHTML = "";
+  try {
+    const data = await fetchJSON(`/api/admin/top-branches?days=${days()}`);
+    if (!data.branches.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">No branch-level data yet — events recorded before this feature shipped will not appear here.</td></tr>';
+      return;
+    }
+    for (const b of data.branches) {
+      const tr = document.createElement("tr");
+      tr.className = "clickable";
+      const desc = b.description || "(no description recorded)";
+      const truncated = desc.length > 90 ? desc.slice(0, 87) + "…" : desc;
+      tr.innerHTML = `<td>${b.rule_name}</td>`
+                   + `<td class="num">#${b.branch_index}</td>`
+                   + `<td title="${desc.replace(/"/g, '&quot;')}">${truncated}</td>`
+                   + `<td class="num">${b.count}</td>`
+                   + `<td class="num">${b.unique_users}</td>`;
+      tr.addEventListener("click", () => loadBranchTimeseries(b.rule_name, b.branch_index));
+      tbody.appendChild(tr);
+    }
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty">Error: ${e}</td></tr>`;
+  }
+}
+
+function refreshAll() { loadRules(); loadUsers(); loadBranches(); }
 
 document.getElementById("refresh").addEventListener("click", refreshAll);
 document.getElementById("days").addEventListener("change", refreshAll);

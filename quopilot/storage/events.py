@@ -46,17 +46,28 @@ def ensure_error_event_indexes():
     coll.create_index([("org_id", 1), ("timestamp", -1)])
     coll.create_index([("org_id", 1), ("rule_name", 1), ("timestamp", -1)])
     coll.create_index([("org_id", 1), ("salesforce_user_id", 1), ("timestamp", -1)])
+    # Multikey index for (rule, branch_index) aggregations. Mongo unwraps the
+    # array under the hood; a single index entry is created per element of
+    # `branches`, which is what the $unwind aggregation traverses.
+    coll.create_index([("org_id", 1), ("rule_name", 1), ("branches.index", 1), ("timestamp", -1)])
     log.debug("Ensured error_events indexes (TTL %ds)", _TTL_SECONDS)
 
 
 # ── Writes ──
 
 def record_error_event(*, org_id, rule_name, kind, object_type=None,
-                       salesforce_user_id=None, record_id=None, error_message=None):
+                       salesforce_user_id=None, record_id=None, error_message=None,
+                       branches=None):
     """Fire-and-forget insert into error_events.
 
     No-ops without an org_id — events without an org are not attributable to any
     customer's dashboard, and recording them would just bloat the collection.
+
+    `branches` is an optional list of {index, description} dicts identifying the
+    OR-branches that fired for this error. Branch identity is the integer index
+    (position in flatten_or(ast)); description is a point-in-time snapshot for
+    display only. Aggregations group by (rule_name, branches.index) — never by
+    description, which is non-deterministic across LLM rewrites.
 
     Returns immediately; the actual MongoDB insert runs on a background thread.
     Any pymongo exception is logged at WARNING and swallowed — a write failure
@@ -64,6 +75,16 @@ def record_error_event(*, org_id, rule_name, kind, object_type=None,
     """
     if not org_id or not rule_name:
         return
+
+    # Defensively normalize branches: drop entries without an integer index, cap
+    # description length so a runaway LLM output can't bloat the document.
+    normalized_branches = []
+    for b in (branches or []):
+        idx = b.get("index") if isinstance(b, dict) else None
+        if not isinstance(idx, int):
+            continue
+        desc = (b.get("description") or "")[:500] or None
+        normalized_branches.append({"index": idx, "description": desc})
 
     doc = {
         "org_id": org_id,
@@ -74,6 +95,7 @@ def record_error_event(*, org_id, rule_name, kind, object_type=None,
         "record_id": record_id,
         # Keep error_message bounded — it can be long when SF concatenates multiple messages.
         "error_message": (error_message or "")[:1000] or None,
+        "branches": normalized_branches if normalized_branches else None,
         "timestamp": datetime.now(timezone.utc),
     }
     _event_executor.submit(_write_event, doc)
@@ -172,6 +194,81 @@ def top_users(org_id, days=30, limit=20):
             r["email"] = u.get("email")
 
     return rows
+
+
+def top_branches(org_id, days=30, limit=20):
+    """Branches ordered by event count over the window.
+
+    Groups by (rule_name, branch.index) — the stable identity contract.
+    Description is selected via $last for display only and must NEVER be
+    used as a grouping key (LLM rewrites can vary across runs).
+
+    Returns: [{rule_name, branch_index, description, count, unique_users, last_seen}, ...]
+    """
+    if not org_id:
+        return []
+    pipeline = [
+        {"$match": {
+            "org_id": org_id,
+            "timestamp": {"$gte": _since(days)},
+            "branches": {"$ne": None},
+        }},
+        # One doc per branch fired. Events without a `branches` array are
+        # filtered above ($ne None); $unwind on a missing field would drop
+        # them anyway, but the explicit match keeps intent clear.
+        {"$unwind": "$branches"},
+        {"$group": {
+            "_id": {"rule": "$rule_name", "index": "$branches.index"},
+            "count": {"$sum": 1},
+            "unique_users": {"$addToSet": "$salesforce_user_id"},
+            "last_seen": {"$max": "$timestamp"},
+            # Most recent description we saw — for display only. Two events of
+            # the same (rule, index) may carry slightly different descriptions
+            # if the LLM rewrote them differently; this picks one to show.
+            "description": {"$last": "$branches.description"},
+        }},
+        {"$project": {
+            "_id": 0,
+            "rule_name": "$_id.rule",
+            "branch_index": "$_id.index",
+            "description": 1,
+            "count": 1,
+            "unique_users": {"$size": {"$setDifference": ["$unique_users", [None]]}},
+            "last_seen": 1,
+        }},
+        {"$sort": {"count": -1}},
+        {"$limit": int(limit)},
+    ]
+    return list(get_error_events().aggregate(pipeline))
+
+
+def branch_timeseries(org_id, rule_name, branch_index, days=30):
+    """Daily event counts for a single (rule, branch) pair over the window.
+
+    Returns: [{date: 'YYYY-MM-DD', count: int}, ...] in ascending date order.
+    """
+    if not org_id or not rule_name or not isinstance(branch_index, int):
+        return []
+    pipeline = [
+        {"$match": {
+            "org_id": org_id,
+            "rule_name": rule_name,
+            "timestamp": {"$gte": _since(days)},
+            "branches.index": branch_index,
+        }},
+        # Unwind so we count one row per fire of THIS specific branch, not
+        # one per save-failure-that-included-this-branch. Without unwind we'd
+        # double-count when two branches of the same rule fire in one event.
+        {"$unwind": "$branches"},
+        {"$match": {"branches.index": branch_index}},
+        {"$group": {
+            "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}},
+            "count": {"$sum": 1},
+        }},
+        {"$project": {"_id": 0, "date": "$_id", "count": 1}},
+        {"$sort": {"date": 1}},
+    ]
+    return list(get_error_events().aggregate(pipeline))
 
 
 def rule_timeseries(org_id, rule_name, days=30):

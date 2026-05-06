@@ -1342,7 +1342,13 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
     """Find which top-level OR branches triggered and return targeted descriptions + fixes.
 
     Returns a list of dicts per triggered branch:
-      - description: plain-English description (LLM-rewritten when deterministic is inadequate)
+      - index: 1-based position of the branch in flatten_or(ast). The stable
+        identity contract — admins aggregate "branch X of rule Y" by index,
+        never by description. If the rule's formula is edited and branches
+        reordered, the index legitimately changes (it's a different branch now).
+      - description: plain-English description (LLM-rewritten when deterministic
+        is inadequate). NOT a stable identifier — same branch may be described
+        differently across runs (LLM nondeterminism). Snapshot only, for display.
       - fixes: list of fix sentences (alternatives — fixing any one resolves the AND-branch)
       - fields: per-field fix targets — list of {api_name, fix} pairing each fix
         sentence with the field whose value should change. Consumed by
@@ -1357,7 +1363,10 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
         return []
 
     results = []
-    for branch in flatten_or(ast):
+    # Enumerate the OR-branches in AST order so each gets a stable 1-based index.
+    # The index is what we record into error_events.branches[].index; descriptions
+    # ride along for display but never for grouping.
+    for branch_index, branch in enumerate(flatten_or(ast), start=1):
         try:
             triggered = evaluate(branch, record, is_new)
         except Exception:
@@ -1407,6 +1416,7 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
                 )
 
         results.append({
+            'index': branch_index,
             'description': description,
             'fixes': fixes,
             'fields': per_field,
