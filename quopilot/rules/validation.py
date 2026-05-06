@@ -15,6 +15,8 @@ import hashlib
 import json
 import logging
 import time
+from dataclasses import dataclass
+from typing import Optional
 
 import requests
 
@@ -33,6 +35,7 @@ from quopilot.rules.formula import (
     extract_prior_value_fields,
     extract_fields,
 )
+from quopilot.rules.cascades import evaluate_cascades
 
 log = logging.getLogger("quopilot.rules.validation")
 
@@ -299,6 +302,20 @@ def _get_cached_label_map(object_type, org_id=None):
 
 # ── Payload processing (reads from cache only) ──
 
+@dataclass
+class EvalContext:
+    """Per-request evaluation context built once by _prepare_evaluation_context
+    and passed through the request pipeline. Keeps every helper in the chain
+    from re-deriving the same values (label maps, hydrated record, is_new flag).
+    """
+    object_type: str
+    record_id: Optional[str]
+    record: dict
+    label_map: dict     # label → API name
+    api_to_label: dict  # API name → label
+    is_new: bool
+
+
 def payload_to_record(payload):
     """Convert a content.js payload into a Salesforce record dict."""
     object_type = payload.get("objectType")
@@ -320,11 +337,154 @@ def payload_to_record(payload):
     return record
 
 
-def process_payload(payload, org_id=None):
-    """Take a content.js validation-error payload, convert it to a
-    Salesforce record, and return the validation error explanation.
+def _prepare_evaluation_context(payload, org_id):
+    """Build the EvalContext shared by both endpoints: load the field-label map,
+    convert the payload into a record dict, mirror label-keyed entries onto their
+    API-name keys, and hydrate persisted Salesforce state (PRIORVALUE/ISCHANGED
+    inputs and any off-layout fields the payload didn't carry).
+    """
+    object_type = payload.get("objectType")
+    record_id = payload.get("recordId")
 
-    Reads validation rules and field metadata from the cache.
+    label_map = _get_cached_label_map(object_type, org_id=org_id)
+    record = payload_to_record(payload)
+    for label, api_name in label_map.items():
+        if label in record and api_name not in record:
+            record[api_name] = record[label]
+    api_to_label = {v: k for k, v in label_map.items()}
+
+    _attach_persisted_state(record, object_type, record_id, org_id)
+
+    return EvalContext(
+        object_type=object_type,
+        record_id=record_id,
+        record=record,
+        label_map=label_map,
+        api_to_label=api_to_label,
+        is_new=record_id is None,
+    )
+
+
+def _load_or_evaluate_errors(ctx, error_messages, org_id):
+    """Three-tier resolution: eval cache → message-index lookup → full scan.
+
+    On a fresh evaluation, fills in field labels and writes non-empty results
+    to the eval cache. Empty results are NOT cached — a single bad evaluation
+    (transient hydration miss, formula bug) would otherwise poison the cache
+    for the full TTL window.
+
+    Returns (errors, rules) where rules is None on cache hit (we don't have
+    the rule list to report). Caller uses len(rules) for explanation rule_count
+    on miss, len(errors) on hit.
+    """
+    cached = _get_cached_eval(org_id, ctx.object_type, ctx.record)
+
+    # Treat stale cache entries (cached before the error_message field existed) as
+    # a miss so we re-evaluate instead of dropping every error in the message-text
+    # filter downstream.
+    if cached and not any('error_message' in e for e in cached):
+        log.info("Eval cache hit but stale (pre-error_message field) — re-evaluating (org=%s)",
+                 org_id or "global")
+        cached = None
+
+    if cached is not None:
+        log.info("Eval cache hit for explain — skipping rule evaluation (org=%s)", org_id or "global")
+        return cached, None
+
+    # Message-index loads only the 1–2 rules whose error_message matches what SF
+    # reported; falls through to a full scan when SF text drifts or no message is
+    # present (e.g., on the health-check path).
+    candidate_rules = cache.load_rules_by_messages(ctx.object_type, error_messages, org_id=org_id)
+    if candidate_rules:
+        log.info("Message-index hit: %d rule(s) for (org=%s)", len(candidate_rules), org_id or "global")
+        rules = candidate_rules
+    else:
+        rules = _get_cached_rules(ctx.object_type, org_id=org_id)
+
+    log.debug("Evaluating %d validation rule(s) against record", len(rules))
+    errors = get_validation_error_details(
+        ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label,
+    )
+    for error in errors:
+        for field in error['fields']:
+            field['label'] = ctx.api_to_label.get(field['api_name'], field['api_name'])
+
+    if rules and errors:
+        _set_cached_eval(org_id, ctx.object_type, ctx.record, errors)
+
+    return errors, rules
+
+
+def _filter_errors_by_message(errors, error_messages):
+    """Narrow to errors whose stored error_message text matches what SF reported.
+    Falls back to returning the full set (with a warning log) when the filter
+    would empty everything — text drift between SF's response and our cached
+    error_message shouldn't drop the user into "couldn't identify" territory.
+    """
+    if not (error_messages and errors):
+        return errors
+    filtered = [e for e in errors if e.get('error_message') in error_messages]
+    if filtered:
+        return filtered
+    log.warning(
+        "Filter found no message match (errorMessages=%r) — "
+        "returning all %d error(s) instead of dropping them",
+        list(error_messages)[:2], len(errors),
+    )
+    return errors
+
+
+def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new):
+    """When SF flagged an error but our evaluator found none, dump per-branch
+    eval results for the candidate rules so we can see exactly which branch
+    evaluated wrong and what record values it saw. Investigative tooling —
+    fires only on the rare path where CPQ-trigger state divergence or a
+    formula-evaluator bug causes our pure-Python evaluator to disagree with SF.
+    """
+    from quopilot.rules.formula import parse_formula, flatten_or, evaluate as _eval, _to_num
+    log.warning("DIAGNOSTIC: SF reported error but evaluator found no triggered rules.")
+    log.warning("  payload errorMessages (what extension scraped from SF):")
+    for em in list(error_messages)[:5]:
+        log.warning("    %r", em[:300])
+    log.warning("  record['SBQQ__CustomerDiscount__c'] = %r (type=%s, _to_num=%r)",
+                record.get('SBQQ__CustomerDiscount__c'),
+                type(record.get('SBQQ__CustomerDiscount__c')).__name__,
+                _to_num(record.get('SBQQ__CustomerDiscount__c')))
+    log.warning("  record['SBQQ__BillingCountry__c']   = %r", record.get('SBQQ__BillingCountry__c'))
+    log.warning("  record['SBQQ__BillingState__c']     = %r", record.get('SBQQ__BillingState__c'))
+    log.warning("  record['SBQQ__ShippingCountry__c']  = %r", record.get('SBQQ__ShippingCountry__c'))
+    log.warning("  record['SBQQ__ShippingState__c']    = %r", record.get('SBQQ__ShippingState__c'))
+    log.warning("  record['SBQQ__Primary__c']          = %r (prior=%r)",
+                record.get('SBQQ__Primary__c'),
+                record.get('_prior', {}).get('SBQQ__Primary__c'))
+    log.warning("  record['SBQQ__Status__c']           = %r (prior=%r)",
+                record.get('SBQQ__Status__c'),
+                record.get('_prior', {}).get('SBQQ__Status__c'))
+    log.warning("  rule(s) considered: %s", [r.get('name') for r in rules[:5]])
+    for rule in rules[:3]:
+        log.warning("  --- evaluating %s ---", rule.get('name'))
+        try:
+            branches = list(flatten_or(parse_formula(rule['formula'])))
+        except Exception as e:
+            log.warning("    parse failed: %s", e)
+            continue
+        for i, br in enumerate(branches, 1):
+            try:
+                v = _eval(br, record, is_new=is_new)
+                if v is True:
+                    log.warning("    Branch %2d: TRUE (fires)", i)
+            except Exception as e:
+                log.warning("    Branch %2d: ERROR %s", i, e)
+
+
+def process_payload(payload, org_id=None):
+    """Take a content.js validation-error payload, convert it to a Salesforce
+    record, and return the validation error explanation. Reads validation rules
+    and field metadata from the cache.
+
+    Pipeline: prepare context → load/evaluate errors → merge cascades → filter
+    by SF text → diagnostic-on-disagreement → mark unfixable → render → metrics
+    → unmatched fallback.
 
     Returns:
         A dict with 'explanation' (string) and 'errors' (structured list).
@@ -334,132 +494,50 @@ def process_payload(payload, org_id=None):
         log.warning("Payload missing objectType")
         return "Error: payload is missing objectType."
 
-    record_id = payload.get("recordId")
-    field_count = len(payload.get("allFields", []))
-    is_new = record_id is None
-    log.info("Processing validation error: objectType=%s recordId=%s fields=%d isNew=%s (org=%s)",
-             object_type, record_id, field_count, is_new, org_id or "global")
+    log.info("Processing validation error: objectType=%s recordId=%s fields=%d (org=%s)",
+             object_type, payload.get("recordId"),
+             len(payload.get("allFields", [])), org_id or "global")
 
-    label_map = _get_cached_label_map(object_type, org_id=org_id)
-    record = payload_to_record(payload)
+    ctx = _prepare_evaluation_context(payload, org_id)
+    error_messages = {m.strip() for m in payload.get("errorMessages", []) if m and m.strip()}
 
-    for label, api_name in label_map.items():
-        if label in record and api_name not in record:
-            record[api_name] = record[label]
+    errors, rules = _load_or_evaluate_errors(ctx, error_messages, org_id)
+    rule_count = len(rules) if rules is not None else len(errors)
 
-    api_to_label = {v: k for k, v in label_map.items()}
+    # Cascade detection runs every request — sibling state changes asynchronously,
+    # so cascade errors must never enter the (record-fingerprint-keyed) eval cache.
+    # Appended after the cache write so the cache only holds direct errors.
+    cascade_errors = evaluate_cascades(ctx.record, ctx.object_type, org_id, label_map=ctx.api_to_label)
+    if cascade_errors:
+        errors = list(errors) + cascade_errors
 
-    _attach_persisted_state(record, object_type, record_id, org_id)
+    # Filter AFTER cascade merge so an SF text matching only a cascade rule
+    # narrows correctly to that cascade.
+    errors = _filter_errors_by_message(errors, error_messages)
 
-    error_messages = set(m.strip() for m in payload.get("errorMessages", []) if m and m.strip())
+    # SF flagged something but our evaluator + cascade detection produced
+    # nothing — investigate why we disagree before falling through to the
+    # unmatched-message fallback.
+    if error_messages and not errors and rules:
+        _log_evaluator_disagreement_diagnostic(ctx.record, rules, error_messages, ctx.is_new)
 
-    # 1. Eval cache — health check likely already evaluated these field values.
-    #    Filter the cached result to what Salesforce actually reported; no rule
-    #    loading or formula evaluation needed.
-    errors = _get_cached_eval(org_id, object_type, record)
+    _mark_unfixable_errors(errors, ctx.record)
 
-    # Treat stale cache entries (cached before the error_message field was added) as a
-    # miss so we re-evaluate instead of dropping every error in the message-text filter.
-    if errors and not any('error_message' in e for e in errors):
-        log.info("Eval cache hit but stale (pre-error_message field) — re-evaluating (org=%s)",
-                 org_id or "global")
-        errors = None
-
-    if errors is not None:
-        log.info("Eval cache hit for explain — skipping rule evaluation (org=%s)", org_id or "global")
-        if error_messages and errors:
-            filtered = [e for e in errors if e.get('error_message') in error_messages]
-            if filtered:
-                # SF-reported text matched at least one cached error → narrow as intended.
-                errors = filtered
-            else:
-                # Filter would empty everything: SF-scraped text drifted from the rule's
-                # stored error_message (whitespace, localization, truncation). Surface the
-                # full cached set rather than fall through to the "couldn't identify" path —
-                # showing too much is recoverable; showing nothing isn't.
-                log.warning(
-                    "Eval cache filter found no message match (errorMessages=%r) — "
-                    "returning all %d cached error(s) instead of dropping them",
-                    list(error_messages)[:2], len(errors),
-                )
-        rule_count = len(errors)
-    else:
-        # 2. Message-index — load only the 1–2 rules matching the error message.
-        candidate_rules = cache.load_rules_by_messages(object_type, error_messages, org_id=org_id)
-        if candidate_rules:
-            log.info("Message-index hit: %d rule(s) for (org=%s)", len(candidate_rules), org_id or "global")
-            rules = candidate_rules
-        else:
-            # 3. Full scan — evaluate all rules for the object type.
-            rules = _get_cached_rules(object_type, org_id=org_id)
-
-        log.debug("Evaluating %d validation rule(s) against record", len(rules))
-        errors = get_validation_error_details(record, rules, is_new=is_new, label_map=api_to_label)
-        for error in errors:
-            for field in error['fields']:
-                field['label'] = api_to_label.get(field['api_name'], field['api_name'])
-        # Only cache non-empty results. Empty results are cheap to recompute and one
-        # bad evaluation (e.g., a transient hydration miss or a pre-fix _to_num) would
-        # otherwise poison the cache for the full TTL window.
-        if rules and errors:
-            _set_cached_eval(org_id, object_type, record, errors)
-        rule_count = len(rules)
-
-        # Diagnostic: when SF flagged an error but our evaluation found nothing, dump
-        # per-branch results for the candidate rules so we can see exactly which branch
-        # evaluated wrong and what record values it saw.
-        if error_messages and not errors and rules:
-            from quopilot.rules.formula import parse_formula, flatten_or, evaluate as _eval, _to_num
-            log.warning("DIAGNOSTIC: SF reported error but evaluator found no triggered rules.")
-            log.warning("  payload errorMessages (what extension scraped from SF):")
-            for em in list(error_messages)[:5]:
-                log.warning("    %r", em[:300])
-            log.warning("  record['SBQQ__CustomerDiscount__c'] = %r (type=%s, _to_num=%r)",
-                        record.get('SBQQ__CustomerDiscount__c'),
-                        type(record.get('SBQQ__CustomerDiscount__c')).__name__,
-                        _to_num(record.get('SBQQ__CustomerDiscount__c')))
-            log.warning("  record['SBQQ__BillingCountry__c']   = %r", record.get('SBQQ__BillingCountry__c'))
-            log.warning("  record['SBQQ__BillingState__c']     = %r", record.get('SBQQ__BillingState__c'))
-            log.warning("  record['SBQQ__ShippingCountry__c']  = %r", record.get('SBQQ__ShippingCountry__c'))
-            log.warning("  record['SBQQ__ShippingState__c']    = %r", record.get('SBQQ__ShippingState__c'))
-            log.warning("  record['SBQQ__Primary__c']          = %r (prior=%r)",
-                        record.get('SBQQ__Primary__c'),
-                        record.get('_prior', {}).get('SBQQ__Primary__c'))
-            log.warning("  record['SBQQ__Status__c']           = %r (prior=%r)",
-                        record.get('SBQQ__Status__c'),
-                        record.get('_prior', {}).get('SBQQ__Status__c'))
-            log.warning("  rule(s) matched by message-index: %s", [r.get('name') for r in rules])
-            for rule in rules[:3]:
-                log.warning("  --- evaluating %s ---", rule.get('name'))
-                try:
-                    branches = list(flatten_or(parse_formula(rule['formula'])))
-                except Exception as e:
-                    log.warning("    parse failed: %s", e)
-                    continue
-                for i, br in enumerate(branches, 1):
-                    try:
-                        v = _eval(br, record, is_new=is_new)
-                        if v is True:
-                            log.warning("    Branch %2d: TRUE (fires)", i)
-                    except Exception as e:
-                        log.warning("    Branch %2d: ERROR %s", i, e)
-
-    _mark_unfixable_errors(errors, record)
-
-    with explain_duration.labels(object_type=object_type).time():
-        explanation = explain_validation_errors(errors, object_type=object_type, rule_count=rule_count)
+    with explain_duration.labels(object_type=ctx.object_type).time():
+        explanation = explain_validation_errors(errors, object_type=ctx.object_type, rule_count=rule_count)
 
     for error in errors:
         rule_triggers.labels(
             rule_name=error.get("rule", "unknown"),
-            object_type=object_type,
+            object_type=ctx.object_type,
             org_id=org_id or "global",
         ).inc()
 
     if not errors:
         raw_messages = [m for m in payload.get("errorMessages", []) if m]
         if raw_messages:
-            log.warning("No rules matched for %s/%s — returning unmatched fallback", object_type, record_id)
+            log.warning("No rules matched for %s/%s — returning unmatched fallback",
+                        ctx.object_type, ctx.record_id)
             errors = [{
                 'rule': None,
                 'message': ' '.join(raw_messages),
@@ -468,7 +546,8 @@ def process_payload(payload, org_id=None):
                 'unmatched': True,
             }]
 
-    log.info("Validation analysis complete: %d triggered rule(s) for %s/%s", len(errors), object_type, record_id)
+    log.info("Validation analysis complete: %d triggered rule(s) for %s/%s",
+             len(errors), ctx.object_type, ctx.record_id)
 
     return {
         'explanation': explanation,
@@ -489,36 +568,38 @@ def process_health_payload(payload, org_id=None):
     if not object_type:
         return {"status": "green", "failing": [], "at_risk": []}
 
-    record_id = payload.get("recordId")
-    is_new = record_id is None
-    log.info("Health check: objectType=%s recordId=%s (org=%s)", object_type, record_id, org_id or "global")
+    log.info("Health check: objectType=%s recordId=%s (org=%s)",
+             object_type, payload.get("recordId"), org_id or "global")
 
-    label_map = _get_cached_label_map(object_type, org_id=org_id)
-    record = payload_to_record(payload)
+    ctx = _prepare_evaluation_context(payload, org_id)
+    rules = _get_cached_rules(ctx.object_type, org_id=org_id)
 
-    for label, api_name in label_map.items():
-        if label in record and api_name not in record:
-            record[api_name] = record[label]
-
-    api_to_label = {v: k for k, v in label_map.items()}
-
-    _attach_persisted_state(record, object_type, record_id, org_id)
-
-    rules = _get_cached_rules(object_type, org_id=org_id)
-
-    failing = _get_cached_eval(org_id, object_type, record)
+    # Health check has no SF errorMessages payload, so the message-index/full-scan
+    # split inside _load_or_evaluate_errors collapses to a full scan. We bypass it
+    # here to avoid re-loading rules a second time (we already have `rules` for
+    # at-risk evaluation below).
+    failing = _get_cached_eval(org_id, ctx.object_type, ctx.record)
     if failing is None:
-        failing = get_validation_error_details(record, rules, is_new=is_new, label_map=api_to_label)
+        failing = get_validation_error_details(
+            ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label,
+        )
         for error in failing:
             for field in error['fields']:
-                field['label'] = api_to_label.get(field['api_name'], field['api_name'])
-        # Only cache non-empty results — see process_payload for rationale.
+                field['label'] = ctx.api_to_label.get(field['api_name'], field['api_name'])
         if rules and failing:
-            _set_cached_eval(org_id, object_type, record, failing)
+            _set_cached_eval(org_id, ctx.object_type, ctx.record, failing)
 
-    _mark_unfixable_errors(failing, record)
+    _mark_unfixable_errors(failing, ctx.record)
 
-    at_risk = get_at_risk_details(record, rules, is_new=is_new, label_map=api_to_label)
+    # Cascade detection runs every request — sibling state changes asynchronously,
+    # so cascade errors must never enter the (record-fingerprint-keyed) eval cache.
+    # Appended after _mark_unfixable_errors so cascade errors keep their own
+    # `cause` tag instead of being tagged with the user-record's hydration metadata.
+    cascade_errors = evaluate_cascades(ctx.record, ctx.object_type, org_id, label_map=ctx.api_to_label)
+    if cascade_errors:
+        failing = list(failing) + cascade_errors
+
+    at_risk = get_at_risk_details(ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label)
 
     status = 'red' if failing else 'green'
 
