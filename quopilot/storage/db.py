@@ -49,3 +49,10 @@ def get_org_credentials():
 def get_org_subscriptions():
     """Return the 'org_subscriptions' collection for per-org subscription state."""
     return get_db()["org_subscriptions"]
+
+
+def get_error_events():
+    """Return the 'error_events' collection — append-only log of every validation /
+    product-rule error that fired against the explain endpoint. Drives the admin
+    dashboard's top-rules / top-users / time-series views. TTL-purged after 90 days."""
+    return get_db()["error_events"]

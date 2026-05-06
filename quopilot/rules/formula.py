@@ -1236,15 +1236,23 @@ def _is_adequate(description, branch_node, fixes):
 
 
 def _llm_explain_branch(description, branch_node, record, label_map):
-    """Call Claude to rewrite an inadequate branch explanation. Returns {description, fix} or None."""
+    """Call Claude to rewrite an inadequate branch explanation.
+
+    Returns {description, fix, target_field} or None. `target_field` is the
+    API name of the single field the user should change to apply the fix —
+    needed because the LLM produces one fix sentence per branch (not per
+    condition), so the caller has no other way to know which field to wire
+    the click handler to. Validated against the branch's actual fields by
+    the caller; never trust raw LLM output for control flow.
+    """
     from quopilot import config
     if not config.ANTHROPIC_API_KEY:
         return None
 
-    field_names = extract_fields(branch_node)
+    field_names = sorted(extract_fields(branch_node))
     field_values = {
         (label_map.get(f) or f): record.get(f)
-        for f in sorted(field_names)
+        for f in field_names
     }
     cache_key = hashlib.sha256(
         (description + json.dumps(field_values, sort_keys=True, default=str)).encode()
@@ -1253,18 +1261,26 @@ def _llm_explain_branch(description, branch_node, record, label_map):
     if cache_key in _llm_cache:
         return _llm_cache[cache_key]
 
+    # Show the LLM both the API name (which it must echo back as target_field)
+    # and the human label (so it can write a fix that uses the friendly name).
     field_lines = '\n'.join(
-        f"  {name}: {json.dumps(val, default=str)}"
-        for name, val in field_values.items()
+        f"  - api_name: {api}, label: {label_map.get(api) or api!r}, "
+        f"current value: {json.dumps(record.get(api), default=str)}"
+        for api in field_names
     )
+    api_name_list = ", ".join(field_names) if field_names else "(none)"
 
     try:
         import anthropic
         from pydantic import BaseModel
+        from typing import Optional
 
         class _ExplainResult(BaseModel):
             description: str
             fix: str
+            # Optional because some branches reference no fields (constant/system
+            # conditions); in that case the renderer has nothing to click anyway.
+            target_field: Optional[str] = None
 
         client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
         response = client.messages.parse(
@@ -1274,9 +1290,12 @@ def _llm_explain_branch(description, branch_node, record, label_map):
                 "You are a Salesforce validation rule explainer. Convert technical validation "
                 "conditions into plain English for non-technical business users. "
                 "Populate `description` with one clear sentence explaining why the record failed, "
-                "and `fix` with one actionable sentence telling the user exactly what to change. "
+                "`fix` with one actionable sentence telling the user exactly what to change, "
+                "and `target_field` with the API name (one of the api_name values from the field "
+                "list provided) of the single field the user should change to apply the fix. "
                 "Do not use technical terms like ISCHANGED, PRIORVALUE, NULLVALUE, formula syntax, "
-                "or API names ending in __c. Synthesize all conditions into a single coherent meaning."
+                "or API names ending in __c in `description` or `fix`. Synthesize all conditions "
+                "into a single coherent meaning."
             ),
             messages=[{
                 "role": "user",
@@ -1284,6 +1303,7 @@ def _llm_explain_branch(description, branch_node, record, label_map):
                     f"This validation condition failed:\n\n"
                     f"Technical description: {description}\n\n"
                     f"Field values at time of failure:\n{field_lines}\n\n"
+                    f"Valid api_name values for target_field: {api_name_list}\n\n"
                     f"Rewrite as a plain-English explanation and fix for the end user."
                 ),
             }],
@@ -1294,7 +1314,20 @@ def _llm_explain_branch(description, branch_node, record, label_map):
             log.warning("LLM explain fallback returned no parsed output (stop_reason=%s)",
                         getattr(response, "stop_reason", None))
             return None
-        result = {"description": parsed.description, "fix": parsed.fix}
+
+        # Validate the LLM's choice against the branch's real fields.
+        # Hallucinated or empty target_field → caller's fallback handles it.
+        target = parsed.target_field
+        if target and target not in field_names:
+            log.debug("LLM target_field %r not in branch fields %s — caller will fall back",
+                      target, field_names)
+            target = None
+
+        result = {
+            "description": parsed.description,
+            "fix": parsed.fix,
+            "target_field": target,
+        }
     except Exception as e:
         log.warning("LLM explain fallback failed: %s", e)
         return None
@@ -1308,9 +1341,15 @@ def _llm_explain_branch(description, branch_node, record, label_map):
 def describe_triggered_branches(formula_str, record, is_new=True, label_map=None):
     """Find which top-level OR branches triggered and return targeted descriptions + fixes.
 
-    Returns a list of dicts: {'description': str, 'fixes': [str, ...]}.
-    Each entry corresponds to one triggered branch. For AND branches, fixes are
-    alternatives — the user only needs to address one of them.
+    Returns a list of dicts per triggered branch:
+      - description: plain-English description (LLM-rewritten when deterministic is inadequate)
+      - fixes: list of fix sentences (alternatives — fixing any one resolves the AND-branch)
+      - fields: per-field fix targets — list of {api_name, fix} pairing each fix
+        sentence with the field whose value should change. Consumed by
+        get_validation_error_details to populate field.suggestion. The renderer
+        keys clickability off field.suggestion === fix exact-match, so this
+        pairing must be the single source of truth (one AST walk, one
+        _fix_for_condition call per condition).
     """
     try:
         ast = parse_formula(formula_str)
@@ -1328,13 +1367,25 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
 
         description = describe_formula(branch, label_map)
 
+        # One walk over the conditions yields both the deduped fix list (for
+        # branch.fixes) and the per-field mapping (for branch.fields).
         fixes = []
         seen_fixes = set()
+        per_field = []
+        seen_field_pairs = set()
         for cond in flatten_and(branch):
             fix = _fix_for_condition(cond, record, label_map)
-            if fix and fix not in seen_fixes:
+            if not fix:
+                continue
+            if fix not in seen_fixes:
                 seen_fixes.add(fix)
                 fixes.append(fix)
+            for fname in extract_fields(cond):
+                pair = (fname, fix)
+                if pair in seen_field_pairs:
+                    continue
+                seen_field_pairs.add(pair)
+                per_field.append({'api_name': fname, 'fix': fix})
 
         if not _is_adequate(description, branch, fixes):
             llm = _llm_explain_branch(description, branch, record, label_map)
@@ -1342,8 +1393,24 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
                 log.info("LLM fallback used for branch: %s", description[:60])
                 description = llm['description']
                 fixes = [llm['fix']]
+                # The LLM produces ONE fix sentence per branch. Pair it with the
+                # single API name the LLM picked (validated against the branch's
+                # actual fields) so the renderer can wire it to a clickable target.
+                # Falls back to the first referenced field if the LLM's choice is
+                # invalid or absent — better some target than none.
+                branch_fields = list(extract_fields(branch))
+                target = llm.get('target_field')
+                if target not in branch_fields:
+                    target = branch_fields[0] if branch_fields else None
+                per_field = (
+                    [{'api_name': target, 'fix': llm['fix']}] if target else []
+                )
 
-        results.append({'description': description, 'fixes': fixes})
+        results.append({
+            'description': description,
+            'fixes': fixes,
+            'fields': per_field,
+        })
 
     return results
 
@@ -1533,8 +1600,10 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
     """Return structured validation error data for UI rendering.
 
     Returns:
-        List of dicts, each with 'rule', 'message', and 'fields' (list of
-        per-field dicts with 'api_name', 'value', 'suggestion').
+        List of dicts, each with 'rule', 'error_message', 'message',
+        'triggered_branches', and 'fields' (per-field dicts with 'api_name',
+        'value', 'suggestion'). field.suggestion is paired with branches[i].fixes[j]
+        via exact-string match; the renderer keys clickability off that pairing.
     """
     object_type = record.get('attributes', {}).get('type')
     if not object_type:
@@ -1542,39 +1611,32 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
     results = []
 
     for rule in rules:
-        try:
-            ast = parse_formula(rule['formula'])
-            if not evaluate(ast, record, is_new):
-                continue
-        except Exception:
+        # describe_triggered_branches handles parsing + per-branch evaluation +
+        # per-condition fix computation in one pass. An empty result means no
+        # branch fired — equivalent to the old `evaluate(ast)` short-circuit
+        # gate, but without the duplicated parse + AST walk.
+        branches = describe_triggered_branches(rule['formula'], record, is_new, label_map)
+        if not branches:
             continue
 
-        branches = describe_triggered_branches(rule['formula'], record, is_new, label_map)
-
+        # Build the per-field error.fields list directly from branch.fields.
+        # Same pairing the renderer relies on (field.suggestion === branch.fixes[j]),
+        # without re-walking the AST or re-calling _fix_for_condition.
         seen = set()
         fields = []
-        for branch_node in flatten_or(ast):
-            try:
-                if not evaluate(branch_node, record, is_new):
+        for branch in branches:
+            for entry in branch.get('fields', []):
+                api_name = entry['api_name']
+                if api_name in seen:
                     continue
-            except Exception:
-                continue
-            for cond in flatten_and(branch_node):
-                fix = _fix_for_condition(cond, record, label_map)
-                for field_name in extract_fields(cond):
-                    val = record.get(field_name)
-                    if field_name not in seen and (val is not None or fix):
-                        seen.add(field_name)
-                        fields.append({
-                            'api_name': field_name,
-                            'value': val,
-                            'suggestion': fix,
-                        })
+                seen.add(api_name)
+                fields.append({
+                    'api_name': api_name,
+                    'value': record.get(api_name),
+                    'suggestion': entry['fix'],
+                })
 
-        if branches:
-            message = '\n'.join(b['description'] for b in branches)
-        else:
-            message = rule['error_message']
+        message = '\n'.join(b['description'] for b in branches)
 
         results.append({
             'rule': rule['name'],

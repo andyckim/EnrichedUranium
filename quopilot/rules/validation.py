@@ -36,6 +36,7 @@ from quopilot.rules.formula import (
     extract_fields,
 )
 from quopilot.rules.cascades import evaluate_cascades
+from quopilot.storage.events import record_error_event
 
 log = logging.getLogger("quopilot.rules.validation")
 
@@ -477,14 +478,18 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
                 log.warning("    Branch %2d: ERROR %s", i, e)
 
 
-def process_payload(payload, org_id=None):
+def process_payload(payload, org_id=None, salesforce_user_id=None):
     """Take a content.js validation-error payload, convert it to a Salesforce
     record, and return the validation error explanation. Reads validation rules
     and field metadata from the cache.
 
     Pipeline: prepare context → load/evaluate errors → merge cascades → filter
     by SF text → diagnostic-on-disagreement → mark unfixable → render → metrics
-    → unmatched fallback.
+    → record events → unmatched fallback.
+
+    salesforce_user_id is recorded against each error event for the admin
+    "top reps" aggregation; pass None when unauthenticated (events drop on the
+    record_error_event side, no event is recorded).
 
     Returns:
         A dict with 'explanation' (string) and 'errors' (structured list).
@@ -532,6 +537,19 @@ def process_payload(payload, org_id=None):
             object_type=ctx.object_type,
             org_id=org_id or "global",
         ).inc()
+        # Persist a per-event row for the admin dashboard. Skip the unmatched
+        # fallback (no rule attribution) and skip when org_id isn't resolved
+        # (record_error_event no-ops in that case anyway).
+        if error.get("rule"):
+            record_error_event(
+                org_id=org_id,
+                rule_name=error["rule"],
+                kind="validation",
+                object_type=ctx.object_type,
+                salesforce_user_id=salesforce_user_id,
+                record_id=ctx.record_id,
+                error_message=error.get("error_message") or error.get("message"),
+            )
 
     if not errors:
         raw_messages = [m for m in payload.get("errorMessages", []) if m]

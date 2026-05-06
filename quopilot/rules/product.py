@@ -21,6 +21,7 @@ from quopilot.salesforce.api import API_VERSION
 from quopilot.salesforce.auth import get_cached_auth, get_org_auth
 from quopilot.rules.formula import _humanize_field
 from quopilot.storage import cache
+from quopilot.storage.events import record_error_event
 
 log = logging.getLogger("quopilot.rules.product")
 
@@ -257,7 +258,7 @@ def _suggest_fixes(conditions, label_map=None):
     return suggestions
 
 
-def process_product_error(payload, org_id=None):
+def process_product_error(payload, org_id=None, salesforce_user_id=None):
     """Match a product rule error toast against cached rules and return
     an explanation with fixes.
 
@@ -267,6 +268,8 @@ def process_product_error(payload, org_id=None):
     Args:
         payload: Dict with 'errorMessage' (toast text) and optional context.
         org_id: Salesforce organization ID for tenant isolation.
+        salesforce_user_id: Caller's SF user id for the admin dashboard's
+            top-reps aggregation. None if unauthenticated.
 
     Returns:
         Dict with 'errors' list, each containing rule info, explanation, and fixes.
@@ -292,6 +295,16 @@ def process_product_error(payload, org_id=None):
         return {"errors": []}
 
     log.info("Matched product rule: '%s' (rule_id=%s)", matched.get("name"), matched.get("rule_id"))
+
+    record_error_event(
+        org_id=org_id,
+        rule_name=matched.get("name") or "",
+        kind="product",
+        object_type=None,
+        salesforce_user_id=salesforce_user_id,
+        record_id=None,
+        error_message=error_message,
+    )
 
     conditions = matched.get("conditions", [])
     conditions_met = matched.get("conditions_met", "All")

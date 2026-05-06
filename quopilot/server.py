@@ -44,6 +44,21 @@ def _resolve_org_id():
     return org_id
 
 
+def _resolve_sf_user_id():
+    """Return the sanitized X-Salesforce-Id header, or None if absent/invalid.
+
+    Used to attribute error events to a specific rep for the admin dashboard.
+    Distinct from _resolve_org_id which does an extra Mongo lookup for the org.
+    """
+    sf_id = request.headers.get("X-Salesforce-Id")
+    if not sf_id:
+        return None
+    try:
+        return sanitize.salesforce_id(sf_id)
+    except ValueError:
+        return None
+
+
 def _check_subscription(org_id):
     """Return a 403 response if the org's subscription is not active, else None."""
     sub = get_org_subscription(org_id) if org_id else None
@@ -132,7 +147,7 @@ def explain():
         denied = _check_subscription(org_id)
         if denied:
             return denied
-        result = process_payload(payload, org_id=org_id)
+        result = process_payload(payload, org_id=org_id, salesforce_user_id=_resolve_sf_user_id())
         error_count = len(result.get("errors", [])) if isinstance(result, dict) else 0
         log.info("POST /api/explain — returned %d error(s)", error_count)
         return jsonify(result)
@@ -195,7 +210,7 @@ def explain_product_error():
         denied = _check_subscription(org_id)
         if denied:
             return denied
-        result = process_product_error(payload, org_id=org_id)
+        result = process_product_error(payload, org_id=org_id, salesforce_user_id=_resolve_sf_user_id())
         error_count = len(result.get("errors", []))
         log.info("POST /api/explain-product-error — matched %d rule(s)", error_count)
         return jsonify(result)
@@ -528,6 +543,286 @@ def admin_cache_clear():
     _prior_cache.clear()
     log.info("Admin cleared in-process caches: eval=%d prior=%d", eval_count, prior_count)
     return jsonify({"cleared": {"eval_cache": eval_count, "prior_cache": prior_count}})
+
+
+# ── Admin dashboard ──
+#
+# The org-insights dashboard lets RevOps / Salesforce admins see which validation
+# and product rules fire most often across the org, which reps hit them, and how
+# error volume trends over time. Backed by the error_events collection which is
+# written to fire-and-forget on every /api/explain and /api/explain-product-error
+# call (see storage/events.py).
+#
+# Auth model (V1): manual `is_admin: true` flag on the user doc in MongoDB. Admins
+# pass `?sf_id=<their salesforce_id>` in the URL. The dashboard HTML route
+# validates server-side; the embedded JS re-validates per API call by sending
+# X-Salesforce-Id. Future: derive is_admin from the SF Profile (`System Administrator`)
+# at OAuth time.
+
+
+def _resolve_user(sf_id):
+    """Return the user document for a given salesforce_id, or None.
+    Centralized so the admin gate has a single source of truth."""
+    if not sf_id:
+        return None
+    try:
+        sf_id = sanitize.salesforce_id(sf_id)
+    except ValueError:
+        return None
+    from quopilot.storage.db import get_users
+    return get_users().find_one({"salesforce_id": sf_id})
+
+
+def _require_admin(sf_id):
+    """Validate the caller is an admin. Returns (user, None) on success or
+    (None, (response, status)) on failure — mirrors the pattern used by
+    _check_subscription so endpoints can early-out cleanly.
+    """
+    user = _resolve_user(sf_id)
+    if not user:
+        return None, (jsonify({"error": "unauthenticated"}), 401)
+    if not user.get("is_admin"):
+        return None, (jsonify({"error": "forbidden", "reason": "admin_only"}), 403)
+    if not user.get("organization_id"):
+        return None, (jsonify({"error": "no_org", "reason": "user has no organization_id"}), 400)
+    return user, None
+
+
+@app.route("/api/admin/top-rules", methods=["GET", "OPTIONS"])
+def admin_top_rules():
+    """Top validation/product rules by event count over the last `days` days."""
+    if request.method == "OPTIONS":
+        return "", 204
+    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
+    user, err = _require_admin(sf_id)
+    if err:
+        return err
+    days = int(request.args.get("days", 30))
+    from quopilot.storage.events import top_rules
+    rows = top_rules(user["organization_id"], days=days, limit=20)
+    return jsonify({"days": days, "rules": rows})
+
+
+@app.route("/api/admin/top-users", methods=["GET", "OPTIONS"])
+def admin_top_users():
+    """Top reps by error event count over the last `days` days."""
+    if request.method == "OPTIONS":
+        return "", 204
+    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
+    user, err = _require_admin(sf_id)
+    if err:
+        return err
+    days = int(request.args.get("days", 30))
+    from quopilot.storage.events import top_users
+    rows = top_users(user["organization_id"], days=days, limit=20)
+    return jsonify({"days": days, "users": rows})
+
+
+@app.route("/api/admin/rule-timeseries", methods=["GET", "OPTIONS"])
+def admin_rule_timeseries():
+    """Daily event counts for a single rule over the last `days` days."""
+    if request.method == "OPTIONS":
+        return "", 204
+    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
+    user, err = _require_admin(sf_id)
+    if err:
+        return err
+    rule = request.args.get("rule")
+    if not rule:
+        return jsonify({"error": "missing_rule"}), 400
+    days = int(request.args.get("days", 30))
+    from quopilot.storage.events import rule_timeseries
+    rows = rule_timeseries(user["organization_id"], rule, days=days)
+    return jsonify({"rule": rule, "days": days, "points": rows})
+
+
+@app.route("/admin/dashboard", methods=["GET"])
+def admin_dashboard():
+    """Server-rendered dashboard. Auth-gates via ?sf_id=… ; the embedded JS
+    re-uses that sf_id as X-Salesforce-Id when calling the JSON endpoints,
+    so each fetch independently re-validates admin."""
+    sf_id = request.args.get("sf_id", "")
+    user, err = _require_admin(sf_id)
+    if err:
+        # Return the error response status to keep behavior consistent with the API.
+        return err
+
+    # Single-string template — no Jinja, no static folder. Kept here so the
+    # dashboard ships with the server module as a self-contained unit.
+    html = _DASHBOARD_HTML.replace("__SF_ID__", sf_id).replace(
+        "__ORG_ID__", user["organization_id"],
+    ).replace(
+        "__DISPLAY_NAME__", (user.get("display_name") or user.get("username") or sf_id),
+    )
+    return Response(html, mimetype="text/html")
+
+
+_DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quopilot — Org Insights</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0F1115; --card: #1A1D24; --border: #2A2E38;
+    --fg: #E6E9EF; --muted: #8A94A0; --blue: #4DA3FF; --accent: #FFD166;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--fg); }
+  header { padding: 18px 28px; border-bottom: 1px solid var(--border);
+           display: flex; align-items: baseline; justify-content: space-between; }
+  header h1 { margin: 0; font-size: 18px; font-weight: 700; }
+  header .meta { color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 16px 28px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .card.full { grid-column: 1 / -1; }
+  .card h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: var(--muted);
+             text-transform: uppercase; letter-spacing: 0.5px; }
+  .controls { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+  select, button { background: var(--bg); color: var(--fg); border: 1px solid var(--border);
+                   border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--blue); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  tr:last-child td { border-bottom: none; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; color: var(--accent); }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover { background: rgba(77, 163, 255, 0.08); }
+  .empty { padding: 24px; text-align: center; color: var(--muted); font-size: 13px; }
+  canvas { max-height: 280px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Quopilot — Org Insights</h1>
+    <div class="meta">org <code>__ORG_ID__</code> · admin <code>__DISPLAY_NAME__</code></div>
+  </div>
+  <div class="controls">
+    <label class="meta" for="days">Window:</label>
+    <select id="days">
+      <option value="7">Last 7 days</option>
+      <option value="30" selected>Last 30 days</option>
+      <option value="90">Last 90 days</option>
+    </select>
+    <button id="refresh">Refresh</button>
+  </div>
+</header>
+<main>
+  <section class="card">
+    <h2>Top Rules</h2>
+    <table id="rules-table">
+      <thead><tr><th>Rule</th><th>Events</th><th>Reps</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Top Reps</h2>
+    <table id="users-table">
+      <thead><tr><th>Rep</th><th>Events</th><th>Distinct rules</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card full">
+    <h2>Daily Volume <span id="ts-rule" class="meta"></span></h2>
+    <canvas id="ts-chart"></canvas>
+  </section>
+</main>
+
+<script>
+const SF_ID = "__SF_ID__";
+
+function fetchJSON(path) {
+  return fetch(path, { headers: { "X-Salesforce-Id": SF_ID } })
+    .then(r => r.ok ? r.json() : Promise.reject(r.statusText));
+}
+
+function days() { return document.getElementById("days").value; }
+function fmtTs(s) { if (!s) return ""; return new Date(s).toLocaleDateString(); }
+
+let chart = null;
+
+async function loadRules() {
+  const tbody = document.querySelector("#rules-table tbody");
+  tbody.innerHTML = "";
+  try {
+    const data = await fetchJSON(`/api/admin/top-rules?days=${days()}`);
+    if (!data.rules.length) {
+      tbody.innerHTML = '<tr><td colspan="3" class="empty">No events yet — try the extension on Salesforce first.</td></tr>';
+      return;
+    }
+    for (const r of data.rules) {
+      const tr = document.createElement("tr");
+      tr.className = "clickable";
+      tr.innerHTML = `<td>${r.rule_name}</td><td class="num">${r.count}</td><td class="num">${r.unique_users}</td>`;
+      tr.addEventListener("click", () => loadTimeseries(r.rule_name));
+      tbody.appendChild(tr);
+    }
+    if (data.rules[0]) loadTimeseries(data.rules[0].rule_name);
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="3" class="empty">Error: ${e}</td></tr>`;
+  }
+}
+
+async function loadUsers() {
+  const tbody = document.querySelector("#users-table tbody");
+  tbody.innerHTML = "";
+  try {
+    const data = await fetchJSON(`/api/admin/top-users?days=${days()}`);
+    if (!data.users.length) {
+      tbody.innerHTML = '<tr><td colspan="3" class="empty">No rep activity yet.</td></tr>';
+      return;
+    }
+    for (const u of data.users) {
+      const name = u.display_name || u.email || u.salesforce_user_id;
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td title="${u.salesforce_user_id}">${name}</td>`
+                   + `<td class="num">${u.count}</td>`
+                   + `<td class="num">${u.unique_rules}</td>`;
+      tbody.appendChild(tr);
+    }
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="3" class="empty">Error: ${e}</td></tr>`;
+  }
+}
+
+async function loadTimeseries(rule) {
+  document.getElementById("ts-rule").textContent = rule ? `· ${rule}` : "";
+  if (!rule) return;
+  try {
+    const data = await fetchJSON(`/api/admin/rule-timeseries?rule=${encodeURIComponent(rule)}&days=${days()}`);
+    const labels = data.points.map(p => p.date);
+    const counts = data.points.map(p => p.count);
+    const ctx = document.getElementById("ts-chart");
+    if (chart) chart.destroy();
+    chart = new Chart(ctx, {
+      type: "line",
+      data: { labels, datasets: [{ label: "Events", data: counts, borderColor: "#4DA3FF",
+              backgroundColor: "rgba(77,163,255,0.15)", fill: true, tension: 0.25 }] },
+      options: { plugins: { legend: { display: false } },
+                 scales: { x: { ticks: { color: "#8A94A0" }, grid: { color: "#2A2E38" } },
+                           y: { beginAtZero: true, ticks: { color: "#8A94A0" }, grid: { color: "#2A2E38" } } } }
+    });
+  } catch (e) {
+    console.warn("timeseries failed:", e);
+  }
+}
+
+function refreshAll() { loadRules(); loadUsers(); }
+
+document.getElementById("refresh").addEventListener("click", refreshAll);
+document.getElementById("days").addEventListener("change", refreshAll);
+refreshAll();
+</script>
+</body>
+</html>
+"""
 
 
 @app.route("/metrics")
