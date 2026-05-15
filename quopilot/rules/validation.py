@@ -333,8 +333,10 @@ def payload_to_record(payload):
     for field in payload.get("allFields", []):
         label = field.get("label")
         if label:
-            record[label] = field.get("value")
-
+            value = field.get("value")
+            if value == "--None--":   # picklist placeholder, not a real value
+                value = None
+            record[label] = value
     return record
 
 
@@ -404,7 +406,7 @@ def _load_or_evaluate_errors(ctx, error_messages, org_id):
 
     log.debug("Evaluating %d validation rule(s) against record", len(rules))
     errors = get_validation_error_details(
-        ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label,
+        ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label, org_id=org_id,
     )
     for error in errors:
         for field in error['fields']:
@@ -608,7 +610,7 @@ def process_health_payload(payload, org_id=None):
     failing = _get_cached_eval(org_id, ctx.object_type, ctx.record)
     if failing is None:
         failing = get_validation_error_details(
-            ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label,
+            ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label, org_id=org_id,
         )
         for error in failing:
             for field in error['fields']:

@@ -1235,7 +1235,7 @@ def _is_adequate(description, branch_node, fixes):
     return True
 
 
-def _llm_explain_branch(description, branch_node, record, label_map):
+def _llm_explain_branch(description, branch_node, record, label_map, org_id=None):
     """Call Claude to rewrite an inadequate branch explanation.
 
     Returns {description, fix, target_field} or None. `target_field` is the
@@ -1244,6 +1244,11 @@ def _llm_explain_branch(description, branch_node, record, label_map):
     condition), so the caller has no other way to know which field to wire
     the click handler to. Validated against the branch's actual fields by
     the caller; never trust raw LLM output for control flow.
+
+    Cache layering: in-process _llm_cache (L1) → cache.load_llm_explanation
+    (L2: Redis or Mongo, per backend). L1 absorbs same-process repeats; L2
+    survives restarts and is shared across workers. Both write on Haiku
+    success. Memory backend has no L2 (the L1 dict is sufficient).
     """
     from quopilot import config
     if not config.ANTHROPIC_API_KEY:
@@ -1260,6 +1265,13 @@ def _llm_explain_branch(description, branch_node, record, label_map):
 
     if cache_key in _llm_cache:
         return _llm_cache[cache_key]
+
+    from quopilot.storage import cache as _cache_store
+    l2 = _cache_store.load_llm_explanation(cache_key, org_id=org_id)
+    if l2 is not None:
+        log.debug("LLM explain L2 hit (org=%s, key=%s)", org_id or "global", cache_key[:12])
+        _llm_cache[cache_key] = l2
+        return l2
 
     # Show the LLM both the API name (which it must echo back as target_field)
     # and the human label (so it can write a fix that uses the friendly name).
@@ -1335,10 +1347,19 @@ def _llm_explain_branch(description, branch_node, record, label_map):
     if len(_llm_cache) >= _LLM_CACHE_MAX:
         _llm_cache.pop(next(iter(_llm_cache)))
     _llm_cache[cache_key] = result
+
+    # Best-effort L2 write — never let a Redis/Mongo blip kill an otherwise
+    # successful LLM response. The cost of a missed write is just one extra
+    # Haiku call on the next miss across this process.
+    try:
+        _cache_store.store_llm_explanation(cache_key, result, org_id=org_id)
+    except Exception as e:
+        log.warning("LLM explain L2 write failed (org=%s): %s", org_id or "global", e)
+
     return result
 
 
-def describe_triggered_branches(formula_str, record, is_new=True, label_map=None):
+def describe_triggered_branches(formula_str, record, is_new=True, label_map=None, org_id=None):
     """Find which top-level OR branches triggered and return targeted descriptions + fixes.
 
     Returns a list of dicts per triggered branch:
@@ -1356,6 +1377,13 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
         keys clickability off field.suggestion === fix exact-match, so this
         pairing must be the single source of truth (one AST walk, one
         _fix_for_condition call per condition).
+      - source: 'deterministic' if describe_formula was sufficient, 'llm' if
+        _llm_explain_branch produced (or returned a cached) rewrite. The renderer
+        uses this to gate the feedback UI — only LLM-rewritten branches get
+        thumbs because deterministic output isn't subject to model drift.
+
+    org_id flows down to _llm_explain_branch so its L2 cache namespaces per
+    tenant. Optional — None falls back to the global namespace.
     """
     try:
         ast = parse_formula(formula_str)
@@ -1396,12 +1424,14 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
                 seen_field_pairs.add(pair)
                 per_field.append({'api_name': fname, 'fix': fix})
 
+        source = 'deterministic'
         if not _is_adequate(description, branch, fixes):
-            llm = _llm_explain_branch(description, branch, record, label_map)
+            llm = _llm_explain_branch(description, branch, record, label_map, org_id=org_id)
             if llm:
                 log.info("LLM fallback used for branch: %s", description[:60])
                 description = llm['description']
                 fixes = [llm['fix']]
+                source = 'llm'
                 # The LLM produces ONE fix sentence per branch. Pair it with the
                 # single API name the LLM picked (validated against the branch's
                 # actual fields) so the renderer can wire it to a clickable target.
@@ -1420,6 +1450,7 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
             'description': description,
             'fixes': fixes,
             'fields': per_field,
+            'source': source,
         })
 
     return results
@@ -1606,7 +1637,7 @@ def explain_validation_errors(errors, object_type=None, rule_count=0):
     return '\n\n'.join(parts)
 
 
-def get_validation_error_details(record, rules, is_new=True, label_map=None):
+def get_validation_error_details(record, rules, is_new=True, label_map=None, org_id=None):
     """Return structured validation error data for UI rendering.
 
     Returns:
@@ -1614,6 +1645,9 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
         'triggered_branches', and 'fields' (per-field dicts with 'api_name',
         'value', 'suggestion'). field.suggestion is paired with branches[i].fixes[j]
         via exact-string match; the renderer keys clickability off that pairing.
+
+    org_id is forwarded into describe_triggered_branches so the LLM L2 cache
+    is namespaced per tenant.
     """
     object_type = record.get('attributes', {}).get('type')
     if not object_type:
@@ -1625,7 +1659,7 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None):
         # per-condition fix computation in one pass. An empty result means no
         # branch fired — equivalent to the old `evaluate(ast)` short-circuit
         # gate, but without the duplicated parse + AST walk.
-        branches = describe_triggered_branches(rule['formula'], record, is_new, label_map)
+        branches = describe_triggered_branches(rule['formula'], record, is_new, label_map, org_id=org_id)
         if not branches:
             continue
 

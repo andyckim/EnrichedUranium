@@ -26,6 +26,11 @@ log = logging.getLogger("quopilot.storage.cache")
 _BACKEND = getattr(config, "CACHE_BACKEND", "memory")
 _TTL = int(getattr(config, "CACHE_TTL", "3600"))
 
+# LLM explanations get their own TTL because the inputs (rule formula + record
+# field values) are stable for much longer than rule metadata. Re-paying the
+# Haiku call every hour would defeat the cache.
+_LLM_EXPLAIN_TTL = 30 * 24 * 60 * 60  # 30 days
+
 _GLOBAL_NS = "_global"
 
 
@@ -44,6 +49,7 @@ def _ensure_ns(ns):
     if ns not in _mem:
         _mem[ns] = {
             "product_rules": [],
+            "pricing_rules": [],
             "validation_rules_by_name": {},
             "rule_message_index": {},
             "prior_field_index": {},
@@ -147,6 +153,44 @@ def load_product_rules(org_id=None):
             return []
         rules = list(_mem[ns]["product_rules"])
         log.debug("Loaded %d product rule(s) from memory [ns=%s]", len(rules), ns)
+        return rules
+
+
+# ── Pricing rules ──
+
+def store_pricing_rules(rules, org_id=None):
+    """Replace all cached pricing rules. Mirrors store_product_rules — full
+    replace on every sync, since we re-fetch the complete set."""
+    ns = _ns(org_id)
+    log.debug("Storing %d pricing rule(s) [backend=%s, ns=%s]", len(rules), _BACKEND, ns)
+    if _BACKEND == "mongodb":
+        return _mongo_store_pricing_rules(rules)
+    if _BACKEND == "redis":
+        return _redis_store_pricing_rules(rules, org_id)
+    with _lock:
+        _ensure_ns(ns)
+        _mem[ns]["pricing_rules"] = list(rules)
+        _touch(f"{ns}:pricing_rules")
+
+
+def load_pricing_rules(org_id=None):
+    """Return all cached pricing rules, or empty list if cache is cold/expired."""
+    ns = _ns(org_id)
+    if _BACKEND == "mongodb":
+        rules = _mongo_load_pricing_rules()
+        log.debug("Loaded %d pricing rule(s) from MongoDB", len(rules))
+        return rules
+    if _BACKEND == "redis":
+        rules = _redis_load_pricing_rules(org_id)
+        log.debug("Loaded %d pricing rule(s) from Redis [ns=%s]", len(rules), ns)
+        return rules
+    with _lock:
+        _ensure_ns(ns)
+        if not _is_fresh(f"{ns}:pricing_rules"):
+            log.debug("Pricing rule cache expired or empty [ns=%s]", ns)
+            return []
+        rules = list(_mem[ns]["pricing_rules"])
+        log.debug("Loaded %d pricing rule(s) from memory [ns=%s]", len(rules), ns)
         return rules
 
 
@@ -336,6 +380,31 @@ def get_cached_object_types(org_id=None):
         return types
 
 
+# ── LLM explanation cache (L2) ──
+# Sits behind formula._llm_cache (the L1 in-process dict). The cache_key is
+# already a content hash of (description + record field values) computed by the
+# caller, so identical inputs across orgs would yield identical outputs — but
+# we still namespace by org to keep Redis keys cleanly partitioned and to make
+# per-org eviction possible later. Memory backend is a no-op: the in-process
+# L1 dict in formula.py already covers that case.
+
+def load_llm_explanation(cache_key, org_id=None):
+    """Return cached LLM explanation dict {description, fix, target_field}, or None."""
+    if _BACKEND == "redis":
+        return _redis_load_llm_explanation(cache_key, org_id)
+    if _BACKEND == "mongodb":
+        return _mongo_load_llm_explanation(cache_key, org_id)
+    return None
+
+
+def store_llm_explanation(cache_key, explanation, org_id=None):
+    """Persist an LLM explanation by content-hash key. No-op on memory backend."""
+    if _BACKEND == "redis":
+        return _redis_store_llm_explanation(cache_key, explanation, org_id)
+    if _BACKEND == "mongodb":
+        return _mongo_store_llm_explanation(cache_key, explanation, org_id)
+
+
 # ── Index setup ──
 
 def ensure_product_indexes():
@@ -347,6 +416,19 @@ def ensure_product_indexes():
     coll.create_index("rule_id", unique=True)
     coll.create_index("error_message")
     log.debug("Ensured product_rules indexes")
+
+
+def ensure_pricing_indexes():
+    """Create indexes for pricing rule storage. No-op for memory/redis backend.
+    Pricing rules are read in evaluation_order on every request, so indexing
+    that ordering avoids a per-request sort over the whole collection."""
+    if _BACKEND != "mongodb":
+        return
+    from quopilot.storage.db import get_pricing_rules
+    coll = get_pricing_rules()
+    coll.create_index("rule_id", unique=True)
+    coll.create_index([("evaluation_order", 1), ("name", 1)])
+    log.debug("Ensured pricing_rules indexes")
 
 
 def ensure_validation_indexes():
@@ -361,6 +443,17 @@ def ensure_validation_indexes():
     log.debug("Ensured validation_rules and field_metadata indexes")
 
 
+def ensure_llm_explanation_indexes():
+    """Create indexes for the llm_explanations collection. Mongo only — Redis
+    handles TTL via the per-key `ex=` flag on SET."""
+    if _BACKEND != "mongodb":
+        return
+    from quopilot.storage.db import get_llm_explanations
+    coll = get_llm_explanations()
+    coll.create_index("synced_at", expireAfterSeconds=_LLM_EXPLAIN_TTL)
+    log.debug("Ensured llm_explanations indexes (TTL %ds)", _LLM_EXPLAIN_TTL)
+
+
 # ── Redis backend implementations ──
 
 def _redis_store_product_rules(rules, org_id):
@@ -372,6 +465,19 @@ def _redis_store_product_rules(rules, org_id):
 def _redis_load_product_rules(org_id):
     r = _get_redis()
     key = _redis_key(org_id, "product_rules")
+    data = r.get(key)
+    return json.loads(data) if data else []
+
+
+def _redis_store_pricing_rules(rules, org_id):
+    r = _get_redis()
+    key = _redis_key(org_id, "pricing_rules")
+    r.set(key, json.dumps(rules), ex=_TTL)
+
+
+def _redis_load_pricing_rules(org_id):
+    r = _get_redis()
+    key = _redis_key(org_id, "pricing_rules")
     data = r.get(key)
     return json.loads(data) if data else []
 
@@ -495,6 +601,21 @@ def _redis_get_cached_object_types(org_id):
     return [k[len(prefix):] for k in keys]
 
 
+def _redis_load_llm_explanation(cache_key, org_id):
+    r = _get_redis()
+    data = r.get(_redis_key(org_id, "llm_explanation", cache_key))
+    return json.loads(data) if data else None
+
+
+def _redis_store_llm_explanation(cache_key, explanation, org_id):
+    r = _get_redis()
+    r.set(
+        _redis_key(org_id, "llm_explanation", cache_key),
+        json.dumps(explanation),
+        ex=_LLM_EXPLAIN_TTL,
+    )
+
+
 # ── MongoDB backend implementations ──
 
 def _mongo_store_product_rules(rules):
@@ -516,6 +637,31 @@ def _mongo_store_product_rules(rules):
 def _mongo_load_product_rules():
     from quopilot.storage.db import get_product_rules
     return list(get_product_rules().find({}, {"_id": 0}))
+
+
+def _mongo_store_pricing_rules(rules):
+    from quopilot.storage.db import get_pricing_rules
+    coll = get_pricing_rules()
+    now = datetime.now(timezone.utc)
+    rule_ids = set()
+    for rule in rules:
+        rule["synced_at"] = now
+        coll.update_one(
+            {"rule_id": rule["rule_id"]},
+            {"$set": rule},
+            upsert=True,
+        )
+        rule_ids.add(rule["rule_id"])
+    # Drop rules that no longer exist in Salesforce so the cache reflects
+    # deletions as well as edits.
+    coll.delete_many({"rule_id": {"$nin": list(rule_ids)}})
+
+
+def _mongo_load_pricing_rules():
+    from quopilot.storage.db import get_pricing_rules
+    return list(get_pricing_rules().find(
+        {}, {"_id": 0}
+    ).sort([("evaluation_order", 1), ("name", 1)]))
 
 
 def _mongo_store_validation_rules(object_type, rules):
@@ -598,3 +744,27 @@ def _mongo_load_field_metadata(object_type):
 def _mongo_get_cached_object_types():
     from quopilot.storage.db import get_field_metadata
     return get_field_metadata().distinct("object_type")
+
+
+def _mongo_llm_id(org_id, cache_key):
+    return f"{_ns(org_id)}:{cache_key}"
+
+
+def _mongo_load_llm_explanation(cache_key, org_id):
+    from quopilot.storage.db import get_llm_explanations
+    doc = get_llm_explanations().find_one({"_id": _mongo_llm_id(org_id, cache_key)})
+    return doc.get("explanation") if doc else None
+
+
+def _mongo_store_llm_explanation(cache_key, explanation, org_id):
+    from quopilot.storage.db import get_llm_explanations
+    get_llm_explanations().update_one(
+        {"_id": _mongo_llm_id(org_id, cache_key)},
+        {"$set": {
+            "org_id": _ns(org_id),
+            "cache_key": cache_key,
+            "explanation": explanation,
+            "synced_at": datetime.now(timezone.utc),
+        }},
+        upsert=True,
+    )

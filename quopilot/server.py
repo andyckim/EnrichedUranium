@@ -14,6 +14,7 @@ from quopilot.subscription import get_org_subscription, subscription_info, is_ac
 from quopilot.rules.validation import process_payload, process_health_payload, sync_validation_rules, sync_field_metadata
 from quopilot.storage import cache
 from quopilot.rules.product import process_product_error, sync_product_rules
+from quopilot.rules.pricing import process_pricing_payload, sync_pricing_rules
 from quopilot.jira import create_jira_ticket, get_user_escalations
 from quopilot.salesforce.oauth import create_authorize_url, exchange_code, upsert_user
 
@@ -237,6 +238,74 @@ def sync_product():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/sync-pricing-rules", methods=["POST", "OPTIONS"])
+def sync_pricing():
+    """Fetch all CPQ price rules + their conditions/actions from Salesforce and cache them."""
+    if request.method == "OPTIONS":
+        return "", 204
+
+    log.info("POST /api/sync-pricing-rules — triggered")
+
+    try:
+        org_id = _resolve_org_id()
+        count = sync_pricing_rules(org_id=org_id)
+        log.info("POST /api/sync-pricing-rules — synced %d rule(s) (org=%s)", count, org_id or "global")
+        return jsonify({"synced": count})
+    except Exception as e:
+        log.exception("POST /api/sync-pricing-rules — failed")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/explain-pricing", methods=["POST", "OPTIONS"])
+def explain_pricing():
+    """Compute a per-line pricing trace ('why is this priced this way?').
+
+    Distinct from /api/explain (validation errors) and /api/explain-product-error
+    (CPQ product rule toasts) because pricing is a state-mutation explainer:
+    the response is a per-line, per-field list of which rules touched which
+    values rather than a per-error condition list. Same auth model — org_id
+    resolved from X-Salesforce-Id, subscription gate enforced.
+    """
+    if request.method == "OPTIONS":
+        return "", 204
+
+    payload = request.get_json()
+    if not payload:
+        log.warning("POST /api/explain-pricing — empty payload")
+        return jsonify({"error": "Missing JSON payload"}), 400
+
+    try:
+        if payload.get("objectType"):
+            payload["objectType"] = sanitize.object_type(payload["objectType"])
+        if payload.get("recordId"):
+            payload["recordId"] = sanitize.salesforce_id(payload["recordId"])
+    except ValueError as e:
+        log.warning("POST /api/explain-pricing — invalid input: %s", e)
+        return jsonify({"error": str(e)}), 400
+
+    line_count = len(payload.get("lines") or [])
+    log.info("POST /api/explain-pricing — recordId=%s lines=%d",
+             payload.get("recordId", "unknown"), line_count)
+
+    try:
+        org_id = _resolve_org_id()
+        denied = _check_subscription(org_id)
+        if denied:
+            return denied
+        result = process_pricing_payload(payload, org_id=org_id)
+        line_count = len(result.get("lines", []))
+        trace_count = sum(
+            sum(len(v) for v in lr.get("field_traces", {}).values())
+            for lr in result.get("lines", [])
+        )
+        log.info("POST /api/explain-pricing — returned %d line(s), %d trace entr(ies)",
+                 line_count, trace_count)
+        return jsonify(result)
+    except Exception as e:
+        log.exception("POST /api/explain-pricing — failed")
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/sync-validation-rules", methods=["POST", "OPTIONS"])
 def sync_validation():
     """Fetch validation rules and field metadata from Salesforce and cache them."""
@@ -306,6 +375,76 @@ def report_error():
     except Exception as e:
         log.exception("POST /api/report-error — failed")
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/feedback", methods=["POST", "OPTIONS"])
+def feedback():
+    """Record a thumbs up/down on a rendered branch explanation.
+
+    Payload: {rule, branch_index, verdict: 'agree'|'disagree', source: 'llm'|'deterministic',
+              recordId?: <SF id>}
+
+    Branch identity is (rule, branch_index) — same contract as error_events. The
+    extension only renders the feedback UI on LLM-tagged branches today, but the
+    endpoint accepts both `source` values so we can extend the UI later without
+    a backend change. org_id and salesforce_user_id are resolved from the
+    X-Salesforce-Id header, mirroring /api/explain.
+    """
+    if request.method == "OPTIONS":
+        return "", 204
+
+    payload = request.get_json()
+    if not payload:
+        log.warning("POST /api/feedback — empty payload")
+        return jsonify({"error": "Missing JSON payload"}), 400
+
+    rule = payload.get("rule")
+    branch_index = payload.get("branch_index")
+    verdict = payload.get("verdict")
+    source = payload.get("source")
+    record_id = payload.get("recordId")
+
+    from quopilot.storage.feedback import VALID_VERDICTS, VALID_SOURCES, record_feedback
+
+    if not rule or not isinstance(rule, str):
+        return jsonify({"error": "Missing or invalid 'rule'"}), 400
+    if not isinstance(branch_index, int):
+        return jsonify({"error": "Missing or invalid 'branch_index' (must be int)"}), 400
+    if verdict not in VALID_VERDICTS:
+        return jsonify({"error": f"Invalid 'verdict' (must be one of {sorted(VALID_VERDICTS)})"}), 400
+    if source is not None and source not in VALID_SOURCES:
+        return jsonify({"error": f"Invalid 'source' (must be one of {sorted(VALID_SOURCES)})"}), 400
+
+    try:
+        rule = sanitize.text(rule, max_len=255)
+        if record_id:
+            record_id = sanitize.salesforce_id(record_id)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    org_id = _resolve_org_id()
+    if not org_id:
+        # Without an org we can't attribute the row; return 200 to keep the
+        # extension UI silent rather than surfacing an auth error on a
+        # secondary action.
+        log.debug("POST /api/feedback — no org resolved, skipping write")
+        return jsonify({"recorded": False, "reason": "no_org"}), 200
+
+    log.info(
+        "POST /api/feedback — rule=%s branch=%d verdict=%s source=%s (org=%s)",
+        rule, branch_index, verdict, source, org_id,
+    )
+
+    record_feedback(
+        org_id=org_id,
+        rule_name=rule,
+        branch_index=branch_index,
+        verdict=verdict,
+        source=source,
+        salesforce_user_id=_resolve_sf_user_id(),
+        record_id=record_id,
+    )
+    return jsonify({"recorded": True}), 200
 
 
 @app.route("/api/escalations", methods=["GET", "OPTIONS"])
