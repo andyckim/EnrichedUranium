@@ -37,6 +37,7 @@ from quopilot.rules.formula import (
 )
 from quopilot.rules.cascades import evaluate_cascades
 from quopilot.storage.events import record_error_event
+from quopilot.storage.disagreements import record_disagreement
 
 log = logging.getLogger("quopilot.rules.validation")
 
@@ -50,6 +51,15 @@ _EVAL_CACHE_TTL = 60  # seconds
 # and explain fire back-to-back for the same record.
 _prior_cache: dict = {}
 _PRIOR_CACHE_TTL = 30  # seconds
+
+# Last health-check prediction per (org_id, record_id). Powers the
+# false-positive detector: when the extension reports "save completed cleanly"
+# we look up the most recent prediction; non-empty `failing` means quopilot
+# raised an alarm that didn't pan out. Each new health check overwrites the
+# prior prediction for the same record — only the most-recent prediction matters
+# for the FP check.
+_health_predictions: dict = {}
+_HEALTH_PREDICTION_TTL = 600  # 10 minutes; longer than any reasonable save delay
 
 
 def _record_fingerprint(record: dict) -> str:
@@ -453,12 +463,17 @@ def _filter_errors_by_message(errors, error_messages):
     return errors
 
 
-def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new):
+def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new,
+                                           org_id=None, object_type=None,
+                                           record_id=None, salesforce_user_id=None):
     """When SF flagged an error but our evaluator found none, dump per-branch
     eval results for the candidate rules so we can see exactly which branch
     evaluated wrong and what record values it saw. Investigative tooling —
     fires only on the rare path where CPQ-trigger state divergence or a
     formula-evaluator bug causes our pure-Python evaluator to disagree with SF.
+
+    Also persists a `false_negative` row to the disagreements collection so
+    the bug can be triaged later without re-grepping the server log.
     """
     from quopilot.rules.formula import parse_formula, flatten_or, evaluate as _eval, _to_num
     log.warning("DIAGNOSTIC: SF reported error but evaluator found no triggered rules.")
@@ -480,20 +495,118 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
                 record.get('SBQQ__Status__c'),
                 record.get('_prior', {}).get('SBQQ__Status__c'))
     log.warning("  rule(s) considered: %s", [r.get('name') for r in rules[:5]])
+
+    # Per-branch evaluation trace — both for the log AND for the persisted row,
+    # so triage can replay the exact disagreement without re-running the eval.
+    trace = []
     for rule in rules[:3]:
         log.warning("  --- evaluating %s ---", rule.get('name'))
         try:
             branches = list(flatten_or(parse_formula(rule['formula'])))
         except Exception as e:
             log.warning("    parse failed: %s", e)
+            trace.append({'rule': rule.get('name'), 'parse_error': str(e)})
             continue
         for i, br in enumerate(branches, 1):
             try:
                 v = _eval(br, record, is_new=is_new)
+                trace.append({'rule': rule.get('name'), 'branch_index': i,
+                              'evaluator_result': v})
                 if v is True:
                     log.warning("    Branch %2d: TRUE (fires)", i)
             except Exception as e:
+                trace.append({'rule': rule.get('name'), 'branch_index': i,
+                              'evaluator_error': str(e)})
                 log.warning("    Branch %2d: ERROR %s", i, e)
+
+    # Dedup: a single (record_fingerprint × first SF error message) combo
+    # shouldn't write the same FN row over and over within the 30-day TTL.
+    # Skipping duplicates is benign — first occurrence already has the trace.
+    dedup_key = None
+    if record_id and error_messages:
+        first_msg = next(iter(error_messages))
+        dedup_key = f"FN:{org_id or '_global'}:{object_type}:{record_id}:" \
+                    f"{_record_fingerprint(record)}:{hash(first_msg)}"
+
+    record_disagreement(
+        kind='false_negative',
+        org_id=org_id,
+        object_type=object_type,
+        record_id=record_id,
+        sf_error_messages=list(error_messages),
+        quopilot_errors=[],
+        rule_names=[r.get('name') for r in rules if r.get('name')],
+        record_state=record,
+        salesforce_user_id=salesforce_user_id,
+        dedup_key=dedup_key,
+        branch_eval_trace=trace,
+    )
+
+
+# ── Health-check prediction cache (powers FP detection) ──
+
+def _store_health_prediction(org_id, object_type, record_id, *,
+                             failing, record_fingerprint, salesforce_user_id):
+    """Cache the most recent health-check prediction for (org, record).
+    Each new prediction overwrites the prior one — only the most recent matters
+    for the false-positive correlation."""
+    if not record_id:
+        return
+    _health_predictions[(org_id, record_id)] = {
+        'ts': time.time(),
+        'object_type': object_type,
+        'failing': list(failing or []),
+        'record_fingerprint': record_fingerprint,
+        'salesforce_user_id': salesforce_user_id,
+    }
+
+
+def _pop_health_prediction(org_id, record_id):
+    """Read-and-clear the most recent prediction for (org, record). Cleared so
+    a second save-completed for the same record doesn't double-log."""
+    entry = _health_predictions.pop((org_id, record_id), None)
+    if not entry:
+        return None
+    if time.time() - entry['ts'] > _HEALTH_PREDICTION_TTL:
+        return None  # expired; treat as no prediction
+    return entry
+
+
+def report_save_completed(*, org_id, object_type, record_id,
+                          record_state=None, salesforce_user_id=None):
+    """Correlation hook for the false-positive detector.
+
+    Called by the /api/save-completed endpoint after the extension observes
+    a successful save (no SF error toast). If our most recent health-check
+    prediction for this record had any failing rules, that's a false positive
+    — we warned the user about a rule that wouldn't actually fire on save.
+
+    Returns the disagreement payload that was logged (or None if no FP).
+    Useful for tests and for the endpoint's response.
+    """
+    entry = _pop_health_prediction(org_id, record_id)
+    if not entry or not entry['failing']:
+        return None
+
+    rule_names = [e.get('rule') for e in entry['failing'] if e.get('rule')]
+    dedup_key = f"FP:{org_id or '_global'}:{object_type}:{record_id}:" \
+                f"{entry['record_fingerprint']}"
+
+    record_disagreement(
+        kind='false_positive',
+        org_id=org_id,
+        object_type=object_type,
+        record_id=record_id,
+        sf_error_messages=None,
+        quopilot_errors=entry['failing'],
+        rule_names=rule_names,
+        record_state=record_state or {},
+        salesforce_user_id=salesforce_user_id or entry.get('salesforce_user_id'),
+        dedup_key=dedup_key,
+    )
+    log.info("Recorded false_positive disagreement: org=%s record=%s predicted_rules=%s",
+             org_id, record_id, rule_names)
+    return {'rule_names': rule_names, 'predicted_count': len(entry['failing'])}
 
 
 def process_payload(payload, org_id=None, salesforce_user_id=None):
@@ -542,7 +655,13 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     # nothing — investigate why we disagree before falling through to the
     # unmatched-message fallback.
     if error_messages and not errors and rules:
-        _log_evaluator_disagreement_diagnostic(ctx.record, rules, error_messages, ctx.is_new)
+        _log_evaluator_disagreement_diagnostic(
+            ctx.record, rules, error_messages, ctx.is_new,
+            org_id=org_id,
+            object_type=ctx.object_type,
+            record_id=ctx.record_id,
+            salesforce_user_id=salesforce_user_id,
+        )
 
     _mark_unfixable_errors(errors, ctx.record)
 
@@ -600,7 +719,7 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     }
 
 
-def process_health_payload(payload, org_id=None):
+def process_health_payload(payload, org_id=None, salesforce_user_id=None):
     """Evaluate current field values against all cached rules and return health status.
 
     Returns:
@@ -608,6 +727,11 @@ def process_health_payload(payload, org_id=None):
           - 'status': 'green' | 'yellow' | 'red'
           - 'failing': list of rules currently firing (would fail on save)
           - 'at_risk': list of rules one field change away from firing
+
+    Side effect: caches the prediction in `_health_predictions` keyed by
+    (org_id, record_id) for later correlation with /api/save-completed. This
+    powers the false-positive detector — if the user saves cleanly after we
+    predicted failures, the prediction was wrong and gets logged.
     """
     object_type = payload.get("objectType")
     if not object_type:
@@ -649,6 +773,16 @@ def process_health_payload(payload, org_id=None):
     status = 'red' if failing else 'green'
 
     log.info("Health check result: status=%s failing=%d at_risk=%d", status, len(failing), len(at_risk))
+
+    # Stash the prediction so /api/save-completed can detect false positives.
+    # Only persists the failing list (at_risk doesn't claim the user will hit
+    # an error on save; FP detection is specifically about failing rules).
+    _store_health_prediction(
+        org_id, ctx.object_type, ctx.record_id,
+        failing=failing,
+        record_fingerprint=_record_fingerprint(ctx.record),
+        salesforce_user_id=salesforce_user_id,
+    )
 
     return {
         'status': status,

@@ -80,3 +80,13 @@ def get_explanation_feedback():
     LLM explanation quality and to decide promotion to a deterministic
     cache. TTL-purged after 90 days."""
     return get_db()["explanation_feedback"]
+
+
+def get_disagreements():
+    """Return the 'disagreements' collection — append-only log of cases
+    where the quopilot evaluator and Salesforce disagreed about whether a
+    record violates validation. Kind is 'false_negative' (SF fires, quopilot
+    silent) or 'false_positive' (quopilot predicts, SF doesn't fire on save).
+    Drives the bug-triage workflow + becomes the seed corpus for regression
+    tests. TTL-purged after 30 days."""
+    return get_db()["disagreements"]

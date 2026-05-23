@@ -21,6 +21,26 @@ from quopilot.salesforce.oauth import create_authorize_url, exchange_code, upser
 log = logging.getLogger("quopilot.server")
 
 app = Flask(__name__)
+
+
+@app.after_request
+def _allow_private_network_access(response):
+    """Chrome's Private Network Access policy blocks public-origin pages
+    (e.g. *.vf.force.com — the CPQ Visualforce iframe) from fetching
+    loopback addresses (this dev server on localhost) unless the server
+    opts in via this header on the CORS preflight.
+
+    REGISTRATION ORDER MATTERS: flask_cors writes its own
+    Access-Control-Allow-Private-Network: false on OPTIONS responses by
+    default. Flask runs after_request handlers in reverse-registration
+    order, so this handler must be registered BEFORE CORS(app) below in
+    order to run AFTER it and overwrite flask_cors's value. set() then
+    replaces any existing values with our `true`.
+    See https://developer.chrome.com/blog/private-network-access-preflight."""
+    response.headers.set("Access-Control-Allow-Private-Network", "true")
+    return response
+
+
 CORS(app, resources={r"/api/*": {"origins": "*", "methods": ["GET", "POST", "OPTIONS"], "allow_headers": ["Content-Type", "Authorization", "X-Salesforce-Id"]}})
 
 
@@ -182,7 +202,8 @@ def quote_health():
         denied = _check_subscription(org_id)
         if denied:
             return denied
-        result = process_health_payload(payload, org_id=org_id)
+        result = process_health_payload(payload, org_id=org_id,
+                                        salesforce_user_id=_resolve_sf_user_id())
         return jsonify(result)
     except Exception as e:
         log.exception("POST /api/quote-health — failed")
@@ -374,6 +395,53 @@ def report_error():
         return jsonify(result)
     except Exception as e:
         log.exception("POST /api/report-error — failed")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/save-completed", methods=["POST", "OPTIONS"])
+def save_completed():
+    """Extension hook: signal that a record saved without an SF error toast.
+
+    Payload: {objectType, recordId}
+
+    Looks up the most recent /api/quote-health prediction for this record. If
+    we predicted any failing rules, that's a false positive — we warned the
+    user but SF didn't actually fire on save. Logs a `false_positive` row to
+    the disagreements collection. Returns {logged: bool, rule_names: [...]}.
+
+    No-op (silently) when there's no cached prediction — the user may have
+    saved a record we never proactively health-checked, or the prediction
+    expired (>10 min stale).
+
+    Extension wiring: fire this after observing a save success — either the
+    "Quote saved" lightning toast, navigation away from the edit page, or a
+    timeout after a save click with no error toast surfacing.
+    """
+    if request.method == "OPTIONS":
+        return "", 204
+
+    payload = request.get_json() or {}
+    try:
+        object_type = sanitize.object_type(payload["objectType"]) if payload.get("objectType") else None
+        record_id = sanitize.salesforce_id(payload["recordId"]) if payload.get("recordId") else None
+    except (ValueError, KeyError) as e:
+        return jsonify({"error": str(e)}), 400
+
+    if not record_id:
+        return jsonify({"error": "recordId required"}), 400
+
+    try:
+        org_id = _resolve_org_id()
+        from quopilot.rules.validation import report_save_completed
+        result = report_save_completed(
+            org_id=org_id, object_type=object_type, record_id=record_id,
+            salesforce_user_id=_resolve_sf_user_id(),
+        )
+        if result:
+            return jsonify({"logged": True, **result})
+        return jsonify({"logged": False})
+    except Exception as e:
+        log.exception("POST /api/save-completed — failed")
         return jsonify({"error": str(e)}), 500
 
 
@@ -725,6 +793,52 @@ def _require_admin(sf_id):
     if not user.get("organization_id"):
         return None, (jsonify({"error": "no_org", "reason": "user has no organization_id"}), 400)
     return user, None
+
+
+@app.route("/api/admin/disagreements", methods=["GET", "OPTIONS"])
+def admin_disagreements():
+    """List recent SF/quopilot disagreements for the caller's org.
+
+    Query params:
+      - kind: 'false_negative' | 'false_positive' (omit for both)
+      - limit: max rows to return (default 50, capped at 500)
+      - rule: filter to disagreements involving this rule name
+
+    Sorted by timestamp desc. Each row includes the redacted record_state and
+    branch_eval_trace, so triage can replay the disagreement locally without
+    re-querying SF. Drives the bug-discovery workflow described in CLAUDE.md.
+    """
+    if request.method == "OPTIONS":
+        return "", 204
+    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
+    user, err = _require_admin(sf_id)
+    if err:
+        return err
+
+    kind = request.args.get("kind")
+    if kind and kind not in {"false_negative", "false_positive"}:
+        return jsonify({"error": "invalid kind"}), 400
+    limit = min(int(request.args.get("limit", 50)), 500)
+    rule = request.args.get("rule")
+
+    from quopilot.storage.db import get_disagreements
+    query = {"org_id": user["organization_id"]}
+    if kind:
+        query["kind"] = kind
+    if rule:
+        query["rule_names"] = rule
+
+    rows = list(
+        get_disagreements()
+        .find(query, {"_id": 0})
+        .sort("timestamp", -1)
+        .limit(limit)
+    )
+    # Mongo datetimes don't JSON-serialize cleanly — stringify for the wire.
+    for r in rows:
+        if "timestamp" in r:
+            r["timestamp"] = r["timestamp"].isoformat()
+    return jsonify({"count": len(rows), "disagreements": rows})
 
 
 @app.route("/api/admin/top-rules", methods=["GET", "OPTIONS"])

@@ -18,6 +18,7 @@ from quopilot.storage.cache import (
 )
 from quopilot.storage.events import ensure_error_event_indexes
 from quopilot.storage.feedback import ensure_explanation_feedback_indexes
+from quopilot.storage.disagreements import ensure_disagreement_indexes
 from quopilot.salesforce.oauth import ensure_org_credentials_indexes
 from quopilot.rules.watcher import start_watcher
 
@@ -30,6 +31,7 @@ ensure_org_credentials_indexes()
 ensure_error_event_indexes()
 ensure_llm_explanation_indexes()
 ensure_explanation_feedback_indexes()
+ensure_disagreement_indexes()
 
 log.info("Cache backend: %s (TTL: %ss)", config.CACHE_BACKEND, config.CACHE_TTL)
 log.info("Multi-tenant mode: rules sync lazily on first request per org")
