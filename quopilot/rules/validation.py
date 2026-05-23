@@ -643,8 +643,8 @@ def process_health_payload(payload, org_id=None):
     log.info("Health check: objectType=%s recordId=%s (org=%s)",
              object_type, payload.get("recordId"), org_id or "global")
 
+    rules = _get_cached_rules(object_type, org_id=org_id)
     ctx = _prepare_evaluation_context(payload, org_id)
-    rules = _get_cached_rules(ctx.object_type, org_id=org_id)
 
     # Health check has no SF errorMessages payload, so the message-index/full-scan
     # split inside _load_or_evaluate_errors collapses to a full scan. We bypass it
