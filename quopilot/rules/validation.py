@@ -173,8 +173,21 @@ def _set_cached_eval(org_id, object_type, record, result):
 
 # ── Salesforce fetchers (used only during sync) ──
 
+# Describe `type` values that the SF formula engine evaluates as text — empty
+# values for these fields read as "" inside formulas, never null. Anything not
+# in this set (numeric, date, boolean, etc.) keeps null semantics.
+# See: https://help.salesforce.com — "Because text fields are never null,
+# using ISNULL() with a text field always returns false."
+_TEXT_TYPES = frozenset({
+    "string", "textarea", "picklist", "multipicklist",
+    "email", "phone", "url", "id", "reference", "encryptedstring",
+    "combobox",
+})
+
+
 def _fetch_label_map(instance_url, access_token, object_type):
-    """Fetch the object's Describe metadata and return a label -> API-name map."""
+    """Fetch the object's Describe metadata and return (label -> API-name,
+    API-name -> Describe `type`). One round-trip, two derived maps."""
     url = f"{instance_url}/services/data/{API_VERSION}/sobjects/{object_type}/describe"
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -187,10 +200,12 @@ def _fetch_label_map(instance_url, access_token, object_type):
         raise RuntimeError(f"Describe failed ({resp.status_code}): {resp.text}")
 
     label_map = {}
+    type_map = {}
     for field in resp.json()["fields"]:
         label_map[field["label"]] = field["name"]
+        type_map[field["name"]] = field.get("type")
     log.debug("Fetched %d field(s) for %s", len(label_map), object_type)
-    return label_map
+    return label_map, type_map
 
 
 # ── Sync ──
@@ -262,8 +277,9 @@ def sync_field_metadata(object_type=None, org_id=None):
     log.info("Starting field metadata sync for %s (org=%s)", object_types, org_id or "global")
 
     for obj in object_types:
-        label_map = _fetch_label_map(instance_url, access_token, obj)
+        label_map, type_map = _fetch_label_map(instance_url, access_token, obj)
         cache.store_field_metadata(obj, label_map, org_id=org_id)
+        cache.store_field_types(obj, type_map, org_id=org_id)
         log.info("Synced %d field(s) for %s (org=%s)", len(label_map), obj, org_id or "global")
 
     return len(object_types)
@@ -340,23 +356,50 @@ def payload_to_record(payload):
     return record
 
 
+def _coerce_text_nulls(record, field_types):
+    """Replace `None` with `""` for every text-typed field in the record.
+
+    Salesforce's database stores empty text as null, but its formula engine
+    evaluates text fields as "" (never null). Our payload pipeline carries
+    empty text in as None, so without this coercion NULLVALUE and equality
+    semantics diverge from SF for text fields. Non-text fields (numeric, date,
+    boolean) keep their None — those are genuinely nullable in SF formulas.
+    Fields with no cached type metadata are left alone (defensive).
+    """
+    if not field_types:
+        return
+    for api_name, field_type in field_types.items():
+        if field_type in _TEXT_TYPES and record.get(api_name) is None and api_name in record:
+            record[api_name] = ""
+
+
 def _prepare_evaluation_context(payload, org_id):
     """Build the EvalContext shared by both endpoints: load the field-label map,
     convert the payload into a record dict, mirror label-keyed entries onto their
-    API-name keys, and hydrate persisted Salesforce state (PRIORVALUE/ISCHANGED
+    API-name keys, coerce text-typed nulls to "" so formula evaluation matches
+    SF semantics, and hydrate persisted Salesforce state (PRIORVALUE/ISCHANGED
     inputs and any off-layout fields the payload didn't carry).
     """
     object_type = payload.get("objectType")
     record_id = payload.get("recordId")
 
     label_map = _get_cached_label_map(object_type, org_id=org_id)
+    field_types = cache.load_field_types(object_type, org_id=org_id)
     record = payload_to_record(payload)
     for label, api_name in label_map.items():
         if label in record and api_name not in record:
             record[api_name] = record[label]
     api_to_label = {v: k for k, v in label_map.items()}
 
+    _coerce_text_nulls(record, field_types)
+    # Mirror coerced API values back onto the label keys so anything that
+    # still reads by label sees the same "" the evaluator does.
+    for api_name, label in api_to_label.items():
+        if api_name in record and label in record and record[label] is None:
+            record[label] = record[api_name]
+
     _attach_persisted_state(record, object_type, record_id, org_id)
+    _coerce_text_nulls(record, field_types)
 
     return EvalContext(
         object_type=object_type,

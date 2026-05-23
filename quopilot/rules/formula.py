@@ -332,6 +332,8 @@ def evaluate(node, record, is_new=True):
         left = evaluate(node.left, record, is_new)
         right = evaluate(node.right, record, is_new)
         if node.op == '=':
+            if (left is None and right == "") or (right is None and left == ""):
+                return True
             return left == right
         if node.op == '!=':
             return left != right
@@ -392,9 +394,17 @@ def evaluate(node, record, is_new=True):
             return str(evaluate(a[0], record, is_new) or '').startswith(str(evaluate(a[1], record, is_new) or ''))
         if n == 'CONTAINS':
             return str(evaluate(a[1], record, is_new) or '') in str(evaluate(a[0], record, is_new) or '')
-        if n in ('NULLVALUE', 'BLANKVALUE'):
+        if n == 'BLANKVALUE':
             v = evaluate(a[0], record, is_new)
             return evaluate(a[1], record, is_new) if v is None or v == '' else v
+        if n == 'NULLVALUE':
+            # SF semantics: only strict null is substituted. Empty string is
+            # NOT treated as null — that's BLANKVALUE's job. Conflating the two
+            # caused us to miss validation rules like
+            # `MID(NULLVALUE(SBQQ__ShippingCountry__c, "US"), 1, 2) <> "US"`
+            # firing on emptied text fields.
+            v = evaluate(a[0], record, is_new)
+            return evaluate(a[1], record, is_new) if v is None else v
         if n == 'REGEX':
             return bool(re.match(str(evaluate(a[1], record, is_new)), str(evaluate(a[0], record, is_new) or '')))
 
@@ -523,7 +533,10 @@ def evaluate(node, record, is_new=True):
             except (ValueError, TypeError):
                 return False
         if n == 'RPAD':
-            s = str(evaluate(a[0], record, is_new) or '')
+            raw = evaluate(a[0], record, is_new)
+            if raw is None:
+                return None
+            s = str(raw)
             length = int(evaluate(a[1], record, is_new) or 0)
             pad = str(evaluate(a[2], record, is_new) or ' ') if len(a) > 2 else ' '
             if not pad:
@@ -532,7 +545,10 @@ def evaluate(node, record, is_new=True):
                 return s[:length]
             return (s + pad * ((length - len(s)) // len(pad) + 1))[:length]
         if n == 'LPAD':
-            s = str(evaluate(a[0], record, is_new) or '')
+            raw = evaluate(a[0], record, is_new)
+            if raw is None:
+                return None
+            s = str(raw)
             length = int(evaluate(a[1], record, is_new) or 0)
             pad = str(evaluate(a[2], record, is_new) or ' ') if len(a) > 2 else ' '
             if not pad:
@@ -541,8 +557,10 @@ def evaluate(node, record, is_new=True):
                 return s[:length]
             return (pad * ((length - len(s)) // len(pad) + 1) + s)[-length:]
         if n == 'REVERSE':
-            s = str(evaluate(a[0], record, is_new) or '')
-            return s[::-1]
+            raw = evaluate(a[0], record, is_new)
+            if raw is None:
+                return None
+            return str(raw)[::-1]
         if n == 'BR':
             return '\n'
         if n == 'CASESAFEID':

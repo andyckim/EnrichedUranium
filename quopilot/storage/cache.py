@@ -55,6 +55,7 @@ def _ensure_ns(ns):
             "prior_field_index": {},
             "formula_field_index": {},
             "field_metadata": {},
+            "field_types": {},
         }
 
 
@@ -359,6 +360,39 @@ def load_field_metadata(object_type, org_id=None):
         return meta
 
 
+def store_field_types(object_type, api_to_type, org_id=None):
+    """Replace cached field-type map (api_name -> Describe `type`) for an object type.
+
+    Used by the evaluator's ingress coercion to decide which empty fields
+    should be treated as "" (text-family) vs null (numeric, date, etc.) so
+    formula evaluation matches Salesforce's type-driven semantics.
+    """
+    ns = _ns(org_id)
+    log.debug("Storing %d field type entries for %s [backend=%s, ns=%s]", len(api_to_type), object_type, _BACKEND, ns)
+    if _BACKEND == "mongodb":
+        return _mongo_store_field_types(object_type, api_to_type)
+    if _BACKEND == "redis":
+        return _redis_store_field_types(object_type, api_to_type, org_id)
+    with _lock:
+        _ensure_ns(ns)
+        _mem[ns]["field_types"][object_type] = dict(api_to_type)
+        _touch(f"{ns}:field_types:{object_type}")
+
+
+def load_field_types(object_type, org_id=None):
+    """Return cached api_name -> Describe `type` map for an object type, or empty dict."""
+    ns = _ns(org_id)
+    if _BACKEND == "mongodb":
+        return _mongo_load_field_types(object_type)
+    if _BACKEND == "redis":
+        return _redis_load_field_types(object_type, org_id)
+    with _lock:
+        _ensure_ns(ns)
+        if not _is_fresh(f"{ns}:field_types:{object_type}"):
+            return {}
+        return dict(_mem[ns]["field_types"].get(object_type, {}))
+
+
 def get_cached_object_types(org_id=None):
     """Return list of object types that have cached field metadata."""
     ns = _ns(org_id)
@@ -601,6 +635,25 @@ def _redis_get_cached_object_types(org_id):
     return [k[len(prefix):] for k in keys]
 
 
+def _redis_store_field_types(object_type, api_to_type, org_id):
+    _l1_evict(("field_types", org_id, object_type))
+    r = _get_redis()
+    r.set(_redis_key(org_id, "field_types", object_type), json.dumps(api_to_type), ex=_TTL)
+
+
+def _redis_load_field_types(object_type, org_id):
+    l1_key = ("field_types", org_id, object_type)
+    cached = _l1_get(l1_key)
+    if cached is not None:
+        return cached
+    r = _get_redis()
+    data = r.get(_redis_key(org_id, "field_types", object_type))
+    result = json.loads(data) if data else {}
+    if result:
+        _l1_set(l1_key, result)
+    return result
+
+
 def _redis_load_llm_explanation(cache_key, org_id):
     r = _get_redis()
     data = r.get(_redis_key(org_id, "llm_explanation", cache_key))
@@ -739,6 +792,24 @@ def _mongo_load_field_metadata(object_type):
     from quopilot.storage.db import get_field_metadata
     doc = get_field_metadata().find_one({"object_type": object_type})
     return doc.get("label_to_api", {}) if doc else {}
+
+
+def _mongo_store_field_types(object_type, api_to_type):
+    from quopilot.storage.db import get_field_metadata
+    get_field_metadata().update_one(
+        {"object_type": object_type},
+        {"$set": {
+            "api_to_type": api_to_type,
+            "types_synced_at": datetime.now(timezone.utc),
+        }},
+        upsert=True,
+    )
+
+
+def _mongo_load_field_types(object_type):
+    from quopilot.storage.db import get_field_metadata
+    doc = get_field_metadata().find_one({"object_type": object_type})
+    return doc.get("api_to_type", {}) if doc else {}
 
 
 def _mongo_get_cached_object_types():
