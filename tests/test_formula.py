@@ -5,14 +5,15 @@ Run: python -m pytest tests/ -v
 """
 
 import unittest
-from unittest.mock import patch
 
 from quopilot.rules.formula import parse_formula, evaluate
-from quopilot.rules.validation import _prepare_evaluation_context
 
 
-def run(formula, record=None, is_new=True):
-    return evaluate(parse_formula(formula), record or {}, is_new)
+def run(formula, record=None, is_new=True, field_types=None):
+    rec = dict(record or {})
+    if field_types is not None:
+        rec['_field_types'] = field_types
+    return evaluate(parse_formula(formula), rec, is_new)
 
 
 class OperatorTests(unittest.TestCase):
@@ -203,96 +204,125 @@ class NullSemanticsTests(unittest.TestCase):
         self.assertFalse(run(formula, {'SBQQ__BillingCity__c': 'San Diego'}))
 
 
-class IngressTextCoercionTests(unittest.TestCase):
-    """Salesforce stores empty text as null at the database/REST layer but the
-    formula engine evaluates text fields as "" (never null). The extension
-    scrapes empty inputs as None; _prepare_evaluation_context must coerce
-    text-typed Nones to "" so NULLVALUE / equality semantics match SF.
-    Without this, validation rules like
-    `MID(NULLVALUE(SBQQ__ShippingCountry__c, "US"), 1, 2) <> "US"`
-    fire in SF but silently no-op in quopilot.
+class TypeAwareNullValueTests(unittest.TestCase):
+    """Salesforce docs: NULLVALUE doesn't substitute for text fields because
+    "text fields are never null in SF formulas." Numeric/date fields ARE
+    nullable and DO substitute. The evaluator achieves this by consulting
+    field_types (stashed on record['_field_types']) when NULLVALUE's first
+    arg is a FieldRef.
+
+    Critically, this design keeps the existing null-propagation in
+    RPAD/LPAD/REVERSE working — text fields still arrive as None to those
+    functions, so the Bill To City branch still fires. Both the Ship To
+    Country and Bill To City scenarios from Comprehensive_Quote_Stress_Test
+    now succeed simultaneously.
     """
 
-    def _ctx_with_types(self, label_map, type_map, all_fields):
-        with patch('quopilot.rules.validation.cache.load_field_metadata',
-                   return_value=label_map), \
-             patch('quopilot.rules.validation.cache.load_field_types',
-                   return_value=type_map):
-            return _prepare_evaluation_context({
-                'objectType': 'SBQQ__Quote__c',
-                'recordId': None,
-                'allFields': all_fields,
-            }, org_id=None)
+    # ── NULLVALUE behaves like before when types are unknown ──
 
-    def test_text_field_none_coerced_to_empty_string(self):
-        ctx = self._ctx_with_types(
-            label_map={'Ship To Country': 'SBQQ__ShippingCountry__c'},
-            type_map={'SBQQ__ShippingCountry__c': 'string'},
-            all_fields=[{'label': 'Ship To Country', 'value': None}],
-        )
-        self.assertEqual(ctx.record['SBQQ__ShippingCountry__c'], '')
+    def test_nullvalue_substitutes_strict_none_without_types(self):
+        # No field_types map → fallback behavior: substitute on None only.
+        self.assertEqual(run('NULLVALUE(field, "default")', {'field': None}), 'default')
 
-    def test_picklist_field_none_coerced_to_empty_string(self):
-        ctx = self._ctx_with_types(
-            label_map={'Status': 'SBQQ__Status__c'},
-            type_map={'SBQQ__Status__c': 'picklist'},
-            all_fields=[{'label': 'Status', 'value': None}],
+    def test_nullvalue_substitutes_strict_none_for_numeric_field(self):
+        # Numeric fields keep substitute-on-None semantics.
+        self.assertEqual(
+            run('NULLVALUE(SBQQ__Discount__c, 0)',
+                {'SBQQ__Discount__c': None},
+                field_types={'SBQQ__Discount__c': 'double'}),
+            0,
         )
-        self.assertEqual(ctx.record['SBQQ__Status__c'], '')
 
-    def test_textarea_field_none_coerced_to_empty_string(self):
-        ctx = self._ctx_with_types(
-            label_map={'Notes': 'SBQQ__Notes__c'},
-            type_map={'SBQQ__Notes__c': 'textarea'},
-            all_fields=[{'label': 'Notes', 'value': None}],
+    def test_nullvalue_substitutes_strict_none_for_date_field(self):
+        self.assertEqual(
+            run('NULLVALUE(SBQQ__ExpirationDate__c, "2099-01-01")',
+                {'SBQQ__ExpirationDate__c': None},
+                field_types={'SBQQ__ExpirationDate__c': 'date'}),
+            "2099-01-01",
         )
-        self.assertEqual(ctx.record['SBQQ__Notes__c'], '')
 
-    def test_numeric_field_none_preserved(self):
-        # Numeric fields ARE null in SF formulas — must not be coerced.
-        ctx = self._ctx_with_types(
-            label_map={'Discount': 'SBQQ__Discount__c'},
-            type_map={'SBQQ__Discount__c': 'double'},
-            all_fields=[{'label': 'Discount', 'value': None}],
-        )
-        self.assertIsNone(ctx.record['SBQQ__Discount__c'])
+    # ── NULLVALUE is a no-op for text fields ──
 
-    def test_date_field_none_preserved(self):
-        ctx = self._ctx_with_types(
-            label_map={'Expiration': 'SBQQ__ExpirationDate__c'},
-            type_map={'SBQQ__ExpirationDate__c': 'date'},
-            all_fields=[{'label': 'Expiration', 'value': None}],
+    def test_nullvalue_does_not_substitute_text_field_with_none(self):
+        # SF: NULLVALUE(text=null, default) returns null (no substitution)
+        # because text fields are never null per the formula engine.
+        self.assertEqual(
+            run('NULLVALUE(SBQQ__ShippingCountry__c, "US")',
+                {'SBQQ__ShippingCountry__c': None},
+                field_types={'SBQQ__ShippingCountry__c': 'string'}),
+            "",
         )
-        self.assertIsNone(ctx.record['SBQQ__ExpirationDate__c'])
 
-    def test_text_field_with_value_unchanged(self):
-        ctx = self._ctx_with_types(
-            label_map={'Ship To Country': 'SBQQ__ShippingCountry__c'},
-            type_map={'SBQQ__ShippingCountry__c': 'string'},
-            all_fields=[{'label': 'Ship To Country', 'value': 'US'}],
+    def test_nullvalue_does_not_substitute_text_field_with_empty(self):
+        self.assertEqual(
+            run('NULLVALUE(SBQQ__ShippingCountry__c, "US")',
+                {'SBQQ__ShippingCountry__c': ''},
+                field_types={'SBQQ__ShippingCountry__c': 'string'}),
+            "",
         )
-        self.assertEqual(ctx.record['SBQQ__ShippingCountry__c'], 'US')
 
-    def test_missing_type_metadata_preserves_none(self):
-        # Defensive: if type cache hasn't been synced yet, current behavior
-        # (None preserved) should hold rather than throwing.
-        ctx = self._ctx_with_types(
-            label_map={'Mystery Field': 'SBQQ__Mystery__c'},
-            type_map={},
-            all_fields=[{'label': 'Mystery Field', 'value': None}],
+    def test_nullvalue_passes_through_text_field_with_value(self):
+        self.assertEqual(
+            run('NULLVALUE(SBQQ__ShippingCountry__c, "US")',
+                {'SBQQ__ShippingCountry__c': 'CA'},
+                field_types={'SBQQ__ShippingCountry__c': 'string'}),
+            'CA',
         )
-        self.assertIsNone(ctx.record['SBQQ__Mystery__c'])
 
-    def test_ship_to_country_branch_fires_via_full_context(self):
-        # End-to-end: payload has None for SBQQ__ShippingCountry__c.
-        # Ingress coerces to "". NULLVALUE keeps "". MID returns "". <> "US" -> true.
-        ctx = self._ctx_with_types(
-            label_map={'Ship To Country': 'SBQQ__ShippingCountry__c'},
-            type_map={'SBQQ__ShippingCountry__c': 'string'},
-            all_fields=[{'label': 'Ship To Country', 'value': None}],
-        )
+    def test_nullvalue_text_no_op_works_for_all_text_types(self):
+        for sf_type in ('string', 'textarea', 'picklist', 'multipicklist',
+                        'email', 'phone', 'url', 'encryptedstring'):
+            self.assertEqual(
+                run('NULLVALUE(field, "fallback")',
+                    {'field': None},
+                    field_types={'field': sf_type}),
+                "",
+                msg=f"NULLVALUE should no-op for {sf_type}",
+            )
+
+    # ── End-to-end: both stress-test branches fire simultaneously ──
+
+    def test_ship_to_country_branch_fires_with_type_aware_nullvalue(self):
         formula = 'MID(NULLVALUE(SBQQ__ShippingCountry__c, "US"), 1, 2) <> "US"'
-        self.assertTrue(evaluate(parse_formula(formula), ctx.record))
+        self.assertTrue(run(
+            formula,
+            {'SBQQ__ShippingCountry__c': None},
+            field_types={'SBQQ__ShippingCountry__c': 'string'},
+        ))
+
+    def test_bill_to_city_branch_fires_with_type_aware_nullvalue(self):
+        # Bill To City uses RPAD/LPAD/REVERSE chain — null propagation via
+        # the earlier fix. Stays correct because we no longer coerce text
+        # nulls at ingress; NULLVALUE's type-awareness handles the divergent
+        # Ship To Country case in isolation.
+        formula = 'REVERSE(LPAD(RPAD(SBQQ__BillingCity__c, 20, "."), 30, "*")) == ""'
+        self.assertTrue(run(
+            formula,
+            {'SBQQ__BillingCity__c': None},
+            field_types={'SBQQ__BillingCity__c': 'string'},
+        ))
+        # Sanity: a real city does NOT fire.
+        self.assertFalse(run(
+            formula,
+            {'SBQQ__BillingCity__c': 'San Diego'},
+            field_types={'SBQQ__BillingCity__c': 'string'},
+        ))
+
+    def test_both_branches_fire_in_same_record(self):
+        # The whole point: both rules from the stress test fire together
+        # when both fields are emptied. Single record, two branches.
+        record = {
+            'SBQQ__ShippingCountry__c': None,
+            'SBQQ__BillingCity__c': None,
+        }
+        field_types = {
+            'SBQQ__ShippingCountry__c': 'string',
+            'SBQQ__BillingCity__c': 'string',
+        }
+        ship_branch = 'MID(NULLVALUE(SBQQ__ShippingCountry__c, "US"), 1, 2) <> "US"'
+        city_branch = 'REVERSE(LPAD(RPAD(SBQQ__BillingCity__c, 20, "."), 30, "*")) == ""'
+        self.assertTrue(run(ship_branch, record, field_types=field_types))
+        self.assertTrue(run(city_branch, record, field_types=field_types))
 
 
 if __name__ == '__main__':

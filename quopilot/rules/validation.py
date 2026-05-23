@@ -53,7 +53,7 @@ _PRIOR_CACHE_TTL = 30  # seconds
 
 
 def _record_fingerprint(record: dict) -> str:
-    skip = {'attributes', 'Id', '_hydrated_fields'}
+    skip = {'attributes', 'Id', '_hydrated_fields', '_field_types'}
     items = []
     for k, v in record.items():
         if k in skip:
@@ -172,18 +172,6 @@ def _set_cached_eval(org_id, object_type, record, result):
 
 
 # ── Salesforce fetchers (used only during sync) ──
-
-# Describe `type` values that the SF formula engine evaluates as text — empty
-# values for these fields read as "" inside formulas, never null. Anything not
-# in this set (numeric, date, boolean, etc.) keeps null semantics.
-# See: https://help.salesforce.com — "Because text fields are never null,
-# using ISNULL() with a text field always returns false."
-_TEXT_TYPES = frozenset({
-    "string", "textarea", "picklist", "multipicklist",
-    "email", "phone", "url", "id", "reference", "encryptedstring",
-    "combobox",
-})
-
 
 def _fetch_label_map(instance_url, access_token, object_type):
     """Fetch the object's Describe metadata and return (label -> API-name,
@@ -356,29 +344,19 @@ def payload_to_record(payload):
     return record
 
 
-def _coerce_text_nulls(record, field_types):
-    """Replace `None` with `""` for every text-typed field in the record.
-
-    Salesforce's database stores empty text as null, but its formula engine
-    evaluates text fields as "" (never null). Our payload pipeline carries
-    empty text in as None, so without this coercion NULLVALUE and equality
-    semantics diverge from SF for text fields. Non-text fields (numeric, date,
-    boolean) keep their None — those are genuinely nullable in SF formulas.
-    Fields with no cached type metadata are left alone (defensive).
-    """
-    if not field_types:
-        return
-    for api_name, field_type in field_types.items():
-        if field_type in _TEXT_TYPES and record.get(api_name) is None and api_name in record:
-            record[api_name] = ""
-
-
 def _prepare_evaluation_context(payload, org_id):
     """Build the EvalContext shared by both endpoints: load the field-label map,
     convert the payload into a record dict, mirror label-keyed entries onto their
-    API-name keys, coerce text-typed nulls to "" so formula evaluation matches
-    SF semantics, and hydrate persisted Salesforce state (PRIORVALUE/ISCHANGED
-    inputs and any off-layout fields the payload didn't carry).
+    API-name keys, stash the cached field_types map onto the record so the
+    evaluator can do type-aware NULLVALUE (SF: NULLVALUE is a no-op for text),
+    and hydrate persisted Salesforce state (PRIORVALUE/ISCHANGED inputs and any
+    off-layout fields the payload didn't carry).
+
+    We DON'T blanket-coerce text-typed Nones to "" at ingress. Doing so
+    silently breaks RPAD/LPAD/REVERSE-style formulas that rely on null
+    propagation through the function chain (e.g. the Bill To City branch of
+    Comprehensive_Quote_Stress_Test). Type-aware NULLVALUE handles the
+    divergent text-no-null case in isolation without affecting null propagation.
     """
     object_type = payload.get("objectType")
     record_id = payload.get("recordId")
@@ -391,15 +369,10 @@ def _prepare_evaluation_context(payload, org_id):
             record[api_name] = record[label]
     api_to_label = {v: k for k, v in label_map.items()}
 
-    _coerce_text_nulls(record, field_types)
-    # Mirror coerced API values back onto the label keys so anything that
-    # still reads by label sees the same "" the evaluator does.
-    for api_name, label in api_to_label.items():
-        if api_name in record and label in record and record[label] is None:
-            record[label] = record[api_name]
+    if field_types:
+        record['_field_types'] = field_types
 
     _attach_persisted_state(record, object_type, record_id, org_id)
-    _coerce_text_nulls(record, field_types)
 
     return EvalContext(
         object_type=object_type,

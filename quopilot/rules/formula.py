@@ -20,6 +20,18 @@ import requests
 log = logging.getLogger("quopilot.rules.formula")
 
 
+# Describe `type` values that the SF formula engine treats as text. NULLVALUE
+# is a no-op for these (SF docs: "text fields are never null"); for everything
+# else NULLVALUE substitutes on strict None. Kept in sync with validation.py's
+# `_TEXT_TYPES` — duplicated rather than imported to avoid a cyclic import
+# (validation.py imports from this module).
+_TEXT_TYPES = frozenset({
+    "string", "textarea", "picklist", "multipicklist",
+    "email", "phone", "url", "id", "reference", "encryptedstring",
+    "combobox",
+})
+
+
 # ── Tokenizer ──
 
 class Token:
@@ -398,12 +410,17 @@ def evaluate(node, record, is_new=True):
             v = evaluate(a[0], record, is_new)
             return evaluate(a[1], record, is_new) if v is None or v == '' else v
         if n == 'NULLVALUE':
-            # SF semantics: only strict null is substituted. Empty string is
-            # NOT treated as null — that's BLANKVALUE's job. Conflating the two
-            # caused us to miss validation rules like
-            # `MID(NULLVALUE(SBQQ__ShippingCountry__c, "US"), 1, 2) <> "US"`
-            # firing on emptied text fields.
+            # SF semantics: NULLVALUE substitutes only on strict null for
+            # numeric/date/lookup fields. For TEXT fields, SF docs state
+            # "text fields are never null" — NULLVALUE is effectively a no-op
+            # and returns the value as-is (empty text reads as ""). Detect
+            # via the cached field types when the arg is a direct FieldRef;
+            # fall back to substitute-on-None when type is unknown.
             v = evaluate(a[0], record, is_new)
+            if isinstance(a[0], FieldRef):
+                ft = record.get('_field_types')
+                if ft and ft.get(a[0].name) in _TEXT_TYPES:
+                    return v if v is not None else ""
             return evaluate(a[1], record, is_new) if v is None else v
         if n == 'REGEX':
             return bool(re.match(str(evaluate(a[1], record, is_new)), str(evaluate(a[0], record, is_new) or '')))
