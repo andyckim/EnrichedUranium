@@ -327,3 +327,99 @@ class TypeAwareNullValueTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SweepFindings_2026_05_25_0754(unittest.TestCase):
+    """Auto-generated from sweep 2026-05-25-0754. Each test asserts quopilot
+    matches Salesforce's observed evaluation. Failing-first — turns green
+    when the formula.py fix lands. Review before committing; some may be
+    SF quirks worth @unittest.skip rather than fixing."""
+
+    def test_TEXT_0_0001(self):
+        # SF returned '.0001'; quopilot returned '0.0001'
+        result = run("TEXT(NumberField__c)", {'NumberField__c': 0.0001})
+        self.assertEqual(result, '.0001')
+
+    def test_MAX_None(self):
+        # SF returned None; quopilot returned 5
+        result = run("MAX(NumberField__c, 5)", {'NumberField__c': None})
+        self.assertEqual(result, None)
+
+    def test_MIN_None(self):
+        # SF returned None; quopilot returned 5
+        result = run("MIN(NumberField__c, 5)", {'NumberField__c': None})
+        self.assertEqual(result, None)
+
+    def test_OP_LT_NUM_None(self):
+        # SF returned False; quopilot returned True
+        result = run("NumberField__c < 5", {'NumberField__c': None})
+        self.assertEqual(result, False)
+
+    def test_OP_ADD_None(self):
+        # SF returned None; quopilot returned 1
+        result = run("NumberField__c + 1", {'NumberField__c': None})
+        self.assertEqual(result, None)
+
+    def test_OP_SUB_None(self):
+        # SF returned None; quopilot returned -1
+        result = run("NumberField__c - 1", {'NumberField__c': None})
+        self.assertEqual(result, None)
+
+    def test_OP_MUL_None(self):
+        # SF returned None; quopilot returned 0
+        result = run("NumberField__c * 2", {'NumberField__c': None})
+        self.assertEqual(result, None)
+
+    def test_OP_DIV_None(self):
+        # SF returned None; quopilot returned 0.0
+        result = run("NumberField__c / 2", {'NumberField__c': None})
+        self.assertEqual(result, None)
+
+    def test_OP_POW_None(self):
+        # SF returned None; quopilot returned 0
+        result = run("NumberField__c ^ 2", {'NumberField__c': None})
+        self.assertEqual(result, None)
+
+    def test_ISNULL_(self):
+        # SF returned False; quopilot returned True
+        result = run("ISNULL(TextField__c)", {'TextField__c': ''})
+        self.assertEqual(result, False)
+
+    def test_LPAD_(self):
+        # SF returned None; quopilot returned '**********'
+        result = run("LPAD(TextField__c, 10, \"*\")", {'TextField__c': ''})
+        self.assertEqual(result, None)
+
+    def test_RPAD_(self):
+        # SF returned None; quopilot returned '..........'
+        result = run("RPAD(TextField__c, 10, \".\")", {'TextField__c': ''})
+        self.assertEqual(result, None)
+
+    # The next three are ORACLE ARTIFACTS, not quopilot bugs. SF *formula
+    # fields* trim leading/trailing whitespace from their text output, but
+    # validation-rule formulas do not — so quopilot's untrimmed result is
+    # arguably the correct validation-rule behavior. Asserting the trimmed SF
+    # value would drive a wrong fix (making quopilot trim text output). Kept
+    # for visibility but skipped; revisit only if a real rule depends on it.
+    @unittest.skip("oracle artifact: SF formula-field text-output trimming, not validation-rule behavior")
+    def test_LEFT_a_b(self):
+        # SF returned 'a'; quopilot returned 'a '
+        result = run("LEFT(TextField__c, 2)", {'TextField__c': 'a b'})
+        self.assertEqual(result, 'a')
+
+    @unittest.skip("oracle artifact: SF formula-field text-output trimming, not validation-rule behavior")
+    def test_RIGHT_a_b(self):
+        # SF returned 'b'; quopilot returned ' b'
+        result = run("RIGHT(TextField__c, 2)", {'TextField__c': 'a b'})
+        self.assertEqual(result, 'b')
+
+    @unittest.skip("oracle artifact: SF formula-field text-output trimming, not validation-rule behavior")
+    def test_MID_a_b(self):
+        # SF returned 'b'; quopilot returned ' b'
+        result = run("MID(TextField__c, 2, 3)", {'TextField__c': 'a b'})
+        self.assertEqual(result, 'b')
+
+    def test_ISNULL_None(self):
+        # SF returned False; quopilot returned True
+        result = run("ISNULL(TextField__c)", {'TextField__c': None})
+        self.assertEqual(result, False)
