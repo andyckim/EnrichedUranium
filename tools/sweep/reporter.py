@@ -123,10 +123,14 @@ def _append_regression_tests(disagreements, stamp):
         expr = r["expression"].replace('"', '\\"')
         record = r["record"]
         expected = r["sf_value"]
+        # Pass field_types so type-aware paths (ISNULL/NULLVALUE) evaluate the
+        # way they do in production behind _prepare_evaluation_context.
+        ft = r.get("field_types") or {}
+        ft_arg = f", field_types={ft!r}" if ft else ""
         out += [
             f"    def {tname}(self):",
             f"        # SF returned {expected!r}; quopilot returned {r['quopilot_value']!r}",
-            f"        result = run(\"{expr}\", {record!r})",
+            f"        result = run(\"{expr}\", {record!r}{ft_arg})",
             f"        self.assertEqual(result, {expected!r})",
             "",
         ]

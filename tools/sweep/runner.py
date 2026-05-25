@@ -18,6 +18,11 @@ from .differ import compare, Verdict
 
 
 def _make_row(case, sf_value, ql_value, verdict):
+    # field_types mirrors what _prepare_evaluation_context stashes in production,
+    # so generated regression tests exercise the same (type-aware) code path the
+    # sweep did — without it, ISNULL/NULLVALUE fall back to a degraded mode.
+    sf_type = quopilot_oracle._INPUT_TYPE_TO_SF_TYPE.get(case.spec.input_type)
+    field_types = {case.spec.input_field: sf_type} if sf_type else {}
     return {
         "function": case.spec.name,
         "expression": case.spec.expression,
@@ -25,6 +30,7 @@ def _make_row(case, sf_value, ql_value, verdict):
         "input_field": case.spec.input_field,
         "input_value": case.input_value,
         "record": case.record,
+        "field_types": field_types,
         "sf_value": sf_value,
         "quopilot_value": None if isinstance(ql_value, quopilot_oracle._Unsupported) else ql_value,
         "quopilot_unsupported": getattr(ql_value, "reason", None),

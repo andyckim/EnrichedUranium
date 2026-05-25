@@ -382,7 +382,10 @@ class SweepFindings_2026_05_25_0754(unittest.TestCase):
 
     def test_ISNULL_(self):
         # SF returned False; quopilot returned True
-        result = run("ISNULL(TextField__c)", {'TextField__c': ''})
+        # field_types mirrors production (_prepare_evaluation_context always
+        # stashes them) so the type-aware ISNULL path activates.
+        result = run("ISNULL(TextField__c)", {'TextField__c': ''},
+                     field_types={'TextField__c': 'string'})
         self.assertEqual(result, False)
 
     def test_LPAD_(self):
@@ -421,5 +424,7 @@ class SweepFindings_2026_05_25_0754(unittest.TestCase):
 
     def test_ISNULL_None(self):
         # SF returned False; quopilot returned True
-        result = run("ISNULL(TextField__c)", {'TextField__c': None})
+        # field_types mirrors production so the type-aware ISNULL path activates.
+        result = run("ISNULL(TextField__c)", {'TextField__c': None},
+                     field_types={'TextField__c': 'string'})
         self.assertEqual(result, False)

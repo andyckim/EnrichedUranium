@@ -349,25 +349,34 @@ def evaluate(node, record, is_new=True):
             return left == right
         if node.op == '!=':
             return left != right
-        if node.op == '<':
-            return _to_num(left) < _to_num(right)
-        if node.op == '>':
-            return _to_num(left) > _to_num(right)
-        if node.op == '<=':
-            return _to_num(left) <= _to_num(right)
-        if node.op == '>=':
-            return _to_num(left) >= _to_num(right)
-        if node.op == '+':
-            return _to_num(left) + _to_num(right)
-        if node.op == '-':
-            return _to_num(left) - _to_num(right)
-        if node.op == '*':
-            return _to_num(left) * _to_num(right)
-        if node.op == '/':
-            r = _to_num(right)
-            return _to_num(left) / r if r else 0
-        if node.op == '^':
-            return _to_num(left) ** _to_num(right)
+        # Numeric comparison + arithmetic. Salesforce propagates blank under
+        # BlankAsBlank: a blank operand makes a comparison false and an
+        # arithmetic result blank (null). _try_to_num returns None for a genuine
+        # blank but 0 for a real zero ("$0.00"), so real zeros still compute
+        # while nulls propagate — unlike _to_num, which coerces both to 0.
+        if node.op in ('<', '>', '<=', '>=', '+', '-', '*', '/', '^'):
+            ln = _try_to_num(left)
+            rn = _try_to_num(right)
+            if ln is None or rn is None:
+                return False if node.op in ('<', '>', '<=', '>=') else None
+            if node.op == '<':
+                return ln < rn
+            if node.op == '>':
+                return ln > rn
+            if node.op == '<=':
+                return ln <= rn
+            if node.op == '>=':
+                return ln >= rn
+            if node.op == '+':
+                return ln + rn
+            if node.op == '-':
+                return ln - rn
+            if node.op == '*':
+                return ln * rn
+            if node.op == '/':
+                return ln / rn if rn else 0
+            if node.op == '^':
+                return ln ** rn
         if node.op == '&':
             return str(left or '') + str(right or '')
     if isinstance(node, FuncCall):
@@ -379,7 +388,19 @@ def evaluate(node, record, is_new=True):
             return evaluate(a[0], record, is_new) == evaluate(a[1], record, is_new)
         if n == 'TEXT':
             v = evaluate(a[0], record, is_new)
-            return str(v) if v is not None else None
+            if v is None:
+                return None
+            # SF's TEXT() drops the leading zero for magnitudes below 1:
+            # 0.0001 → ".0001", -0.25 → "-.25". Python's str() keeps it.
+            num = _try_to_num(v)
+            if num is not None and -1 < num < 1 and num != 0:
+                s = str(num)
+                if s.startswith('0.'):
+                    return '.' + s[2:]
+                if s.startswith('-0.'):
+                    return '-.' + s[3:]
+                return s
+            return str(v)
         if n == 'IF':
             return evaluate(a[1], record, is_new) if evaluate(a[0], record, is_new) else evaluate(a[2], record, is_new)
         if n == 'AND':
@@ -396,9 +417,19 @@ def evaluate(node, record, is_new=True):
                     return evaluate(a[i + 1], record, is_new)
                 i += 2
             return evaluate(a[-1], record, is_new)
-        if n in ('ISBLANK', 'ISNULL'):
+        if n == 'ISBLANK':
             v = evaluate(a[0], record, is_new)
             return v is None or v == ''
+        if n == 'ISNULL':
+            # SF: ISNULL is strict-null and, for TEXT fields, ALWAYS false
+            # ("text fields are never null" — use ISBLANK for text). ISBLANK,
+            # above, is the null-or-empty check. Conflating them made ISNULL
+            # report blank text as null, disagreeing with SF.
+            if isinstance(a[0], FieldRef):
+                ft = record.get('_field_types')
+                if ft and ft.get(a[0].name) in _TEXT_TYPES:
+                    return False
+            return evaluate(a[0], record, is_new) is None
         if n == 'LEN':
             v = evaluate(a[0], record, is_new)
             return len(str(v)) if v is not None else 0
@@ -448,14 +479,13 @@ def evaluate(node, record, is_new=True):
         if n == 'SQRT':
             v = evaluate(a[0], record, is_new)
             return math.sqrt(v) if v is not None and v >= 0 else None
-        if n == 'MAX':
+        if n in ('MAX', 'MIN'):
+            # SF propagates blank: any blank argument makes the result blank
+            # (BlankAsBlank). Don't filter Nones out — a single blank poisons it.
             vals = [evaluate(x, record, is_new) for x in a]
-            vals = [v for v in vals if v is not None]
-            return max(vals) if vals else None
-        if n == 'MIN':
-            vals = [evaluate(x, record, is_new) for x in a]
-            vals = [v for v in vals if v is not None]
-            return min(vals) if vals else None
+            if any(v is None for v in vals):
+                return None
+            return max(vals) if n == 'MAX' else min(vals)
         if n == 'LN':
             v = evaluate(a[0], record, is_new)
             return math.log(v) if v is not None and v > 0 else None
@@ -551,7 +581,7 @@ def evaluate(node, record, is_new=True):
                 return False
         if n == 'RPAD':
             raw = evaluate(a[0], record, is_new)
-            if raw is None:
+            if raw is None or raw == '':   # SF treats empty text as blank → blank out
                 return None
             s = str(raw)
             length = int(evaluate(a[1], record, is_new) or 0)
@@ -563,7 +593,7 @@ def evaluate(node, record, is_new=True):
             return (s + pad * ((length - len(s)) // len(pad) + 1))[:length]
         if n == 'LPAD':
             raw = evaluate(a[0], record, is_new)
-            if raw is None:
+            if raw is None or raw == '':   # SF treats empty text as blank → blank out
                 return None
             s = str(raw)
             length = int(evaluate(a[1], record, is_new) or 0)
