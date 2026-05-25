@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_OP_NE_TEXT_TEXT__c</fullName>
+    <label>F OP NE TEXT TEXT</label>
+    <externalId>false</externalId>
+    <formula>TextField__c &lt;&gt; &quot;hello&quot;</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Checkbox</type>
+</CustomField>

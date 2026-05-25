@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_RPAD_TEXT__c</fullName>
+    <label>F RPAD TEXT</label>
+    <externalId>false</externalId>
+    <formula>RPAD(TextField__c, 10, &quot;.&quot;)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Text</type>
+</CustomField>

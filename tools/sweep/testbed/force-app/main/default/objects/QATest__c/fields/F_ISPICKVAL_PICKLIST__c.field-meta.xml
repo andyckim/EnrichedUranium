@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_ISPICKVAL_PICKLIST__c</fullName>
+    <label>F ISPICKVAL PICKLIST</label>
+    <externalId>false</externalId>
+    <formula>ISPICKVAL(PicklistField__c, &quot;A&quot;)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Checkbox</type>
+</CustomField>

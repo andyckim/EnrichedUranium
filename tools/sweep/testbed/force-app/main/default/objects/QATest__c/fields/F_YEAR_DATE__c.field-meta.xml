@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_YEAR_DATE__c</fullName>
+    <label>F YEAR DATE</label>
+    <externalId>false</externalId>
+    <formula>YEAR(DateField__c)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Number</type>
+    <precision>18</precision>
+    <scale>6</scale>
+</CustomField>

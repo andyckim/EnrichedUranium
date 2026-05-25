@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_SUBSTITUTE_TEXT__c</fullName>
+    <label>F SUBSTITUTE TEXT</label>
+    <externalId>false</externalId>
+    <formula>SUBSTITUTE(TextField__c, &quot;AB&quot;, &quot;X&quot;)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Text</type>
+</CustomField>

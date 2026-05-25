@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_ACOS_NUMBER2__c</fullName>
+    <label>F ACOS NUMBER2</label>
+    <externalId>false</externalId>
+    <formula>ACOS(NumberField2__c)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Number</type>
+    <precision>18</precision>
+    <scale>6</scale>
+</CustomField>

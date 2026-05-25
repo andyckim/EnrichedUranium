@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_NULLVALUE_TEXT__c</fullName>
+    <label>F NULLVALUE TEXT</label>
+    <externalId>false</externalId>
+    <formula>NULLVALUE(TextField__c, &quot;DEF&quot;)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Text</type>
+</CustomField>

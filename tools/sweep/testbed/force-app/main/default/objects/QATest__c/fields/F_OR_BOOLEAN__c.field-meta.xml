@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_OR_BOOLEAN__c</fullName>
+    <label>F OR BOOLEAN</label>
+    <externalId>false</externalId>
+    <formula>OR(BooleanField__c, FALSE)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Checkbox</type>
+</CustomField>

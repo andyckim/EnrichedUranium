@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_OP_LT_NUM_NUMBER__c</fullName>
+    <label>F OP LT NUM NUMBER</label>
+    <externalId>false</externalId>
+    <formula>NumberField__c &lt; 5</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Checkbox</type>
+</CustomField>

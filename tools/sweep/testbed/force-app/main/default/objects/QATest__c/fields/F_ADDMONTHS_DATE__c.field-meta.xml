@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_ADDMONTHS_DATE__c</fullName>
+    <label>F ADDMONTHS DATE</label>
+    <externalId>false</externalId>
+    <formula>ADDMONTHS(DateField__c, 1)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Date</type>
+</CustomField>

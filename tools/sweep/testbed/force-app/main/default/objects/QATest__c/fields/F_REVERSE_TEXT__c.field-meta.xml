@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_REVERSE_TEXT__c</fullName>
+    <label>F REVERSE TEXT</label>
+    <externalId>false</externalId>
+    <formula>REVERSE(TextField__c)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Text</type>
+</CustomField>

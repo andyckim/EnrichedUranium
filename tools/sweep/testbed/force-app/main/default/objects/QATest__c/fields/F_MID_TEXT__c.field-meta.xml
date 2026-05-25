@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>F_MID_TEXT__c</fullName>
+    <label>F MID TEXT</label>
+    <externalId>false</externalId>
+    <formula>MID(TextField__c, 2, 3)</formula>
+    <formulaTreatBlanksAs>BlankAsBlank</formulaTreatBlanksAs>
+    <type>Text</type>
+</CustomField>
