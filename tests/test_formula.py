@@ -108,6 +108,38 @@ class DateComparisonTests(unittest.TestCase):
         self.assertFalse(run('a < b', {'a': 5, 'b': 3}))
 
 
+class PercentFieldTests(unittest.TestCase):
+    """SF evaluates percent fields as their decimal value (a 55% field is 0.55 in
+    a formula). Found via per-rule replay: TAN(RenewalUpliftRate) fired in SF
+    only when the field was scaled by /100. quopilot now scales percent-typed
+    fields at read time."""
+
+    def test_percent_scaled_in_comparison(self):
+        # 55% field, rule 'discount > 0.5' (i.e. >50%) → 0.55 > 0.5 → True.
+        self.assertTrue(run('SBQQ__Discount__c > 0.5',
+                            {'SBQQ__Discount__c': 55},
+                            field_types={'SBQQ__Discount__c': 'percent'}))
+        self.assertFalse(run('SBQQ__Discount__c > 0.5',
+                             {'SBQQ__Discount__c': 40},
+                             field_types={'SBQQ__Discount__c': 'percent'}))
+
+    def test_percent_scaled_from_display_string(self):
+        # DOM-scraped "55.00%" → 55 (% stripped) → 0.55 (scaled).
+        self.assertTrue(run('SBQQ__Discount__c >= 0.55',
+                            {'SBQQ__Discount__c': '55.00%'},
+                            field_types={'SBQQ__Discount__c': 'percent'}))
+
+    def test_non_percent_field_not_scaled(self):
+        # A plain number field is unaffected by the percent path.
+        self.assertTrue(run('SBQQ__RenewalTerm__c > 50',
+                            {'SBQQ__RenewalTerm__c': 55},
+                            field_types={'SBQQ__RenewalTerm__c': 'double'}))
+
+    def test_percent_without_field_types_unscaled(self):
+        # No type metadata → can't know it's percent → unscaled (graceful).
+        self.assertTrue(run('x > 50', {'x': 55}))
+
+
 class StringEscapeTests(unittest.TestCase):
     r"""SF string literals unescape \" \' \\ . Found via per-rule replay: a rule
     CONTAINS(Notes, "\"verbatim\"") must match a field holding the real value
@@ -493,12 +525,9 @@ class ReplayFindings_2026_05_26_0129(unittest.TestCase):
     observed verdict on a record. Failing-first — turns green when the
     formula.py fix lands. Review before committing."""
 
-    @unittest.skip("open finding: percent-field representation. RenewalUpliftRate "
-                   "is a percent field; SF evaluates 1.1 as 0.011 in formula context "
-                   "(TAN small -> no fire), quopilot uses raw 1.1 (TAN>ACOS(0) -> fires). "
-                   "Fix = scale percent-typed fields by /100 on read (needs field_types, "
-                   "like the text-null handling). Un-skip when that lands.")
     def test_replay_Comprehensive_Quote_Stress_Test_1(self):
+        # Percent-scaling fix landed: RenewalUpliftRate 1.1 scales to 0.011, so
+        # TAN(0.011) < ACOS(0) and quopilot no longer fires — matching SF.
         # SF fired []; quopilot fired ['Comprehensive_Quote_Stress_Test'] (false_positive)
         # after={'SBQQ__RenewalUpliftRate__c': 1.1} before={}
         record = {'ApprovalStatus__c': None, 'ReferralCode__c': None, 'SBQQ__BillingCity__c': 'San Diego', 'SBQQ__BillingFrequency__c': None, 'SBQQ__BillingName__c': 'Acme', 'SBQQ__BillingPostalCode__c': None, 'SBQQ__BillingStreet__c': None, 'SBQQ__EndDate__c': None, 'SBQQ__Introduction__c': None, 'SBQQ__Key__c': 'QATESTKEY01', 'SBQQ__MasterContract__c': None, 'SBQQ__MasterEvergreenContract__c': None, 'SBQQ__Notes__c': None, 'SBQQ__PaymentTerms__c': 'Net 30', 'SBQQ__Primary__c': True, 'SBQQ__RenewalTerm__c': None, 'SBQQ__RenewalUpliftRate__c': 1.1, 'SBQQ__ShippingCountry__c': 'US', 'SBQQ__ShippingName__c': 'Acme', 'SBQQ__ShippingStreet__c': None, 'SBQQ__StartDate__c': None, 'SBQQ__Status__c': 'Draft', 'SBQQ__SubscriptionTerm__c': None, 'SBQQ__Type__c': 'Quote', 'SubmittedDate__c': None, '_prior': {'ApprovalStatus__c': None, 'ReferralCode__c': None, 'SBQQ__BillingCity__c': 'San Diego', 'SBQQ__BillingFrequency__c': None, 'SBQQ__BillingName__c': 'Acme', 'SBQQ__BillingPostalCode__c': None, 'SBQQ__BillingStreet__c': None, 'SBQQ__EndDate__c': None, 'SBQQ__Introduction__c': None, 'SBQQ__Key__c': 'QATESTKEY01', 'SBQQ__MasterContract__c': None, 'SBQQ__MasterEvergreenContract__c': None, 'SBQQ__Notes__c': None, 'SBQQ__PaymentTerms__c': 'Net 30', 'SBQQ__Primary__c': True, 'SBQQ__RenewalTerm__c': None, 'SBQQ__RenewalUpliftRate__c': None, 'SBQQ__ShippingCountry__c': 'US', 'SBQQ__ShippingName__c': 'Acme', 'SBQQ__ShippingStreet__c': None, 'SBQQ__StartDate__c': None, 'SBQQ__Status__c': 'Draft', 'SBQQ__SubscriptionTerm__c': None, 'SBQQ__Type__c': 'Quote', 'SubmittedDate__c': None}, '_field_types': {'ApprovalStatus__c': 'picklist', 'ReferralCode__c': 'string', 'SBQQ__Account__c': 'reference', 'SBQQ__BillingCity__c': 'string', 'SBQQ__BillingFrequency__c': 'picklist', 'SBQQ__BillingName__c': 'string', 'SBQQ__BillingPostalCode__c': 'string', 'SBQQ__BillingStreet__c': 'textarea', 'SBQQ__EndDate__c': 'date', 'SBQQ__Introduction__c': 'textarea', 'SBQQ__Key__c': 'string', 'SBQQ__MasterContract__c': 'reference', 'SBQQ__MasterEvergreenContract__c': 'reference', 'SBQQ__Notes__c': 'textarea', 'SBQQ__PaymentTerms__c': 'picklist', 'SBQQ__Primary__c': 'boolean', 'SBQQ__RenewalTerm__c': 'double', 'SBQQ__RenewalUpliftRate__c': 'percent', 'SBQQ__ShippingCountry__c': 'string', 'SBQQ__ShippingName__c': 'string', 'SBQQ__ShippingStreet__c': 'textarea', 'SBQQ__StartDate__c': 'date', 'SBQQ__Status__c': 'picklist', 'SBQQ__SubscriptionTerm__c': 'double', 'SBQQ__Type__c': 'picklist', 'SubmittedDate__c': 'date', 'SubmittedUser__c': 'reference'}}

@@ -379,7 +379,20 @@ def evaluate(node, record, is_new=True):
     if isinstance(node, Literal):
         return node.value
     if isinstance(node, FieldRef):
-        return record.get(node.name)
+        v = record.get(node.name)
+        # SF evaluates percent fields as their decimal value: a 55% field is
+        # 0.55 in formula context. The payload carries the whole-number percent
+        # ("55%" from the DOM, or 55 from REST), so scale percent-typed fields
+        # by /100 here, the single read point — matching SF everywhere the field
+        # is used (comparisons, arithmetic, TAN, etc.). Verified empirically:
+        # TAN(RenewalUpliftRate) fires in SF at 110 (110/100=1.1) but not 1.1.
+        if v is not None:
+            ft = record.get('_field_types')
+            if ft and ft.get(node.name) == 'percent':
+                num = _try_to_num(v)
+                if num is not None:
+                    return num / 100
+        return v
     if isinstance(node, UnaryOp):
         val = evaluate(node.operand, record, is_new)
         if node.op == '!':
