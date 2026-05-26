@@ -40,6 +40,26 @@ class Token:
         self.value = value
 
 
+def _unescape_string(raw):
+    """Resolve Salesforce string-literal escapes: \\" → ", \\' → ', \\\\ → \\.
+    The tokenizer captures the raw slice between quotes (skipping escapes so they
+    don't terminate the string early), but without this the backslashes survive
+    into the literal value — so `"\\"verbatim\\""` would compare as the literal
+    \\"verbatim\\" instead of "verbatim", and CONTAINS/comparisons silently
+    diverge from Salesforce. Unknown escapes (\\n etc., which SF formulas don't
+    use) are left as-is."""
+    out = []
+    k = 0
+    while k < len(raw):
+        if raw[k] == '\\' and k + 1 < len(raw) and raw[k + 1] in ('"', "'", '\\'):
+            out.append(raw[k + 1])
+            k += 2
+        else:
+            out.append(raw[k])
+            k += 1
+    return ''.join(out)
+
+
 def tokenize(formula):
     """Lex a Salesforce formula string into a list of Token objects."""
     tokens = []
@@ -75,7 +95,7 @@ def tokenize(formula):
                 if formula[j] == '\\':
                     j += 1
                 j += 1
-            tokens.append(Token('STRING', formula[i+1:j]))
+            tokens.append(Token('STRING', _unescape_string(formula[i+1:j])))
             i = j + 1
             continue
         if formula[i].isdigit() or (formula[i] == '.' and i + 1 < len(formula) and formula[i+1].isdigit()):

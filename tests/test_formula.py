@@ -73,6 +73,28 @@ class MathFunctionTests(unittest.TestCase):
         self.assertEqual(run('VALUE("42")'), 42)
 
 
+class StringEscapeTests(unittest.TestCase):
+    r"""SF string literals unescape \" \' \\ . Found via per-rule replay: a rule
+    CONTAINS(Notes, "\"verbatim\"") must match a field holding the real value
+    "verbatim" (with quotes, no backslashes), like SF does."""
+
+    def test_escaped_quote_literal_unescaped(self):
+        # The literal "\"verbatim\"" is the string: "verbatim"
+        self.assertEqual(run(r'"\"verbatim\""'), '"verbatim"')
+
+    def test_contains_with_escaped_quote_literal(self):
+        # SF fires when Notes contains the real "verbatim"; quopilot must too.
+        formula = r'CONTAINS(SBQQ__Notes__c, "\"verbatim\"")'
+        self.assertTrue(run(formula, {'SBQQ__Notes__c': 'see the "verbatim" clause'}))
+        self.assertFalse(run(formula, {'SBQQ__Notes__c': 'no quoted token here'}))
+
+    def test_escaped_backslash_literal(self):
+        self.assertEqual(run(r'"a\\b"'), 'a\\b')
+
+    def test_escaped_single_quote_literal(self):
+        self.assertEqual(run(r"""'it\'s'"""), "it's")
+
+
 class TextFunctionTests(unittest.TestCase):
     def test_left(self):
         self.assertEqual(run('LEFT("hello", 3)'), 'hel')
