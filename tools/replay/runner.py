@@ -99,9 +99,12 @@ def run_generated():
                 print(f"  OK {tag:48s} agree {sorted(sf_fired)}")
             else:
                 stats["disagreement"] += 1
-                findings.append({"tag": tag, "after": gc.after, "before": gc.before,
-                                 "verdict": verdict, "sf": sorted(sf_fired),
-                                 "quopilot": sorted(ql_fired), "detail": detail})
+                findings.append({
+                    "rule": gc.rule_name, "branch_index": gc.branch_index,
+                    "after": gc.after, "before": gc.before, "verdict": verdict,
+                    "sf_fired": sorted(sf_fired), "quopilot_fired": sorted(ql_fired),
+                    "detail": detail,
+                })
                 print(f"  XX {tag:48s} {verdict}  SF={sorted(sf_fired)} QL={sorted(ql_fired)}")
 
     print("\nGenerated-replay summary:")
@@ -111,6 +114,15 @@ def run_generated():
         print(f"\nResidue for Phase 3 (LLM) — {len(residue)} ungenerable branches:")
         for tag, reason in residue:
             print(f"  {tag}: {reason}")
+
+    # Graduate disagreements into permanent failing-first regression tests,
+    # the same way the sweep does. Skipped with --no-graduate.
+    if findings and "--no-graduate" not in sys.argv:
+        from . import reporter
+        json_path, md_path = reporter.write_reports(findings)
+        print(f"\nGraduated {len(findings)} finding(s) → regression tests + reports:")
+        print(f"  {json_path}\n  {md_path}")
+
     return findings, residue
 
 

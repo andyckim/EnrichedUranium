@@ -57,23 +57,21 @@ def check_record(after: dict, before: dict = None) -> dict:
 def graduate_proposal(rule: str, after: dict, before: dict, sf_fired: list,
                       quopilot_fired: list, note: str) -> dict:
     """Propose a regression test for a confirmed disagreement. Returns a
-    paste-ready test block for HUMAN REVIEW — does not write any file. Include a
-    `note` explaining the root cause and whether the SF behavior is genuine (fix
-    quopilot) or an oracle quirk (skip)."""
-    after_repr = repr(after)
-    before_repr = repr(before) if before else "None"
-    test = (
-        f"    def test_replay_{_safe(rule)}(self):\n"
-        f"        # {note}\n"
-        f"        # SF fired {sorted(sf_fired)}; quopilot fired {sorted(quopilot_fired)}\n"
-        f"        # after={after_repr} before={before_repr}\n"
-        f"        ...  # construct the assertion against the underlying formula\n"
-    )
-    return {"proposed_test": test, "requires_human_review": True}
-
-
-def _safe(s):
-    return "".join(c if c.isalnum() else "_" for c in str(s))[:50]
+    paste-ready, RUNNABLE test block for HUMAN REVIEW — does not write any file.
+    The test embeds the rule formula + record + _prior + field_types and asserts
+    quopilot's verdict matches Salesforce's. Include a `note` on root cause and
+    whether the SF behavior is genuine (fix quopilot) or an oracle quirk (skip)."""
+    from . import reporter
+    from .differ import diff
+    verdict, _ = diff(sf_fired, quopilot_fired)
+    finding = {
+        "rule": rule, "after": after, "before": before or {},
+        "sf_fired": sf_fired, "quopilot_fired": quopilot_fired, "verdict": verdict,
+    }
+    test = reporter.emit_test(finding)
+    if test is None:
+        return {"error": f"could not resolve formula for rule {rule}"}
+    return {"proposed_test": f"        # {note}\n" + test, "requires_human_review": True}
 
 
 if __name__ == "__main__":
