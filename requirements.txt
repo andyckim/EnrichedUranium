@@ -7,3 +7,6 @@ pymongo==4.17.0
 python-dotenv==1.2.2
 redis==7.4.0
 requests==2.33.1
+
+# Per-rule replay MCP server (tools/replay)
+mcp>=1.0

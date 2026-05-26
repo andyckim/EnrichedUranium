@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "quopilot-replay": {
+      "command": ".venv/bin/python",
+      "args": ["-m", "tools.replay.mcp_server"]
+    }
+  }
+}
