@@ -73,6 +73,102 @@ class MathFunctionTests(unittest.TestCase):
         self.assertEqual(run('VALUE("42")'), 42)
 
 
+class DateFunctionTests(unittest.TestCase):
+    """SF date functions: YEAR/MONTH/DAY/WEEKDAY/DATEVALUE/DATETIMEVALUE/
+    DATE/ADDMONTHS/NOW/TODAY/HOUR/MINUTE/SECOND. Found as gaps via the
+    conformance sweep — rules using these silently didn't fire in quopilot."""
+
+    def test_year_iso(self):
+        self.assertEqual(run('YEAR(d)', {'d': '2026-05-24'}), 2026)
+
+    def test_year_us_display(self):
+        self.assertEqual(run('YEAR(d)', {'d': '5/24/2026'}), 2026)
+
+    def test_year_blank_is_none(self):
+        # SF: YEAR(blank date) returns null/blank.
+        self.assertIsNone(run('YEAR(d)', {'d': None}))
+
+    def test_month(self):
+        self.assertEqual(run('MONTH(d)', {'d': '2026-05-24'}), 5)
+
+    def test_day(self):
+        self.assertEqual(run('DAY(d)', {'d': '2026-05-24'}), 24)
+
+    def test_weekday_sunday_is_1(self):
+        # 2026-05-24 is a Sunday. SF WEEKDAY: Sun=1, Mon=2, ..., Sat=7.
+        self.assertEqual(run('WEEKDAY(d)', {'d': '2026-05-24'}), 1)
+
+    def test_weekday_monday_is_2(self):
+        self.assertEqual(run('WEEKDAY(d)', {'d': '2026-05-25'}), 2)
+
+    def test_weekday_saturday_is_7(self):
+        self.assertEqual(run('WEEKDAY(d)', {'d': '2026-05-30'}), 7)
+
+    def test_date_construct(self):
+        r = run('DATE(2026, 5, 24)')
+        self.assertEqual((r.year, r.month, r.day), (2026, 5, 24))
+
+    def test_datevalue_from_text(self):
+        r = run('DATEVALUE("2026-05-24")')
+        self.assertEqual((r.year, r.month, r.day), (2026, 5, 24))
+
+    def test_datevalue_from_datetime(self):
+        # Strips the time portion off a datetime.
+        r = run('DATEVALUE(d)', {'d': '2026-05-24T10:30:00Z'})
+        self.assertEqual((r.year, r.month, r.day), (2026, 5, 24))
+
+    def test_datetimevalue_from_text(self):
+        r = run('DATETIMEVALUE("2026-05-24 10:30:00")')
+        self.assertEqual((r.year, r.month, r.day, r.hour, r.minute), (2026, 5, 24, 10, 30))
+
+    def test_addmonths_forward(self):
+        r = run('ADDMONTHS(d, 3)', {'d': '2026-11-24'})
+        self.assertEqual((r.year, r.month, r.day), (2027, 2, 24))
+
+    def test_addmonths_negative(self):
+        r = run('ADDMONTHS(d, -3)', {'d': '2026-02-24'})
+        self.assertEqual((r.year, r.month, r.day), (2025, 11, 24))
+
+    def test_addmonths_end_of_month(self):
+        # SF: ADDMONTHS clips to the last day of the target month if the source
+        # date doesn't exist there. Jan 31 + 1 month = Feb 28 (or 29 in a leap).
+        r = run('ADDMONTHS(d, 1)', {'d': '2026-01-31'})
+        self.assertEqual((r.year, r.month, r.day), (2026, 2, 28))
+
+    def test_addmonths_leap_day_promotes_to_eom(self):
+        # SF promotes last-day-of-source-month to last-day-of-target-month.
+        # Feb 29 (leap, last day of Feb) + 1 month → Mar 31 (last day of Mar),
+        # NOT Mar 29. Surfaced by the conformance sweep against the live org.
+        r = run('ADDMONTHS(d, 1)', {'d': '2024-02-29'})
+        self.assertEqual((r.year, r.month, r.day), (2024, 3, 31))
+
+    def test_today_returns_today(self):
+        from datetime import date
+        r = run('TODAY()')
+        today = date.today()
+        self.assertEqual((r.year, r.month, r.day), (today.year, today.month, today.day))
+
+    def test_now_returns_current_time(self):
+        from datetime import datetime
+        before = datetime.now()
+        r = run('NOW()')
+        after = datetime.now()
+        self.assertGreaterEqual(r, before)
+        self.assertLessEqual(r, after)
+
+    def test_hour_minute_second(self):
+        rec = {'d': '2026-05-24T10:30:45Z'}
+        self.assertEqual(run('HOUR(d)', rec), 10)
+        self.assertEqual(run('MINUTE(d)', rec), 30)
+        self.assertEqual(run('SECOND(d)', rec), 45)
+
+    def test_year_in_comparison(self):
+        # The date function's result must flow into the rest of the evaluator
+        # cleanly (numeric comparison here).
+        self.assertTrue(run('YEAR(d) > 2025', {'d': '2026-05-24'}))
+        self.assertFalse(run('YEAR(d) > 2025', {'d': '2025-05-24'}))
+
+
 class DateComparisonTests(unittest.TestCase):
     """Date/datetime fields compare chronologically. Found via per-rule replay:
     `End_Date_Before_Start_Date` (EndDate < StartDate) fired in SF but quopilot

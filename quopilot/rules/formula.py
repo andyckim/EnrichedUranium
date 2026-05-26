@@ -8,6 +8,7 @@ Usage:
     python -m quopilot.rules.formula <record_json_file> <github_repo_url>
 """
 
+import calendar
 import hashlib
 import logging
 import math
@@ -599,6 +600,57 @@ def evaluate(node, record, is_new=True):
                 return fn(v)
             except ValueError:
                 return None
+
+        # ── Date / time functions ──
+        # Most accept a date or datetime; _try_to_date parses ISO, datetime,
+        # and the US display format the DOM scraper surfaces. None → None.
+        if n == 'TODAY':
+            return date.today()
+        if n == 'NOW':
+            return datetime.now()
+        if n in ('YEAR', 'MONTH', 'DAY', 'WEEKDAY', 'HOUR', 'MINUTE', 'SECOND'):
+            d = _try_to_date(evaluate(a[0], record, is_new))
+            if d is None:
+                return None
+            if n == 'YEAR':    return d.year
+            if n == 'MONTH':   return d.month
+            if n == 'DAY':     return d.day
+            if n == 'WEEKDAY':
+                # SF: Sun=1, Mon=2, ..., Sat=7. Python: Mon=0, ..., Sun=6.
+                return (d.weekday() + 1) % 7 + 1
+            if n == 'HOUR':    return d.hour
+            if n == 'MINUTE':  return d.minute
+            if n == 'SECOND':  return d.second
+        if n == 'DATE':
+            return date(int(evaluate(a[0], record, is_new)),
+                        int(evaluate(a[1], record, is_new)),
+                        int(evaluate(a[2], record, is_new)))
+        if n == 'DATEVALUE':
+            d = _try_to_date(evaluate(a[0], record, is_new))
+            if d is None:
+                return None
+            # SF DATEVALUE returns a date (strips the time portion).
+            return date(d.year, d.month, d.day)
+        if n == 'DATETIMEVALUE':
+            return _try_to_date(evaluate(a[0], record, is_new))
+        if n == 'ADDMONTHS':
+            d = _try_to_date(evaluate(a[0], record, is_new))
+            if d is None:
+                return None
+            nm = int(evaluate(a[1], record, is_new) or 0)
+            total = d.month - 1 + nm
+            new_year = d.year + total // 12
+            new_month = total % 12 + 1
+            target_last = calendar.monthrange(new_year, new_month)[1]
+            source_last = calendar.monthrange(d.year, d.month)[1]
+            # SF: when the source is the LAST DAY of its month, promote to the
+            # last day of the target (Feb 29 + 1 → Mar 31, not Mar 29). When
+            # not last-day, clip if the source day doesn't exist in the target
+            # (Jan 31 + 1 → Feb 28).
+            new_day = target_last if d.day == source_last else min(d.day, target_last)
+            if isinstance(d, datetime):
+                return datetime(new_year, new_month, new_day, d.hour, d.minute, d.second)
+            return date(new_year, new_month, new_day)
 
         # ── Text functions ──
         if n == 'LEFT':
