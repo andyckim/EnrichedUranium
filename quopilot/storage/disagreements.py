@@ -65,7 +65,30 @@ def ensure_disagreement_indexes():
         unique=True,
         partialFilterExpression={"dedup_key": {"$exists": True}},
     )
+    # Triage: skip already-triaged rows on re-runs.
+    coll.create_index([("triage.status", 1), ("timestamp", -1)])
     log.debug("Ensured disagreements indexes (TTL %ds)", _TTL_SECONDS)
+
+
+def load_untriaged(org_id=None, limit=200):
+    """Return disagreement docs that haven't been triaged yet (no `triage`
+    field), oldest first so the backlog drains in order. Read-only."""
+    query = {"triage": {"$exists": False}}
+    if org_id:
+        query["org_id"] = org_id
+    return list(
+        get_disagreements().find(query).sort("timestamp", 1).limit(limit)
+    )
+
+
+def annotate_triage(doc_id, triage):
+    """Attach a triage result to one disagreement doc, in place. `triage` is a
+    dict (status, bug_class, root_cause, actionability, proposed_fix, source,
+    triaged_at). Returns the modified count."""
+    from datetime import datetime, timezone
+    triage = {**triage, "triaged_at": datetime.now(timezone.utc)}
+    res = get_disagreements().update_one({"_id": doc_id}, {"$set": {"triage": triage}})
+    return res.modified_count
 
 
 def record_disagreement(*, kind, org_id, object_type, record_id,
