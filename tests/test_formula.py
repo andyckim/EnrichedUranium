@@ -73,6 +73,41 @@ class MathFunctionTests(unittest.TestCase):
         self.assertEqual(run('VALUE("42")'), 42)
 
 
+class DateComparisonTests(unittest.TestCase):
+    """Date/datetime fields compare chronologically. Found via per-rule replay:
+    `End_Date_Before_Start_Date` (EndDate < StartDate) fired in SF but quopilot
+    missed it — date strings don't parse as numbers, so the comparison silently
+    returned False. Now the comparison operators try a date path."""
+
+    def test_iso_date_less_than(self):
+        self.assertTrue(run('SBQQ__EndDate__c < SBQQ__StartDate__c',
+                            {'SBQQ__EndDate__c': '2026-01-01', 'SBQQ__StartDate__c': '2026-06-01'}))
+
+    def test_iso_date_not_less_than(self):
+        self.assertFalse(run('SBQQ__EndDate__c < SBQQ__StartDate__c',
+                             {'SBQQ__EndDate__c': '2026-06-01', 'SBQQ__StartDate__c': '2026-01-01'}))
+
+    def test_iso_date_gte(self):
+        self.assertTrue(run('SBQQ__EndDate__c >= SBQQ__StartDate__c',
+                            {'SBQQ__EndDate__c': '2026-12-01', 'SBQQ__StartDate__c': '2026-01-01'}))
+
+    def test_us_display_date_comparison(self):
+        # DOM-scraped display format.
+        self.assertTrue(run('a < b', {'a': '1/1/2026', 'b': '6/1/2026'}))
+
+    def test_datetime_comparison(self):
+        self.assertTrue(run('a < b', {'a': '2026-01-15T10:30:00Z', 'b': '2026-01-15T18:00:00Z'}))
+
+    def test_blank_date_comparison_is_false(self):
+        # A blank operand makes the comparison false (SF blank semantics).
+        self.assertFalse(run('a < b', {'a': None, 'b': '2026-06-01'}))
+
+    def test_numbers_still_compare_numerically(self):
+        # The date path must not disturb numeric comparison.
+        self.assertTrue(run('a < b', {'a': 3, 'b': 5}))
+        self.assertFalse(run('a < b', {'a': 5, 'b': 3}))
+
+
 class StringEscapeTests(unittest.TestCase):
     r"""SF string literals unescape \" \' \\ . Found via per-rule replay: a rule
     CONTAINS(Notes, "\"verbatim\"") must match a field holding the real value
@@ -450,3 +485,22 @@ class SweepFindings_2026_05_25_0754(unittest.TestCase):
         result = run("ISNULL(TextField__c)", {'TextField__c': None},
                      field_types={'TextField__c': 'string'})
         self.assertEqual(result, False)
+
+
+class ReplayFindings_2026_05_26_0129(unittest.TestCase):
+    """Auto-generated from per-rule replay 2026-05-26-0129. Each asserts
+    quopilot's fired/not-fired verdict for a rule matches Salesforce's
+    observed verdict on a record. Failing-first — turns green when the
+    formula.py fix lands. Review before committing."""
+
+    @unittest.skip("open finding: percent-field representation. RenewalUpliftRate "
+                   "is a percent field; SF evaluates 1.1 as 0.011 in formula context "
+                   "(TAN small -> no fire), quopilot uses raw 1.1 (TAN>ACOS(0) -> fires). "
+                   "Fix = scale percent-typed fields by /100 on read (needs field_types, "
+                   "like the text-null handling). Un-skip when that lands.")
+    def test_replay_Comprehensive_Quote_Stress_Test_1(self):
+        # SF fired []; quopilot fired ['Comprehensive_Quote_Stress_Test'] (false_positive)
+        # after={'SBQQ__RenewalUpliftRate__c': 1.1} before={}
+        record = {'ApprovalStatus__c': None, 'ReferralCode__c': None, 'SBQQ__BillingCity__c': 'San Diego', 'SBQQ__BillingFrequency__c': None, 'SBQQ__BillingName__c': 'Acme', 'SBQQ__BillingPostalCode__c': None, 'SBQQ__BillingStreet__c': None, 'SBQQ__EndDate__c': None, 'SBQQ__Introduction__c': None, 'SBQQ__Key__c': 'QATESTKEY01', 'SBQQ__MasterContract__c': None, 'SBQQ__MasterEvergreenContract__c': None, 'SBQQ__Notes__c': None, 'SBQQ__PaymentTerms__c': 'Net 30', 'SBQQ__Primary__c': True, 'SBQQ__RenewalTerm__c': None, 'SBQQ__RenewalUpliftRate__c': 1.1, 'SBQQ__ShippingCountry__c': 'US', 'SBQQ__ShippingName__c': 'Acme', 'SBQQ__ShippingStreet__c': None, 'SBQQ__StartDate__c': None, 'SBQQ__Status__c': 'Draft', 'SBQQ__SubscriptionTerm__c': None, 'SBQQ__Type__c': 'Quote', 'SubmittedDate__c': None, '_prior': {'ApprovalStatus__c': None, 'ReferralCode__c': None, 'SBQQ__BillingCity__c': 'San Diego', 'SBQQ__BillingFrequency__c': None, 'SBQQ__BillingName__c': 'Acme', 'SBQQ__BillingPostalCode__c': None, 'SBQQ__BillingStreet__c': None, 'SBQQ__EndDate__c': None, 'SBQQ__Introduction__c': None, 'SBQQ__Key__c': 'QATESTKEY01', 'SBQQ__MasterContract__c': None, 'SBQQ__MasterEvergreenContract__c': None, 'SBQQ__Notes__c': None, 'SBQQ__PaymentTerms__c': 'Net 30', 'SBQQ__Primary__c': True, 'SBQQ__RenewalTerm__c': None, 'SBQQ__RenewalUpliftRate__c': None, 'SBQQ__ShippingCountry__c': 'US', 'SBQQ__ShippingName__c': 'Acme', 'SBQQ__ShippingStreet__c': None, 'SBQQ__StartDate__c': None, 'SBQQ__Status__c': 'Draft', 'SBQQ__SubscriptionTerm__c': None, 'SBQQ__Type__c': 'Quote', 'SubmittedDate__c': None}, '_field_types': {'ApprovalStatus__c': 'picklist', 'ReferralCode__c': 'string', 'SBQQ__Account__c': 'reference', 'SBQQ__BillingCity__c': 'string', 'SBQQ__BillingFrequency__c': 'picklist', 'SBQQ__BillingName__c': 'string', 'SBQQ__BillingPostalCode__c': 'string', 'SBQQ__BillingStreet__c': 'textarea', 'SBQQ__EndDate__c': 'date', 'SBQQ__Introduction__c': 'textarea', 'SBQQ__Key__c': 'string', 'SBQQ__MasterContract__c': 'reference', 'SBQQ__MasterEvergreenContract__c': 'reference', 'SBQQ__Notes__c': 'textarea', 'SBQQ__PaymentTerms__c': 'picklist', 'SBQQ__Primary__c': 'boolean', 'SBQQ__RenewalTerm__c': 'double', 'SBQQ__RenewalUpliftRate__c': 'percent', 'SBQQ__ShippingCountry__c': 'string', 'SBQQ__ShippingName__c': 'string', 'SBQQ__ShippingStreet__c': 'textarea', 'SBQQ__StartDate__c': 'date', 'SBQQ__Status__c': 'picklist', 'SBQQ__SubscriptionTerm__c': 'double', 'SBQQ__Type__c': 'picklist', 'SubmittedDate__c': 'date', 'SubmittedUser__c': 'reference'}}
+        result = evaluate(parse_formula('OR(\n    AND(\n        SBQQ__Primary__c == TRUE,\n        CASE(TEXT(SBQQ__Status__c), "In Review", 1, "Denied", 1, "Rejected", 1, 0) = 1\n    ),\n    IF(\n        NOT(ISBLANK(SBQQ__StartDate__c)) && NOT(ISBLANK(SBQQ__EndDate__c)) && SBQQ__EndDate__c >= SBQQ__StartDate__c,\n        AND(\n            SBQQ__SubscriptionTerm__c > 0,\n            MOD(SBQQ__SubscriptionTerm__c, 12) <> 0,\n            ISPICKVAL(SBQQ__BillingFrequency__c, "Annual")\n        ),\n        FALSE\n    ),\n    AND(\n        NOT(ISNULL(SBQQ__RenewalUpliftRate__c)),\n        -(COS(0) + SIN(PI() / 2)) - ATAN(1) * 4 + ASIN(1) * 2 < 2 ^ 2 ^ 1,\n        TAN(SBQQ__RenewalUpliftRate__c) > ACOS(0)\n    ),\n    OR(\n        UPPER(TRIM(SBQQ__BillingName__c)) <> UPPER(TRIM(SBQQ__ShippingName__c)),\n        LEN(LOWER(SBQQ__BillingStreet__c & " | " & SBQQ__ShippingStreet__c)) > 255,\n        LEFT(SBQQ__BillingPostalCode__c, 1) == "0" && RIGHT(SBQQ__BillingPostalCode__c, 1) == "0",\n        MID(NULLVALUE(SBQQ__ShippingCountry__c, "US"), 1, 2) <> "US",\n        REVERSE(LPAD(RPAD(SBQQ__BillingCity__c, 20, "."), 30, "*")) == "",\n        SUBSTITUTE(SBQQ__Notes__c, "TODO", "DONE") <> SBQQ__Notes__c,\n        FIND("urgent", LOWER(SBQQ__Notes__c & BR() & SBQQ__Introduction__c), 1) > 0,\n        BEGINS(SBQQ__Introduction__c, "DRAFT:"),\n        CONTAINS(SBQQ__Notes__c, "\\"verbatim\\"")\n    ),\n    OR(\n        REGEX(SBQQ__Key__c, "^[A-Z0-9]{8,}$") == FALSE,\n        ISPICKVAL(SBQQ__PaymentTerms__c, "Net 90"),\n        AND(NOT(ISBLANK(ReferralCode__c)), NOT(ISNUMBER(ReferralCode__c))),\n        VALUE(ReferralCode__c) > 999999\n    ),\n    OR(\n        AND(\n            NOT(ISNEW()),\n            ISCHANGED(SBQQ__Status__c),\n            TEXT(PRIORVALUE(SBQQ__Status__c)) == "Approved",\n            TEXT(SBQQ__Status__c) <> "Approved"\n        ),\n        AND(\n            NOT(ISNEW()),\n            ISCHANGED(SBQQ__Primary__c),\n            PRIORVALUE(SBQQ__Primary__c) == TRUE\n        )\n    ),\n    AND(\n        LEN(CASESAFEID(SBQQ__Account__c)) <> 18,\n        IF(\n            ISPICKVAL(SBQQ__Type__c, "Renewal"),\n            SBQQ__RenewalTerm__c <= 0 || ISNULL(SBQQ__MasterContract__c),\n            IF(\n                ISPICKVAL(SBQQ__Type__c, "Amendment"),\n                ISNULL(SBQQ__MasterContract__c) && ISNULL(SBQQ__MasterEvergreenContract__c),\n                FALSE\n            )\n        )\n    ),\n    AND(\n        TEXT(ApprovalStatus__c) == "Approved",\n        OR(\n            ISNULL(SubmittedDate__c),\n            ISNULL(SubmittedUser__c),\n            ISBLANK(TEXT(ApprovalStatus__c))\n        )\n    )\n)'), record, is_new=False)
+        self.assertEqual(bool(result), False)

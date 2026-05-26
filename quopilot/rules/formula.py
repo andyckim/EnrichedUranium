@@ -15,6 +15,7 @@ import re
 import sys
 import json
 import xml.etree.ElementTree as ET
+from datetime import date, datetime
 import requests
 
 log = logging.getLogger("quopilot.rules.formula")
@@ -311,6 +312,35 @@ def _try_to_num(v):
         return None
 
 
+def _try_to_date(v):
+    """Parse a value as a date/datetime for chronological comparison, or None.
+
+    Handles native date/datetime, ISO ("2026-01-01", "2026-01-15T10:30:00Z"),
+    and the US display form the DOM scraper surfaces ("5/20/2026"). Returns None
+    for anything unparseable (including plain numbers — a date string never
+    parses as a number and vice versa, so the comparison operators can try
+    numeric first, then date, without the two paths colliding)."""
+    if isinstance(v, datetime):
+        return v
+    if isinstance(v, date):
+        return datetime(v.year, v.month, v.day)
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s[:-1] if s.endswith('Z') else s)
+    except ValueError:
+        pass
+    for fmt in ("%m/%d/%Y", "%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
 def _to_num(v):
     """Coerce a value to a number for numeric comparisons and arithmetic.
 
@@ -378,7 +408,18 @@ def evaluate(node, record, is_new=True):
             ln = _try_to_num(left)
             rn = _try_to_num(right)
             if ln is None or rn is None:
-                return False if node.op in ('<', '>', '<=', '>=') else None
+                # Date/datetime comparison (e.g. EndDate < StartDate). Numbers
+                # don't parse as dates and vice versa, so this only engages when
+                # both operands are dates and neither is numeric. Arithmetic ops
+                # don't get a date path — adding to a date isn't meaningful here.
+                if node.op in ('<', '>', '<=', '>='):
+                    ld, rd = _try_to_date(left), _try_to_date(right)
+                    if ld is not None and rd is not None:
+                        ln, rn = ld, rd
+                    else:
+                        return False   # blank or incomparable operand
+                else:
+                    return None        # arithmetic on a blank → blank
             if node.op == '<':
                 return ln < rn
             if node.op == '>':

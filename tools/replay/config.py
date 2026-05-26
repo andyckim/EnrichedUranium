@@ -12,7 +12,9 @@ OBJECT_TYPE = "SBQQ__Quote__c"
 API_VERSION = "66.0"
 
 # Throwaway test-bed records (created in testtest, namespaced for cleanup).
-TEST_QUOTE_ID = "a0qbm00000H7l6rAAB"
+# Recreated after the original got stuck in Status=Approved by a change-detection
+# test (the "can't un-approve" rule blocks resets out of Approved).
+TEST_QUOTE_ID = "a0qbm00000H7ontAAB"
 TEST_ACCOUNT_ID = "001bm000027Ea0AAAS"
 TEST_OPP_ID = "006bm00000ROid3AAD"
 
