@@ -711,6 +711,242 @@ def _humanize_field(name, label_map=None):
     return re.sub(r'_+', ' ', base).strip()
 
 
+def _field_label(node, label_map=None):
+    """Return a title-cased field label for FieldRef or TEXT(FieldRef)."""
+    if isinstance(node, FieldRef):
+        label = _humanize_field(node.name, label_map)
+    elif isinstance(node, FuncCall) and node.name == 'TEXT' and node.args:
+        label = _field_label(node.args[0], label_map)
+    else:
+        label = describe_formula(node, label_map)
+    if not label:
+        return label
+    return label[0].upper() + label[1:] if len(label) > 1 else label.upper()
+
+
+def _field_as_subject(node, label_map=None):
+    """Return a field phrase as a sentence subject, e.g. 'The Status'."""
+    label = _field_label(node, label_map)
+    if not label:
+        return label
+    return f"The {label}"
+
+
+def _display_value(node, label_map=None):
+    """Format a value for end-user display (no formula quotes or true/false jargon)."""
+    if isinstance(node, Literal):
+        if isinstance(node.value, str):
+            return node.value
+        if node.value is True:
+            return 'Yes'
+        if node.value is False:
+            return 'No'
+        if node.value is None:
+            return 'empty'
+        return str(node.value)
+    return describe_formula(node, label_map)
+
+
+def _prior_value_phrase(field_node, label_map=None, *, capital_the=False):
+    """e.g. 'the previous value of Status' or 'The previous value of Status'."""
+    prefix = 'The' if capital_the else 'the'
+    return f"{prefix} previous value of {_field_label(field_node, label_map)}"
+
+
+def _join_and_clauses(parts):
+    """Join triggered AND clauses into readable prose."""
+    if not parts:
+        return ''
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2:
+        return f"{parts[0]}, and {parts[1]}"
+    return '; '.join(parts[:-1]) + f', and {parts[-1]}'
+
+
+def _join_or_clauses(parts):
+    """Join OR branches for end-user display."""
+    if not parts:
+        return ''
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2:
+        return f"either {parts[0]}, or {parts[1]}"
+    return 'any of the following apply: ' + '; '.join(parts[:-1]) + f'; or {parts[-1]}'
+
+
+_OBJECT_LABELS = {
+    'SBQQ__Quote__c': 'Quote',
+    'Account': 'Account',
+    'Opportunity': 'Opportunity',
+    'Contact': 'Contact',
+    'Lead': 'Lead',
+}
+
+# Field API names and page labels used as the human-facing record title, in priority order.
+_RECORD_TITLE_KEYS = {
+    'SBQQ__Quote__c': ['Name', 'Quote Number'],
+    'Account': ['Name'],
+    'Opportunity': ['Name'],
+    'Contact': ['Name'],
+    'Lead': ['Name'],
+}
+
+
+def _object_display_label(object_type):
+    if not object_type:
+        return 'Record'
+    if object_type in _OBJECT_LABELS:
+        return _OBJECT_LABELS[object_type]
+    return _humanize_field(object_type)
+
+
+def _record_display_name(record, object_type=None):
+    """Best display name for the row (e.g. quote number Q-00055)."""
+    if not record:
+        return None
+    object_type = object_type or record.get('attributes', {}).get('type')
+    candidates = list(_RECORD_TITLE_KEYS.get(object_type, ['Name']))
+    if 'Name' not in candidates:
+        candidates.append('Name')
+    seen = set()
+    for key in candidates:
+        if key in seen:
+            continue
+        seen.add(key)
+        val = record.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _record_context_prefix(record, label_map=None):
+    """Opening phrase anchoring the error to a specific row, e.g. 'On the Quote: Q-00055'."""
+    if not record:
+        return 'On an existing record'
+    object_type = record.get('attributes', {}).get('type')
+    obj_label = _object_display_label(object_type)
+    name = _record_display_name(record, object_type)
+    if name:
+        return f"On the {obj_label}: {name}"
+    if object_type:
+        return f"On this {obj_label.lower()}"
+    return 'On an existing record'
+
+
+def _apply_record_context_to_description(description, record, label_map=None):
+    """Prepend object/record identity when the branch text is field-only (no 'On …' yet)."""
+    if not description or not record:
+        return description
+    prefix = _record_context_prefix(record, label_map)
+    if not prefix:
+        return description
+    if description.startswith(prefix) or description.startswith('On '):
+        return description
+    rest = description
+    if rest.startswith('The '):
+        rest = 'the ' + rest[4:]
+    elif rest and rest[0].isupper():
+        rest = rest[0].lower() + rest[1:]
+    return f"{prefix}, {rest}"
+
+
+def _describe_branch(branch_node, label_map=None, record=None):
+    """Plain-English branch description, including object and record name when known."""
+    description = describe_formula(branch_node, label_map, record)
+    return _apply_record_context_to_description(description, record, label_map)
+
+
+def _is_not_isnew(node):
+    if isinstance(node, FuncCall) and node.name == 'NOT' and len(node.args) == 1:
+        inner = node.args[0]
+        return isinstance(inner, FuncCall) and inner.name == 'ISNEW'
+    if isinstance(node, UnaryOp) and node.op == '!':
+        return isinstance(node.operand, FuncCall) and node.operand.name == 'ISNEW'
+    return False
+
+
+def _picklist_field_from_node(node):
+    """Return FieldRef from field, TEXT(field), or PRIORVALUE(field)."""
+    if isinstance(node, FieldRef):
+        return node
+    if isinstance(node, FuncCall):
+        if node.name in ('TEXT', 'PRIORVALUE') and node.args:
+            return _picklist_field_from_node(node.args[0])
+    return None
+
+
+def _extract_text_picklist_compare(node, op):
+    """Parse TEXT(field)==val or TEXT(PRIORVALUE(field))==val. Returns (FieldRef, str) or None."""
+    if not isinstance(node, BinOp) or node.op not in ('=', '==', '!=', '<>'):
+        return None
+    if op == '=' and node.op not in ('=', '=='):
+        return None
+    if op == '!=' and node.op not in ('!=', '<>'):
+        return None
+    if not isinstance(node.right, Literal) or not isinstance(node.right.value, str):
+        return None
+    left = node.left
+    if isinstance(left, FuncCall) and left.name == 'TEXT' and left.args:
+        left = left.args[0]
+    field = _picklist_field_from_node(left)
+    if field is None:
+        return None
+    return field, node.right.value
+
+
+def _describe_picklist_reverted_on_update(node, label_map=None, record=None):
+    """AND(NOT(ISNEW()), ISCHANGED(f), TEXT(PRIORVALUE(f))==v, TEXT(f)<>v) → one sentence."""
+    if not (isinstance(node, FuncCall) and node.name == 'AND' and len(node.args) == 4):
+        return None
+    a = node.args
+    if not _is_not_isnew(a[0]):
+        return None
+    if not (isinstance(a[1], FuncCall) and a[1].name == 'ISCHANGED' and len(a[1].args) == 1):
+        return None
+    field = _picklist_field_from_node(a[1].args[0])
+    if field is None:
+        return None
+    prior = _extract_text_picklist_compare(a[2], '=')
+    current = _extract_text_picklist_compare(a[3], '!=')
+    if prior is None or current is None or prior[0].name != field.name or current[0].name != field.name:
+        return None
+    if prior[1] != current[1]:
+        return None
+    label = _field_label(field, label_map)
+    value = prior[1]
+    prefix = _record_context_prefix(record, label_map)
+    return f"{prefix}, {label} was changed from {value} to a different value."
+
+
+def _describe_primary_unchecked_on_update(node, label_map=None, record=None):
+    """AND(NOT(ISNEW()), ISCHANGED(Primary), PRIORVALUE(Primary)==TRUE) → one sentence."""
+    if not (isinstance(node, FuncCall) and node.name == 'AND' and len(node.args) == 3):
+        return None
+    a = node.args
+    if not _is_not_isnew(a[0]):
+        return None
+    if not (isinstance(a[1], FuncCall) and a[1].name == 'ISCHANGED' and len(a[1].args) == 1):
+        return None
+    field = _picklist_field_from_node(a[1].args[0])
+    if field is None:
+        return None
+    if not (isinstance(a[2], BinOp) and a[2].op in ('=', '==')):
+        return None
+    left = a[2].left
+    if isinstance(left, FuncCall) and left.name == 'PRIORVALUE' and left.args:
+        pv_field = _picklist_field_from_node(left.args[0])
+    else:
+        return None
+    if pv_field is None or pv_field.name != field.name:
+        return None
+    if not (isinstance(a[2].right, Literal) and a[2].right.value is True):
+        return None
+    label = _field_label(field, label_map)
+    prefix = _record_context_prefix(record, label_map)
+    return f"{prefix}, {label} was unchecked (it was previously the primary quote)."
+
+
 def _get_field_name(node):
     """Return the field API name if node is a FieldRef or TEXT(FieldRef), else None."""
     if isinstance(node, FieldRef):
@@ -834,7 +1070,10 @@ def _describe_case_match(case_node, match_val, lm=None):
     if len(a) < 3:
         return None
 
-    field = describe_formula(a[0], lm)
+    if isinstance(a[0], FieldRef):
+        field = _field_as_subject(a[0], lm)
+    else:
+        field = describe_formula(a[0], lm)
 
     if not isinstance(match_val, Literal):
         return None
@@ -844,14 +1083,14 @@ def _describe_case_match(case_node, match_val, lm=None):
     while i < len(a) - 1:
         result = a[i + 1]
         if isinstance(result, Literal) and result.value == match_val.value:
-            matching.append(describe_formula(a[i], lm))
+            matching.append(a[i])
         i += 2
 
     if not matching:
         return None
     if len(matching) == 1:
-        return f"{field} is {matching[0]}"
-    return f"{field} is one of {', '.join(matching)}"
+        return f"{field} is {_display_value(matching[0], lm)}"
+    return f"{field} is one of {', '.join(_display_value(m, lm) for m in matching)}"
 
 
 _VIOLATION_TO_REQUIREMENT = {
@@ -883,43 +1122,69 @@ def _describe_requirement(node, field_name, lm):
     if not isinstance(node, BinOp) or node.op not in _VIOLATION_TO_REQUIREMENT:
         return None
     if isinstance(node.left, FieldRef) and node.left.name == field_name:
-        return f"{describe_formula(node.left, lm)} {_VIOLATION_TO_REQUIREMENT[node.op]} {describe_formula(node.right, lm)}"
+        return (
+            f"{_field_as_subject(node.left, lm)} "
+            f"{_VIOLATION_TO_REQUIREMENT[node.op]} {_display_value(node.right, lm)}"
+        )
     return None
 
 
-def describe_formula(node, label_map=None):
+_INVERTED_OPS = {
+    '=': '!=', '==': '!=', '!=': '=', '<>': '=',
+    '<': '>=', '>': '<=', '<=': '>', '>=': '<',
+}
+
+
+def _describe_negation(inner, lm):
+    """Plain-English for NOT(x) or !x using contextual phrasing when possible."""
+    if isinstance(inner, BinOp) and inner.op in _INVERTED_OPS:
+        return describe_formula(BinOp(_INVERTED_OPS[inner.op], inner.left, inner.right), lm)
+    if isinstance(inner, FuncCall):
+        n = inner.name
+        a = inner.args
+        if n == 'ISNEW':
+            return "The record is not new"
+        if n in ('ISBLANK', 'ISNULL') and len(a) == 1:
+            return f"{_field_as_subject(a[0], lm)} is not empty"
+        if n == 'ISPICKVAL' and len(a) == 2:
+            return f"{_field_as_subject(a[0], lm)} is not {_display_value(a[1], lm)}"
+        if n == 'ISCHANGED' and len(a) == 1:
+            return f"{_field_label(a[0], lm)} was not changed"
+        if n == 'BEGINS' and len(a) == 2:
+            return (
+                f"{_field_as_subject(a[0], lm)} does not start with "
+                f"{_display_value(a[1], lm)}"
+            )
+        if n == 'CONTAINS' and len(a) == 2:
+            return (
+                f"{_field_as_subject(a[0], lm)} does not contain "
+                f"{_display_value(a[1], lm)}"
+            )
+    inner_desc = describe_formula(inner, lm)
+    return f"This requirement is not met: {inner_desc}"
+
+
+def describe_formula(node, label_map=None, record=None):
     """Walk an AST and return a plain-English description of the condition.
 
     Args:
         node: An AST node from parse_formula().
         label_map: Optional dict mapping API field names to display labels.
+        record: Optional Salesforce row dict for record-specific phrasing.
     """
     lm = label_map
 
     if isinstance(node, Literal):
-        if node.value is True:
-            return "true"
-        if node.value is False:
-            return "false"
-        if node.value is None:
-            return "blank"
-        if isinstance(node.value, str):
-            return f'"{node.value}"'
-        return str(node.value)
+        return _display_value(node, lm)
 
     if isinstance(node, FieldRef):
-        return _humanize_field(node.name, lm)
+        return _field_label(node, lm)
 
     if isinstance(node, UnaryOp):
-        if node.op == '!' and isinstance(node.operand, FuncCall) and node.operand.name == 'ISPICKVAL':
-            field = describe_formula(node.operand.args[0], lm)
-            val = describe_formula(node.operand.args[1], lm)
-            return f"{field} is not set to {val}"
-        inner = describe_formula(node.operand, lm)
         if node.op == '!':
-            return f"it is not the case that {inner}"
+            return _describe_negation(node.operand, lm)
         if node.op == '-':
-            return f"negative {inner}"
+            return f"a negative {describe_formula(node.operand, lm)}"
 
     if isinstance(node, BinOp):
         if node.op == '=' and isinstance(node.left, FuncCall) and node.left.name == 'CASE':
@@ -930,24 +1195,59 @@ def describe_formula(node, label_map=None):
         if node.op == '=' and isinstance(node.left, FuncCall) and node.left.name == 'REGEX':
             if isinstance(node.right, Literal) and node.right.value is False:
                 a = node.left.args
-                field = describe_formula(a[0], lm)
+                field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
                 plain = _regex_to_plain_english(a[1].value) if isinstance(a[1], Literal) and isinstance(a[1].value, str) else describe_formula(a[1], lm)
-                return f"{field} does not match {plain}"
+                return f"{field} is not in the required format ({plain})"
 
         if node.op == '=' and isinstance(node.right, Literal) and isinstance(node.right.value, bool):
-            field = describe_formula(node.left, lm)
+            field = _field_as_subject(node.left, lm) if isinstance(node.left, FieldRef) else describe_formula(node.left, lm)
             return f"{field} is {'checked' if node.right.value else 'unchecked'}"
         if node.op == '!=' and isinstance(node.right, Literal) and isinstance(node.right.value, bool):
-            field = describe_formula(node.left, lm)
+            field = _field_as_subject(node.left, lm) if isinstance(node.left, FieldRef) else describe_formula(node.left, lm)
             return f"{field} is {'unchecked' if node.right.value else 'checked'}"
+
+        if isinstance(node.left, FuncCall) and node.left.name == 'MOD' and len(node.left.args) == 2:
+            if isinstance(node.right, Literal) and node.right.value == 0 and node.op in ('!=', '<>'):
+                field = _field_as_subject(node.left.args[0], lm) if isinstance(node.left.args[0], FieldRef) else describe_formula(node.left.args[0], lm)
+                divisor = _display_value(node.left.args[1], lm)
+                return f"{field} is not a multiple of {divisor}"
+
+        if isinstance(node.left, FuncCall) and node.left.name == 'FIND' and len(node.left.args) >= 2:
+            if isinstance(node.right, Literal) and node.right.value == 0 and node.op == '>':
+                return describe_formula(node.left, lm)
+
+        if isinstance(node.left, FuncCall) and node.left.name == 'LEN' and len(node.left.args) == 1:
+            if isinstance(node.right, Literal) and node.op == '>':
+                field = _field_as_subject(node.left.args[0], lm) if isinstance(node.left.args[0], FieldRef) else describe_formula(node.left.args[0], lm)
+                limit = _display_value(node.right, lm)
+                return f"{field} is longer than {limit} characters"
+
+        if node.op in ('=', '==', '!=', '<>') and isinstance(node.right, Literal):
+            inner = node.left
+            if isinstance(inner, FuncCall) and inner.name == 'TEXT' and inner.args:
+                inner = inner.args[0]
+            subject = None
+            if isinstance(inner, FuncCall) and inner.name == 'PRIORVALUE' and inner.args:
+                field = inner.args[0]
+                val = _display_value(node.right, lm)
+                label = _field_label(field, lm)
+                if node.op in ('!=', '<>'):
+                    return f"{label} was not previously {val}"
+                return f"{label} was previously {val}"
+            elif isinstance(inner, FieldRef):
+                subject = _field_as_subject(inner, lm)
+                val = _display_value(node.right, lm)
+                if node.op in ('!=', '<>'):
+                    return f"{subject} is no longer {val}"
+                return f"{subject} is {val}"
 
         left = describe_formula(node.left, lm)
         right = describe_formula(node.right, lm)
 
         if node.op == '&&':
-            return f"{left}, and {right}"
+            return _join_and_clauses([left, right])
         if node.op == '||':
-            return f"either {left}, or {right}"
+            return _join_or_clauses([left, right])
         if node.op == '=':
             return f"{left} is {right}"
         if node.op == '!=':
@@ -965,28 +1265,35 @@ def describe_formula(node, label_map=None):
         if node.op == '-':
             return f"{left} minus {right}"
         if node.op == '*':
-            return f"{left} times {right}"
+            return f"{left} multiplied by {right}"
         if node.op == '/':
             return f"{left} divided by {right}"
         if node.op == '&':
-            return f"{left} concatenated with {right}"
+            return f"{left} combined with {right}"
         if node.op == '^':
-            return f"{left} to the power of {right}"
+            return f"{left} raised to the power of {right}"
 
     if isinstance(node, FuncCall):
         n = node.name
         a = node.args
 
         if n == 'ISNEW':
-            return "the record is being created"
+            return "This is a new record"
 
         if n == 'ISPICKVAL':
-            return f"{describe_formula(a[0], lm)} is set to {describe_formula(a[1], lm)}"
+            return f"{_field_as_subject(a[0], lm)} is {_display_value(a[1], lm)}"
 
         if n == 'TEXT':
             return describe_formula(a[0], lm)
 
         if n == 'AND':
+            compound = (
+                _describe_picklist_reverted_on_update(node, lm, record)
+                or _describe_primary_unchecked_on_update(node, lm, record)
+            )
+            if compound:
+                return compound
+
             # Detect AND(NOT(ISBLANK(X)), <X violation>, ...) and reframe as a requirement.
             for i, arg in enumerate(a):
                 field_name = _not_blank_field_name(arg)
@@ -995,34 +1302,23 @@ def describe_formula(node, label_map=None):
                 others = [x for j, x in enumerate(a) if j != i]
                 requirements = [_describe_requirement(x, field_name, lm) for x in others]
                 if requirements and all(r is not None for r in requirements):
-                    field_label = _humanize_field(field_name, lm)
-                    return f"If {field_label} is not blank, {' and '.join(requirements)}"
+                    field_label = _field_as_subject(FieldRef(field_name), lm)
+                    return f"When {field_label} has a value, {' and '.join(requirements)}"
                 break
 
             blank_args = [x for x in a if isinstance(x, FuncCall) and x.name in ('ISBLANK', 'ISNULL')]
             guard_args = [x for x in a if x not in blank_args]
             if blank_args and guard_args:
-                guards = ', '.join(describe_formula(x, lm) for x in guard_args)
-                field = describe_formula(blank_args[0].args[0], lm)
-                return f"If {guards}, {field} cannot be blank"
-            parts = [describe_formula(x, lm) for x in a]
-            if len(parts) == 2:
-                return f"{parts[0]}, and {parts[1]}"
-            return ', '.join(parts[:-1]) + f', and {parts[-1]}'
+                guards = _join_and_clauses([describe_formula(x, lm) for x in guard_args])
+                field = _field_as_subject(blank_args[0].args[0], lm)
+                return f"When {guards}, {field} must have a value"
+            return _join_and_clauses([describe_formula(x, lm) for x in a])
 
         if n == 'OR':
-            parts = [describe_formula(x, lm) for x in a]
-            if len(parts) == 2:
-                return f"either {parts[0]}, or {parts[1]}"
-            return 'either ' + ', '.join(parts[:-1]) + f', or {parts[-1]}'
+            return _join_or_clauses([describe_formula(x, lm) for x in a])
 
         if n == 'NOT':
-            inner = a[0]
-            if isinstance(inner, FuncCall) and inner.name == 'ISPICKVAL':
-                field = describe_formula(inner.args[0], lm)
-                val = describe_formula(inner.args[1], lm)
-                return f"{field} is not set to {val}"
-            return f"it is not the case that {describe_formula(inner, lm)}"
+            return _describe_negation(a[0], lm)
 
         if n == 'IF':
             cond = describe_formula(a[0], lm)
@@ -1032,27 +1328,36 @@ def describe_formula(node, label_map=None):
                 return cond
             then = describe_formula(a[1], lm)
             els = describe_formula(a[2], lm)
-            return f"if {cond} then {then}, otherwise {els}"
+            return f"When {cond}, {then}; otherwise {els}"
 
         if n in ('ISBLANK', 'ISNULL'):
-            return f"{describe_formula(a[0], lm)} is blank"
+            return f"{_field_as_subject(a[0], lm)} is empty"
 
         if n == 'LEN':
-            return f"the length of {describe_formula(a[0], lm)}"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"the length of {field}"
 
         if n == 'BEGINS':
-            return f"{describe_formula(a[0], lm)} starts with {describe_formula(a[1], lm)}"
+            return (
+                f"{_field_as_subject(a[0], lm)} starts with "
+                f"{_display_value(a[1], lm)}"
+            )
 
         if n == 'CONTAINS':
-            return f"{describe_formula(a[0], lm)} contains {describe_formula(a[1], lm)}"
+            return (
+                f"{_field_as_subject(a[0], lm)} contains "
+                f"{_display_value(a[1], lm)}"
+            )
 
         if n == 'REGEX':
-            field = describe_formula(a[0], lm)
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
             plain = _regex_to_plain_english(a[1].value) if isinstance(a[1], Literal) and isinstance(a[1].value, str) else describe_formula(a[1], lm)
-            return f"{field} matches {plain}"
+            return f"{field} is in the required format ({plain})"
 
         if n in ('NULLVALUE', 'BLANKVALUE'):
-            return f"{describe_formula(a[0], lm)} (defaulting to {describe_formula(a[1], lm)} if blank)"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            default = _display_value(a[1], lm)
+            return f"{field} uses {default} when empty"
 
         if n == 'CASE':
             field = describe_formula(a[0], lm)
@@ -1076,7 +1381,8 @@ def describe_formula(node, label_map=None):
         if n == 'ROUND':
             return f"{describe_formula(a[0], lm)} rounded to {describe_formula(a[1], lm)} decimal places"
         if n == 'MOD':
-            return f"{describe_formula(a[0], lm)} modulo {describe_formula(a[1], lm)}"
+            left = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"the remainder when {left} is divided by {_display_value(a[1], lm)}"
         if n == 'SQRT':
             return f"the square root of {describe_formula(a[0], lm)}"
         if n == 'MAX':
@@ -1120,38 +1426,49 @@ def describe_formula(node, label_map=None):
         if n == 'MID':
             return f"{describe_formula(a[2], lm)} characters from {describe_formula(a[0], lm)} starting at position {describe_formula(a[1], lm)}"
         if n == 'TRIM':
-            return f"{describe_formula(a[0], lm)} (trimmed)"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"{field} with extra spaces removed"
         if n == 'UPPER':
-            return f"{describe_formula(a[0], lm)} in uppercase"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"{field} in all capitals"
         if n == 'LOWER':
-            return f"{describe_formula(a[0], lm)} in lowercase"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"{field} in all lowercase"
         if n == 'SUBSTITUTE':
-            return f"{describe_formula(a[0], lm)} with {describe_formula(a[1], lm)} replaced by {describe_formula(a[2], lm)}"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return (
+                f"{field} with {_display_value(a[1], lm)} replaced by "
+                f"{_display_value(a[2], lm)}"
+            )
         if n == 'FIND':
-            base = f"the position of {describe_formula(a[0], lm)} in {describe_formula(a[1], lm)}"
-            if len(a) > 2:
-                return f"{base} starting at position {describe_formula(a[2], lm)}"
-            return base
+            needle = _display_value(a[0], lm)
+            haystack = _field_as_subject(a[1], lm) if isinstance(a[1], FieldRef) else describe_formula(a[1], lm)
+            return f"{haystack} contains {needle}"
         if n == 'INCLUDES':
-            return f"{describe_formula(a[0], lm)} includes {describe_formula(a[1], lm)}"
+            return (
+                f"{_field_as_subject(a[0], lm)} includes "
+                f"{_display_value(a[1], lm)}"
+            )
         if n == 'ISNUMBER':
-            return f"{describe_formula(a[0], lm)} is a number"
-        if n == 'RPAD':
-            return f"{describe_formula(a[0], lm)} right-padded to {describe_formula(a[1], lm)} characters"
-        if n == 'LPAD':
-            return f"{describe_formula(a[0], lm)} left-padded to {describe_formula(a[1], lm)} characters"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"{field} must be a number"
+        if n == 'RPAD' or n == 'LPAD':
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"{field} is padded to {_display_value(a[1], lm)} characters"
         if n == 'REVERSE':
-            return f"{describe_formula(a[0], lm)} reversed"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"{field} is reversed"
         if n == 'BR':
             return "a line break"
         if n == 'CASESAFEID':
-            return f"the 18-character ID of {describe_formula(a[0], lm)}"
+            field = _field_as_subject(a[0], lm) if isinstance(a[0], FieldRef) else describe_formula(a[0], lm)
+            return f"{field} does not have a valid record ID"
 
         # ── Change-tracking functions ──
         if n == 'ISCHANGED':
-            return f"{describe_formula(a[0], lm)} has changed"
+            return f"{_field_label(a[0], lm)} was changed"
         if n == 'PRIORVALUE':
-            return f"the prior value of {describe_formula(a[0], lm)}"
+            return _prior_value_phrase(a[0], lm)
 
     return str(node)
 
@@ -1161,7 +1478,7 @@ def describe_rule(formula_str, label_map=None):
     try:
         ast = parse_formula(formula_str)
         description = describe_formula(ast, label_map)
-        return f"This rule triggers when {description}."
+        return f"This rule runs when {description}."
     except Exception:
         return None
 
@@ -1326,7 +1643,7 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
         if not triggered:
             continue
 
-        description = describe_formula(branch, label_map)
+        description = _describe_branch(branch, label_map, record)
 
         fixes = []
         seen_fixes = set()
@@ -1529,6 +1846,61 @@ def explain_validation_errors(errors, object_type=None, rule_count=0):
     return '\n\n'.join(parts)
 
 
+def build_trusted_rule_explanations(record, rules, is_new=True, label_map=None):
+    """Build explanations for rules whose error_message matched Salesforce but evaluate() did not fire.
+
+    Used when page-scraped field values disagree with what Salesforce validated (common with
+    Lightning picklists) but the error banner text still identifies the rule.
+    """
+    results = []
+    for rule in rules:
+        try:
+            ast = parse_formula(rule['formula'])
+        except Exception:
+            continue
+
+        branches_out = []
+        seen_fixes = set()
+        fields = []
+        seen_fields = set()
+
+        for branch_node in flatten_or(ast):
+            description = _describe_branch(branch_node, label_map, record)
+            fixes = []
+            for cond in flatten_and(branch_node):
+                fix = _fix_for_condition(cond, record, label_map)
+                if fix and fix not in seen_fixes:
+                    seen_fixes.add(fix)
+                    fixes.append(fix)
+                for field_name in extract_fields(cond):
+                    if field_name not in seen_fields:
+                        seen_fields.add(field_name)
+                        fields.append({
+                            'api_name': field_name,
+                            'value': record.get(field_name),
+                            'suggestion': fix,
+                        })
+            if description or fixes:
+                branches_out.append({'description': description, 'fixes': fixes})
+
+        if not branches_out:
+            continue
+
+        message = (
+            '\n'.join(b['description'] for b in branches_out if b.get('description'))
+            or rule.get('error_message', '')
+        )
+        results.append({
+            'rule': rule['name'],
+            'error_message': rule.get('error_message', ''),
+            'message': message,
+            'triggered_branches': branches_out,
+            'fields': fields,
+        })
+
+    return results
+
+
 def get_validation_error_details(record, rules, is_new=True, label_map=None):
     """Return structured validation error data for UI rendering.
 
@@ -1639,7 +2011,7 @@ def get_at_risk_details(record, rules, is_new=True, label_map=None):
 
             if len(unsatisfied) == 1:
                 cond = unsatisfied[0]
-                description = describe_formula(cond, label_map)
+                description = describe_formula(cond, label_map, record)
                 at_risk_branches.append({
                     'description': description,
                 })

@@ -6,7 +6,7 @@ Run: python -m pytest tests/ -v
 
 import unittest
 
-from quopilot.rules.formula import parse_formula, evaluate
+from quopilot.rules.formula import parse_formula, evaluate, describe_formula
 
 
 def run(formula, record=None, is_new=True):
@@ -137,6 +137,116 @@ class LogicalFunctionTests(unittest.TestCase):
     def test_priorvalue(self):
         record = {'Rating': 'Hot', '_prior': {'Rating': 'Warm'}}
         self.assertEqual(run('PRIORVALUE(Rating)', record), 'Warm')
+
+
+class DescribeFormulaTests(unittest.TestCase):
+    def test_not_isnew(self):
+        self.assertEqual(
+            describe_formula(parse_formula('NOT(ISNEW())')),
+            'The record is not new',
+        )
+
+    def test_bang_isnew(self):
+        self.assertEqual(
+            describe_formula(parse_formula('!ISNEW()')),
+            'The record is not new',
+        )
+
+    def test_not_isblank(self):
+        self.assertEqual(
+            describe_formula(parse_formula('NOT(ISBLANK(Rating))')),
+            'The Rating is not empty',
+        )
+
+    def test_not_ispickval(self):
+        self.assertEqual(
+            describe_formula(parse_formula('NOT(ISPICKVAL(Rating, "Hot"))')),
+            'The Rating is not Hot',
+        )
+
+    def test_ischanged(self):
+        self.assertEqual(
+            describe_formula(parse_formula('ISCHANGED(Rating)')),
+            'Rating was changed',
+        )
+
+    def test_ischanged_with_label_map(self):
+        self.assertEqual(
+            describe_formula(
+                parse_formula('ISCHANGED(SBQQ__Status__c)'),
+                {'SBQQ__Status__c': 'Status'},
+            ),
+            'Status was changed',
+        )
+
+    def test_status_not_approved(self):
+        self.assertEqual(
+            describe_formula(
+                parse_formula('TEXT(SBQQ__Status__c) <> "Approved"'),
+                {'SBQQ__Status__c': 'Status'},
+            ),
+            'The Status is no longer Approved',
+        )
+
+    def test_approved_status_transition_branch(self):
+        formula = (
+            'AND(NOT(ISNEW()), ISCHANGED(SBQQ__Status__c), '
+            'TEXT(PRIORVALUE(SBQQ__Status__c)) == "Approved", '
+            'TEXT(SBQQ__Status__c) <> "Approved")'
+        )
+        labels = {'SBQQ__Status__c': 'Status'}
+        self.assertEqual(
+            describe_formula(parse_formula(formula), labels),
+            'On an existing record, Status was changed from Approved to a different value.',
+        )
+
+    def test_approved_status_transition_with_record_context(self):
+        formula = (
+            'AND(NOT(ISNEW()), ISCHANGED(SBQQ__Status__c), '
+            'TEXT(PRIORVALUE(SBQQ__Status__c)) == "Approved", '
+            'TEXT(SBQQ__Status__c) <> "Approved")'
+        )
+        labels = {'SBQQ__Status__c': 'Status'}
+        record = {
+            'attributes': {'type': 'SBQQ__Quote__c'},
+            'Name': 'Q-00055',
+            'Quote Number': 'Q-00055',
+        }
+        self.assertEqual(
+            describe_formula(parse_formula(formula), labels, record),
+            'On the Quote: Q-00055, Status was changed from Approved to a different value.',
+        )
+
+    def test_mod_not_multiple(self):
+        self.assertEqual(
+            describe_formula(parse_formula('MOD(Term__c, 12) <> 0')),
+            'The Term is not a multiple of 12',
+        )
+
+
+class RecordContextTests(unittest.TestCase):
+    def test_asia_cant_be_hot_includes_account_name(self):
+        from quopilot.rules.formula import parse_formula, _describe_branch, flatten_or
+
+        formula = (
+            'IF( AND(TEXT(Global_Region__c ) = "Asia" ,ISPICKVAL(Rating, "Hot")),TRUE,FALSE)'
+        )
+        record = {
+            'attributes': {'type': 'Account'},
+            'Name': 'Nvidia',
+            'Global_Region__c': 'Asia',
+            'Rating': 'Hot',
+        }
+        ast = parse_formula(formula)
+        branch = list(flatten_or(ast))[0]
+        desc = _describe_branch(
+            branch,
+            {'Rating': 'Account Rating', 'Global_Region__c': 'Global Region'},
+            record,
+        )
+        self.assertIn('On the Account: Nvidia', desc)
+        self.assertIn('Asia', desc)
+        self.assertIn('Hot', desc)
 
 
 if __name__ == '__main__':

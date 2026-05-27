@@ -26,12 +26,15 @@ from quopilot.metrics import rule_triggers, explain_duration, sync_duration
 from quopilot.rules.formula import (
     explain_validation_errors,
     get_validation_error_details,
+    build_trusted_rule_explanations,
     get_at_risk_details,
     fetch_validation_rules,
     fetch_validation_rules_tooling,
     parse_formula,
     extract_prior_value_fields,
     extract_fields,
+    _record_display_name,
+    _RECORD_TITLE_KEYS,
 )
 
 log = logging.getLogger("quopilot.rules.validation")
@@ -132,6 +135,34 @@ def _attach_persisted_state(record, object_type, record_id, org_id):
         record['_hydrated_fields'] = hydrated
         log.info("Hydrated %d field(s) from Salesforce for %s/%s (off-layout): %s",
                  len(hydrated), object_type, record_id, hydrated)
+
+
+def _hydrate_record_title(record, object_type, record_id, org_id):
+    """Fetch Name (quote number, etc.) when the page scrape did not include the title field."""
+    if record_id is None or _record_display_name(record, object_type):
+        return
+    api_fields = list(_RECORD_TITLE_KEYS.get(object_type, ['Name']))
+    label_map = cache.load_field_metadata(object_type, org_id=org_id) or {}
+    for api in api_fields:
+        if record.get(api):
+            continue
+        for label, mapped_api in label_map.items():
+            if mapped_api == api and record.get(label):
+                record[api] = record[label]
+                break
+    if _record_display_name(record, object_type):
+        return
+    missing = [f for f in api_fields if not record.get(f)]
+    if not missing:
+        return
+    persisted = _fetch_persisted_values(record_id, object_type, missing, org_id)
+    for api in api_fields:
+        val = persisted.get(api)
+        if val is not None and str(val).strip():
+            record[api] = val
+            for label, mapped_api in label_map.items():
+                if mapped_api == api:
+                    record[label] = val
 
 
 def _mark_unfixable_errors(errors, record):
@@ -299,7 +330,24 @@ def _get_cached_label_map(object_type, org_id=None):
 
 # ── Payload processing (reads from cache only) ──
 
-def payload_to_record(payload):
+def _fuzzy_map_labels(record, label_map):
+    """Map leftover label keys to API names when Lightning labels differ slightly."""
+    skip = {'attributes', 'Id', '_prior', '_hydrated_fields'}
+    known_apis = set(label_map.values())
+    for key in list(record):
+        if key in skip or key in known_apis or key.startswith('_'):
+            continue
+        key_norm = key.lower().replace(' ', '')
+        for label, api_name in label_map.items():
+            if api_name in record:
+                continue
+            label_norm = label.lower().replace(' ', '')
+            if key_norm == label_norm or key_norm.endswith(label_norm) or label_norm.endswith(key_norm):
+                record[api_name] = record[key]
+                break
+
+
+def payload_to_record(payload, label_map=None):
     """Convert a content.js payload into a Salesforce record dict."""
     object_type = payload.get("objectType")
     record_id = payload.get("recordId")
@@ -309,15 +357,144 @@ def payload_to_record(payload):
             "type": object_type,
             "url": f"/services/data/{API_VERSION}/sobjects/{object_type}/{record_id}",
         },
-        "Id": record_id,
     }
+    if record_id:
+        record["Id"] = record_id
 
     for field in payload.get("allFields", []):
+        value = field.get("value")
+        api = field.get("apiName") or field.get("api_name")
+        if api:
+            record[api] = value
         label = field.get("label")
         if label:
-            record[label] = field.get("value")
+            record[label] = value
+
+    if label_map:
+        for label, api_name in label_map.items():
+            if label in record and api_name not in record:
+                record[api_name] = record[label]
+        _fuzzy_map_labels(record, label_map)
 
     return record
+
+
+def _formula_fields_for_rules(rules):
+    """Union of field API names referenced across the given rules' formulas."""
+    fields = set()
+    for rule in rules:
+        try:
+            fields |= extract_fields(parse_formula(rule.get("formula", "")))
+        except Exception:
+            pass
+    return sorted(fields)
+
+
+def _merge_record_title_fields(target, source, object_type, api_to_label=None):
+    """Copy display title fields onto target so explain text can name the record."""
+    if not source or not target:
+        return
+    title_apis = set(_RECORD_TITLE_KEYS.get(object_type, ['Name']))
+    title_apis.add('Name')
+    for api in title_apis:
+        val = source.get(api)
+        if val is not None and str(val).strip() and not target.get(api):
+            target[api] = val
+    if api_to_label:
+        for api in title_apis:
+            label = api_to_label.get(api)
+            if not label:
+                continue
+            val = source.get(label)
+            if val is not None and str(val).strip() and not target.get(api):
+                target[api] = val
+
+
+def _resolve_eval_mismatch(record, record_id, object_type, org_id, rules,
+                          message_matched_rules, is_new, api_to_label):
+    """Re-evaluate or force-explain when Salesforce reported an error but formulas did not fire."""
+    trusted = message_matched_rules or rules
+    if not trusted:
+        return [], record
+
+    if record_id:
+        fields = _formula_fields_for_rules(trusted)
+        persisted = _fetch_persisted_values(record_id, object_type, fields, org_id) if fields else {}
+        if persisted:
+            merged = dict(persisted)
+            merged["attributes"] = record.get("attributes")
+            if record.get("Id"):
+                merged["Id"] = record["Id"]
+            if record.get("_prior"):
+                merged["_prior"] = record["_prior"]
+
+            scraped_keys = {
+                k for k, v in record.items()
+                if not k.startswith("_") and k not in ("attributes", "Id")
+                and v is not None and v != ""
+            }
+            for key in scraped_keys:
+                merged[key] = record[key]
+
+            hydrated = sorted(set(persisted) - scraped_keys)
+            if hydrated:
+                merged["_hydrated_fields"] = hydrated
+
+            _merge_record_title_fields(merged, record, object_type, api_to_label)
+            _hydrate_record_title(merged, object_type, record_id, org_id)
+
+            errors = get_validation_error_details(
+                merged, trusted, is_new=is_new, label_map=api_to_label,
+            )
+            if errors:
+                log.info(
+                    "Explain retry with Salesforce merge matched %d rule(s) for %s/%s",
+                    len(errors), object_type, record_id,
+                )
+                return errors, merged
+
+            sf_only = dict(persisted)
+            sf_only["attributes"] = merged.get("attributes")
+            if merged.get("Id"):
+                sf_only["Id"] = merged["Id"]
+            if merged.get("_prior"):
+                sf_only["_prior"] = merged["_prior"]
+            sf_only["_hydrated_fields"] = sorted(persisted.keys())
+            _merge_record_title_fields(sf_only, record, object_type, api_to_label)
+            _hydrate_record_title(sf_only, object_type, record_id, org_id)
+            errors = get_validation_error_details(
+                sf_only, trusted, is_new=is_new, label_map=api_to_label,
+            )
+            if errors:
+                log.info(
+                    "Explain retry with Salesforce-only values matched %d rule(s) for %s/%s",
+                    len(errors), object_type, record_id,
+                )
+                return errors, sf_only
+
+    if message_matched_rules:
+        explain_record = record
+        if record_id:
+            fields = _formula_fields_for_rules(message_matched_rules)
+            persisted = _fetch_persisted_values(record_id, object_type, fields, org_id) if fields else {}
+            if persisted:
+                explain_record = dict(persisted)
+                explain_record["attributes"] = record.get("attributes")
+                if record.get("Id"):
+                    explain_record["Id"] = record["Id"]
+        _merge_record_title_fields(explain_record, record, object_type, api_to_label)
+        _hydrate_record_title(explain_record, object_type, record_id, org_id)
+        errors = build_trusted_rule_explanations(
+            explain_record, message_matched_rules, is_new=is_new, label_map=api_to_label,
+        )
+        if errors:
+            log.info(
+                "Forced explain for %d message-matched rule(s) for %s/%s",
+                len(errors), object_type, record_id,
+            )
+            return errors, explain_record
+
+    return [], record
 
 
 def process_payload(payload, org_id=None):
@@ -341,15 +518,11 @@ def process_payload(payload, org_id=None):
              object_type, record_id, field_count, is_new, org_id or "global")
 
     label_map = _get_cached_label_map(object_type, org_id=org_id)
-    record = payload_to_record(payload)
-
-    for label, api_name in label_map.items():
-        if label in record and api_name not in record:
-            record[api_name] = record[label]
-
+    record = payload_to_record(payload, label_map=label_map)
     api_to_label = {v: k for k, v in label_map.items()}
 
     _attach_persisted_state(record, object_type, record_id, org_id)
+    _hydrate_record_title(record, object_type, record_id, org_id)
 
     error_messages = set(m.strip() for m in payload.get("errorMessages", []) if m and m.strip())
 
@@ -385,10 +558,12 @@ def process_payload(payload, org_id=None):
         rule_count = len(errors)
     else:
         # 2. Message-index — load only the 1–2 rules matching the error message.
-        candidate_rules = cache.load_rules_by_messages(object_type, error_messages, org_id=org_id)
-        if candidate_rules:
-            log.info("Message-index hit: %d rule(s) for (org=%s)", len(candidate_rules), org_id or "global")
-            rules = candidate_rules
+        message_matched_rules = cache.load_rules_by_messages(
+            object_type, error_messages, org_id=org_id,
+        )
+        if message_matched_rules:
+            log.info("Message-index hit: %d rule(s) for (org=%s)", len(message_matched_rules), org_id or "global")
+            rules = message_matched_rules
         else:
             # 3. Full scan — evaluate all rules for the object type.
             rules = _get_cached_rules(object_type, org_id=org_id)
@@ -398,6 +573,18 @@ def process_payload(payload, org_id=None):
         for error in errors:
             for field in error['fields']:
                 field['label'] = api_to_label.get(field['api_name'], field['api_name'])
+
+        if error_messages and not errors and rules:
+            retry_errors, record = _resolve_eval_mismatch(
+                record, record_id, object_type, org_id, rules,
+                message_matched_rules, is_new, api_to_label,
+            )
+            if retry_errors:
+                errors = retry_errors
+                for error in errors:
+                    for field in error['fields']:
+                        field['label'] = api_to_label.get(field['api_name'], field['api_name'])
+
         # Only cache non-empty results. Empty results are cheap to recompute and one
         # bad evaluation (e.g., a transient hydration miss or a pre-fix _to_num) would
         # otherwise poison the cache for the full TTL window.
@@ -494,15 +681,11 @@ def process_health_payload(payload, org_id=None):
     log.info("Health check: objectType=%s recordId=%s (org=%s)", object_type, record_id, org_id or "global")
 
     label_map = _get_cached_label_map(object_type, org_id=org_id)
-    record = payload_to_record(payload)
-
-    for label, api_name in label_map.items():
-        if label in record and api_name not in record:
-            record[api_name] = record[label]
-
+    record = payload_to_record(payload, label_map=label_map)
     api_to_label = {v: k for k, v in label_map.items()}
 
     _attach_persisted_state(record, object_type, record_id, org_id)
+    _hydrate_record_title(record, object_type, record_id, org_id)
 
     rules = _get_cached_rules(object_type, org_id=org_id)
 
