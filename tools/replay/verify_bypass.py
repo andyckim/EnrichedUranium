@@ -24,9 +24,10 @@ import json
 import subprocess
 import sys
 
-from quopilot.storage import cache
 from quopilot.rules import globals_hydrator
-from quopilot.rules.formula import parse_formula, evaluate
+from quopilot.rules.formula import evaluate, parse_formula
+from quopilot.storage import cache
+
 from . import config, sf_oracle
 
 SETTING_TYPE = "Bypass__c"
@@ -270,7 +271,7 @@ def main(argv=None):
 
     # Single-shot, current-state mode (read-only on the org).
     if not args.matrix and args.bypass is None:
-        print(f"\nMode: single-shot against the org's current bypass state.")
+        print("\nMode: single-shot against the org's current bypass state.")
         print(f"Trigger: {DEFAULT_TRIGGER}\n")
         sf_fired = sf_oracle.fired_rules(DEFAULT_TRIGGER)
         qp_fired = _quopilot_fires(DEFAULT_TRIGGER)

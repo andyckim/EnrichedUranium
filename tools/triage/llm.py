@@ -23,9 +23,9 @@ def diagnose(rule_name, rule_formula, record, sf_fired, quopilot_fired, kind):
     """Return a triage dict (root_cause, bug_class, actionability, proposed_fix,
     source='llm') or a needs_human fallback if the LLM is unavailable."""
     try:
+
         import anthropic
         from pydantic import BaseModel
-        from typing import Optional
 
         class _Diagnosis(BaseModel):
             diverging_branch: str          # which OR-branch + why it diverged

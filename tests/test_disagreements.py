@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from quopilot.rules.validation import (
-    _store_health_prediction,
-    _pop_health_prediction,
     _health_predictions,
+    _pop_health_prediction,
+    _store_health_prediction,
     report_save_completed,
 )
 from quopilot.storage.disagreements import (

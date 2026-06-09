@@ -28,10 +28,10 @@ import time
 
 import requests
 
+from quopilot.rules.formula import get_validation_error_details
 from quopilot.salesforce.api import API_VERSION, fetch_record
 from quopilot.salesforce.auth import get_org_auth
 from quopilot.storage import cache
-from quopilot.rules.formula import get_validation_error_details
 
 log = logging.getLogger("quopilot.rules.cascades")
 

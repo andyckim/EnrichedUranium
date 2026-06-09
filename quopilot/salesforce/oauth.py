@@ -1,20 +1,21 @@
 """Salesforce OAuth 2.0 Web Server flow with PKCE for end-user login."""
 
-import os
-import hashlib
 import base64
+import hashlib
 import logging
+import os
 import urllib.parse
-import requests
 from datetime import datetime, timezone
 
+import requests
+
 from quopilot import config
-from quopilot.storage.db import get_users, get_org_credentials
+from quopilot.storage.db import get_org_credentials, get_users
 from quopilot.subscription import ensure_trial
 
 log = logging.getLogger("quopilot.salesforce.oauth")
 
-_pending_verifiers = {}
+_pending_verifiers: dict[str, str] = {}
 
 
 def _generate_pkce():

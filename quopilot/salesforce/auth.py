@@ -114,7 +114,7 @@ def get_instance_url(base_domain: str) -> str:
 
 # ── Per-org auth (multi-tenant) ──
 
-_org_tokens = {}  # org_id -> {"token": str, "instance_url": str, "expires_at": float}
+_org_tokens: dict[str, dict] = {}  # org_id -> {"token": str, "instance_url": str, "expires_at": float}
 
 
 def get_org_auth(org_id):

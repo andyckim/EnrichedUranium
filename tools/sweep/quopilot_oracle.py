@@ -1,7 +1,7 @@
 """In-process quopilot evaluation. No HTTP — calls the evaluator directly so
 the sweep tests the formula engine, not the Flask cache layer."""
 
-from quopilot.rules.formula import parse_formula, evaluate
+from quopilot.rules.formula import evaluate, parse_formula
 
 # Map the matrix's input_type to the SF Describe `type` the evaluator's
 # type-aware paths (NULLVALUE) expect. Without this, type-aware NULLVALUE can't

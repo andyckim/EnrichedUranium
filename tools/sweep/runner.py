@@ -13,8 +13,8 @@ deployed test bed.
 import argparse
 import sys
 
-from . import matrix, quopilot_oracle, sf_oracle, reporter
-from .differ import compare, Verdict
+from . import matrix, quopilot_oracle, reporter, sf_oracle
+from .differ import Verdict, compare
 
 
 def _make_row(case, sf_value, ql_value, verdict):

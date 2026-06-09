@@ -13,7 +13,13 @@ occurrences triage for free.
 from dataclasses import dataclass
 
 from quopilot.rules.formula import (
-    parse_formula, flatten_or, FieldRef, Literal, BinOp, UnaryOp, FuncCall,
+    BinOp,
+    FieldRef,
+    FuncCall,
+    Literal,
+    UnaryOp,
+    flatten_or,
+    parse_formula,
 )
 
 # Describe `type` values SF evaluates as text (mirrors formula._TEXT_TYPES).

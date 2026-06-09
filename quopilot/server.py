@@ -4,19 +4,23 @@ import json
 import logging
 import threading
 
-from flask import Flask, request, jsonify, redirect, Response
+from flask import Flask, Response, jsonify, redirect, request
 from flask_cors import CORS
-from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from quopilot import config, sanitize
-from quopilot.subscription import get_org_subscription, subscription_info, is_active, activate_org
-
-from quopilot.rules.validation import process_payload, process_health_payload, sync_validation_rules, sync_field_metadata
-from quopilot.storage import cache
-from quopilot.rules.product import process_product_error, sync_product_rules
-from quopilot.rules.pricing import process_pricing_payload, sync_pricing_rules
 from quopilot.jira import create_jira_ticket, get_user_escalations
+from quopilot.rules.pricing import process_pricing_payload, sync_pricing_rules
+from quopilot.rules.product import process_product_error, sync_product_rules
+from quopilot.rules.validation import (
+    process_health_payload,
+    process_payload,
+    sync_field_metadata,
+    sync_validation_rules,
+)
 from quopilot.salesforce.oauth import create_authorize_url, exchange_code, upsert_user
+from quopilot.storage import cache
+from quopilot.subscription import activate_org, get_org_subscription, is_active, subscription_info
 
 log = logging.getLogger("quopilot.server")
 
@@ -472,7 +476,7 @@ def feedback():
     source = payload.get("source")
     record_id = payload.get("recordId")
 
-    from quopilot.storage.feedback import VALID_VERDICTS, VALID_SOURCES, record_feedback
+    from quopilot.storage.feedback import VALID_SOURCES, VALID_VERDICTS, record_feedback
 
     if not rule or not isinstance(rule, str):
         return jsonify({"error": "Missing or invalid 'rule'"}), 400
@@ -685,7 +689,7 @@ def webhook_rule_change():
                 count = sync_product_rules(org_id=org_id)
                 log.info("Webhook sync: %d product rule(s) re-synced for org=%s", count, org_id)
             else:
-                from quopilot.rules.validation import sync_validation_rules, sync_field_metadata
+                from quopilot.rules.validation import sync_field_metadata, sync_validation_rules
                 count = sync_validation_rules(object_type, org_id=org_id)
                 sync_field_metadata(object_type, org_id=org_id)
                 log.info("Webhook sync: %d validation rule(s) re-synced for org=%s objectType=%s",

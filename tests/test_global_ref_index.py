@@ -11,7 +11,7 @@ change at evaluation time — these tests only exercise sync + cache.
 
 import unittest
 
-from quopilot.rules.formula import parse_formula, extract_global_refs
+from quopilot.rules.formula import extract_global_refs, parse_formula
 from quopilot.storage import cache
 
 

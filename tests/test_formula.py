@@ -6,7 +6,7 @@ Run: python -m pytest tests/ -v
 
 import unittest
 
-from quopilot.rules.formula import parse_formula, evaluate
+from quopilot.rules.formula import evaluate, parse_formula
 
 
 def run(formula, record=None, is_new=True, field_types=None):

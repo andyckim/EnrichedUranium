@@ -8,16 +8,16 @@ Usage:
 
 import sys
 
-from . import sf_oracle, quopilot_oracle, cases, config, record_gen
-from .differ import diff, Verdict
+from . import cases, config, quopilot_oracle, record_gen, sf_oracle
+from .differ import Verdict, diff
 
 
 def ensure_synced():
     """Make sure rules + field metadata are in the cache (Redis TTL is 1h, so a
     standalone run after a gap finds it cold). Mirrors _get_cached_rules' lazy
     sync, but explicit so the replay is self-sufficient."""
+    from quopilot.rules.validation import sync_field_metadata, sync_validation_rules
     from quopilot.storage import cache
-    from quopilot.rules.validation import sync_validation_rules, sync_field_metadata
     if not cache.load_validation_rules(config.OBJECT_TYPE, org_id=config.ORG_ID):
         print("Cache cold — syncing rules + field metadata...")
         sync_validation_rules(config.OBJECT_TYPE, org_id=config.ORG_ID)

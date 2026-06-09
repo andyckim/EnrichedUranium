@@ -41,8 +41,8 @@ def _ns(org_id):
 # ── In-memory backend ──
 
 _lock = threading.Lock()
-_mem = {}   # namespace -> {"product_rules": [], "validation_rules_by_name": {}, "rule_message_index": {}, "prior_field_index": {}, "field_metadata": {}}
-_mem_ts = {}  # cache key -> datetime
+_mem: dict[str, dict] = {}   # namespace -> {"product_rules": [], "validation_rules_by_name": {}, "rule_message_index": {}, "prior_field_index": {}, "field_metadata": {}}
+_mem_ts: dict[str, object] = {}  # cache key -> datetime
 
 
 def _ensure_ns(ns):
@@ -499,7 +499,7 @@ def ensure_validation_indexes():
     """Create indexes for validation rule and field metadata storage. No-op for memory/redis backend."""
     if _BACKEND != "mongodb":
         return
-    from quopilot.storage.db import get_validation_rules, get_field_metadata
+    from quopilot.storage.db import get_field_metadata, get_validation_rules
     get_validation_rules().create_index(
         [("object_type", 1), ("name", 1)], unique=True
     )

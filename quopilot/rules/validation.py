@@ -21,25 +21,25 @@ from typing import Optional
 import requests
 
 from quopilot import config
-from quopilot.salesforce.api import API_VERSION, fetch_record
-from quopilot.salesforce.auth import get_cached_auth, get_org_auth
-from quopilot.storage import cache
-from quopilot.metrics import rule_triggers, explain_duration, sync_duration
+from quopilot.metrics import explain_duration, rule_triggers, sync_duration
+from quopilot.rules.cascades import evaluate_cascades
 from quopilot.rules.formula import (
     explain_validation_errors,
-    get_validation_error_details,
-    get_at_risk_details,
-    fetch_validation_rules,
-    fetch_validation_rules_tooling,
-    parse_formula,
-    extract_prior_value_fields,
     extract_fields,
     extract_global_refs,
+    extract_prior_value_fields,
+    fetch_validation_rules,
+    fetch_validation_rules_tooling,
+    get_at_risk_details,
+    get_validation_error_details,
+    parse_formula,
 )
-from quopilot.rules.cascades import evaluate_cascades
 from quopilot.rules.globals_hydrator import attach_globals
-from quopilot.storage.events import record_error_event
+from quopilot.salesforce.api import API_VERSION, fetch_record
+from quopilot.salesforce.auth import get_org_auth
+from quopilot.storage import cache
 from quopilot.storage.disagreements import record_disagreement
+from quopilot.storage.events import record_error_event
 
 log = logging.getLogger("quopilot.rules.validation")
 
@@ -490,7 +490,8 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
     Also persists a `false_negative` row to the disagreements collection so
     the bug can be triaged later without re-grepping the server log.
     """
-    from quopilot.rules.formula import parse_formula, flatten_or, evaluate as _eval, _to_num
+    from quopilot.rules.formula import _to_num, flatten_or, parse_formula
+    from quopilot.rules.formula import evaluate as _eval
     log.warning("DIAGNOSTIC: SF reported error but evaluator found no triggered rules.")
     log.warning("  payload errorMessages (what extension scraped from SF):")
     for em in list(error_messages)[:5]:

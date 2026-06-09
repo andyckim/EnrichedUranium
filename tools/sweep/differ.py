@@ -10,6 +10,7 @@ both to a comparable form per the spec's declared return_type.
 from datetime import date, datetime
 
 from quopilot.rules.formula import _to_num
+
 from .quopilot_oracle import _Unsupported
 
 

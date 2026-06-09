@@ -16,8 +16,9 @@ import json
 import os
 from datetime import datetime, timezone
 
+from quopilot.rules.formula import extract_fields, parse_formula
 from quopilot.storage import cache
-from quopilot.rules.formula import parse_formula, extract_fields
+
 from . import config
 
 _HERE = os.path.dirname(os.path.abspath(__file__))

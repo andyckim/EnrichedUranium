@@ -13,11 +13,10 @@ These tests mock get_org_auth + requests.get so they don't need a live SF org.
 """
 
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
-from quopilot.rules.formula import parse_formula, evaluate
+from quopilot.rules.formula import evaluate, parse_formula
 from quopilot.storage import cache
-
 
 ORG = "_phase3_test_org"
 OBJ = "SBQQ__Quote__c"

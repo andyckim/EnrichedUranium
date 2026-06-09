@@ -1,10 +1,11 @@
 """Create and track Jira tickets for escalated validation errors."""
 
-import json
 import base64
+import json
 import logging
-import requests
 from datetime import datetime, timezone
+
+import requests
 
 from quopilot import config
 from quopilot.metrics import escalations_total

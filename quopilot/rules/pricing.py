@@ -34,10 +34,11 @@ import re
 
 import requests
 
+from quopilot.rules.formula import _humanize_field, parse_formula
+from quopilot.rules.formula import evaluate as _eval_formula
+from quopilot.rules.product import _describe_operator
 from quopilot.salesforce.api import API_VERSION
 from quopilot.salesforce.auth import get_org_auth
-from quopilot.rules.formula import _humanize_field, parse_formula, evaluate as _eval_formula
-from quopilot.rules.product import _describe_operator
 from quopilot.storage import cache
 
 log = logging.getLogger("quopilot.rules.pricing")

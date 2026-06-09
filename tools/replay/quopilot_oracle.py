@@ -11,8 +11,9 @@ field_types is stashed so the type-aware paths (NULLVALUE/ISNULL) behave as in
 production behind _prepare_evaluation_context.
 """
 
+from quopilot.rules.formula import evaluate, parse_formula
 from quopilot.storage import cache
-from quopilot.rules.formula import parse_formula, evaluate
+
 from . import config
 
 _RULES = None

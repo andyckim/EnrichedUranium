@@ -13,14 +13,15 @@ import argparse
 import sys
 
 from quopilot.storage import disagreements as dstore
+
 from . import engine, reporter
 
 
 def _ensure_synced(object_type, org_id):
     """Triage reads rules + field_types from cache for re-eval and pattern match;
     Redis TTL is 1h, so a standalone run may find it cold."""
+    from quopilot.rules.validation import sync_field_metadata, sync_validation_rules
     from quopilot.storage import cache
-    from quopilot.rules.validation import sync_validation_rules, sync_field_metadata
     if not cache.load_validation_rules(object_type, org_id=org_id):
         sync_validation_rules(object_type, org_id=org_id)
         sync_field_metadata(object_type, org_id=org_id)

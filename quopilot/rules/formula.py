@@ -11,13 +11,13 @@ A sample record_json_file lives at examples/record.json.
 """
 
 import hashlib
+import json
 import logging
 import math
 import re
-import sys
-import json
 import xml.etree.ElementTree as ET
 from datetime import date, datetime
+
 import requests
 
 log = logging.getLogger("quopilot.rules.formula")
@@ -1438,7 +1438,7 @@ _INADEQUATE_FUNCS = {
 }
 _LEAKED_TERMS = {'PRIORVALUE', 'ISCHANGED', 'NULLVALUE', 'BLANKVALUE', 'CASESAFEID', '__c'}
 
-_llm_cache = {}
+_llm_cache: dict[str, dict] = {}
 _LLM_CACHE_MAX = 512
 
 
@@ -1548,9 +1548,10 @@ def _llm_explain_branch(description, branch_node, record, label_map, org_id=None
     api_name_list = ", ".join(field_names) if field_names else "(none)"
 
     try:
+        from typing import Optional
+
         import anthropic
         from pydantic import BaseModel
-        from typing import Optional
 
         class _ExplainResult(BaseModel):
             description: str

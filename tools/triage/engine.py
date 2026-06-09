@@ -2,9 +2,10 @@
 
 import logging
 
+from quopilot.rules.formula import evaluate, parse_formula
 from quopilot.storage import cache
-from quopilot.rules.formula import parse_formula, evaluate
-from . import patterns, llm
+
+from . import llm, patterns
 
 log = logging.getLogger("quopilot.tools.triage.engine")
 

@@ -17,9 +17,16 @@ a branch's fields triggers (close to) just that branch.
 from dataclasses import dataclass, field
 
 from quopilot.rules.formula import (
-    parse_formula, flatten_or, flatten_and,
-    FieldRef, Literal, BinOp, UnaryOp, FuncCall,
+    BinOp,
+    FieldRef,
+    FuncCall,
+    Literal,
+    UnaryOp,
+    flatten_and,
+    flatten_or,
+    parse_formula,
 )
+
 from .config import CLEAN_BASELINE
 
 

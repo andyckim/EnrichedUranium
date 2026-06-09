@@ -3,6 +3,7 @@
 import os
 import sys
 from pathlib import Path
+
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -13,7 +14,7 @@ def _require(name):
     value = os.getenv(name, "")
     if not value:
         print(f"ERROR: Required environment variable {name} is not set.", file=sys.stderr)
-        print(f"       Copy .env.example to .env and fill in your values.", file=sys.stderr)
+        print("       Copy .env.example to .env and fill in your values.", file=sys.stderr)
         sys.exit(1)
     return value
 

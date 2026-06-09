@@ -11,11 +11,11 @@ import unittest
 from unittest.mock import patch
 
 from quopilot.rules.pricing import (
-    _eval_condition,
     _conditions_match,
-    _resolve_action_value,
-    _describe_conditions,
     _describe_action,
+    _describe_conditions,
+    _eval_condition,
+    _resolve_action_value,
     _rule_unsupported_reason,
     _to_comparable,
     process_pricing_payload,

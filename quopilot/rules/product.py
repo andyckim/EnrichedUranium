@@ -17,9 +17,9 @@ import re
 
 import requests
 
-from quopilot.salesforce.api import API_VERSION
-from quopilot.salesforce.auth import get_cached_auth, get_org_auth
 from quopilot.rules.formula import _humanize_field
+from quopilot.salesforce.api import API_VERSION
+from quopilot.salesforce.auth import get_org_auth
 from quopilot.storage import cache
 from quopilot.storage.events import record_error_event
 

@@ -5,12 +5,12 @@ Usage:
     python -m quopilot.salesforce.api <lightning_url>
 """
 
+import json
 import re
 import sys
-import json
+
 import requests
 
-from quopilot import config
 from quopilot.salesforce import auth
 
 API_VERSION = "v62.0"
@@ -71,7 +71,7 @@ def fetch_record(
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print(f"Usage: python -m quopilot.salesforce.api <lightning_url> [field1,field2,...]")
+        print("Usage: python -m quopilot.salesforce.api <lightning_url> [field1,field2,...]")
         sys.exit(1)
 
     lightning_url = sys.argv[1]

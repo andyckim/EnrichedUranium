@@ -16,13 +16,13 @@ import argparse
 import json
 import sys
 
-from . import sf_oracle, quopilot_oracle, record_gen, config
+from . import config, quopilot_oracle, record_gen, sf_oracle
 from .differ import diff
 
 
 def _rules():
+    from quopilot.rules.validation import sync_field_metadata, sync_validation_rules
     from quopilot.storage import cache
-    from quopilot.rules.validation import sync_validation_rules, sync_field_metadata
     if not cache.load_validation_rules(config.OBJECT_TYPE, org_id=config.ORG_ID):
         sync_validation_rules(config.OBJECT_TYPE, org_id=config.ORG_ID)
         sync_field_metadata(config.OBJECT_TYPE, org_id=config.ORG_ID)
@@ -32,7 +32,7 @@ def _rules():
 def list_residue():
     """Branches the heuristic generator couldn't solve — the LLM's work list.
     Each entry: {rule, branch_index, formula, reason}."""
-    from quopilot.rules.formula import parse_formula, flatten_or, describe_formula
+    from quopilot.rules.formula import describe_formula, flatten_or, parse_formula
     out = []
     for rule in _rules():
         branches = list(flatten_or(parse_formula(rule["formula"])))
@@ -50,7 +50,7 @@ def list_residue():
 
 def get_branch(rule_name, branch_index):
     """Return the plain-English + raw sub-formula for one branch."""
-    from quopilot.rules.formula import parse_formula, flatten_or, describe_formula
+    from quopilot.rules.formula import describe_formula, flatten_or, parse_formula
     rule = next((r for r in _rules() if r["name"] == rule_name), None)
     if not rule:
         return {"error": f"no rule named {rule_name}"}

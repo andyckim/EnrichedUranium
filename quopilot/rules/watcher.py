@@ -61,8 +61,8 @@ def _get_entity_api_name(instance_url, access_token, entity_id):
 
 def _poll_org(org_id):
     """Poll one org for validation rule changes and re-sync affected object types."""
+    from quopilot.rules.validation import sync_field_metadata, sync_validation_rules
     from quopilot.salesforce.auth import get_org_auth
-    from quopilot.rules.validation import sync_validation_rules, sync_field_metadata
     from quopilot.storage.cache import get_cached_object_types
 
     try:

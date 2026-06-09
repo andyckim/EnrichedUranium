@@ -1,6 +1,7 @@
 """MongoDB connection and collections."""
 
 from pymongo import MongoClient
+
 from quopilot import config
 
 _client = None
