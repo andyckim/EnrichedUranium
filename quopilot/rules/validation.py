@@ -34,8 +34,10 @@ from quopilot.rules.formula import (
     parse_formula,
     extract_prior_value_fields,
     extract_fields,
+    extract_global_refs,
 )
 from quopilot.rules.cascades import evaluate_cascades
+from quopilot.rules.globals_hydrator import attach_globals
 from quopilot.storage.events import record_error_event
 from quopilot.storage.disagreements import record_disagreement
 
@@ -246,9 +248,17 @@ def sync_validation_rules(object_type=None, org_id=None):
                 ast = parse_formula(rule.get("formula", ""))
                 rule["prior_fields"] = sorted(extract_prior_value_fields(ast))
                 rule["formula_fields"] = sorted(extract_fields(ast))
+                # Dotted SF notation ("Setup.Bypass__c.X") — JSON-clean,
+                # human-readable in cache dumps, splits 1:1 back to path tuples
+                # at the hydrator. Family-aware slicing happens at hydration,
+                # not here.
+                rule["global_refs"] = sorted(
+                    '.'.join(p) for p in extract_global_refs(ast)
+                )
             except Exception:
                 rule["prior_fields"] = []
                 rule["formula_fields"] = []
+                rule["global_refs"] = []
 
         cache.store_validation_rules(obj, rules, org_id=org_id)
         log.info("Synced %d validation rule(s) for %s (org=%s)", len(rules), obj, org_id or "global")
@@ -383,6 +393,11 @@ def _prepare_evaluation_context(payload, org_id):
         record['_field_types'] = field_types
 
     _attach_persisted_state(record, object_type, record_id, org_id)
+    # Hydrate $-references ($Setup / $User in V1) so 3VL operators in formula.py
+    # can resolve bypass-wrapped rules instead of seeing a missing _globals dict
+    # and propagating None through everything. No-op when load_global_ref_index
+    # returns empty (the fast path for orgs without $-refs).
+    attach_globals(record, org_id, object_type)
 
     return EvalContext(
         object_type=object_type,

@@ -54,6 +54,7 @@ def _ensure_ns(ns):
             "rule_message_index": {},
             "prior_field_index": {},
             "formula_field_index": {},
+            "global_ref_index": {},
             "field_metadata": {},
             "field_types": {},
         }
@@ -211,15 +212,18 @@ def store_validation_rules(object_type, rules, org_id=None):
         index = {}
         prior_fields_union = set()
         formula_fields_union = set()
+        global_refs_union = set()
         for r in rules:
             msg = r.get("error_message", "")
             if msg and r.get("name"):
                 index.setdefault(msg, []).append(r["name"])
             prior_fields_union |= set(r.get("prior_fields") or [])
             formula_fields_union |= set(r.get("formula_fields") or [])
+            global_refs_union |= set(r.get("global_refs") or [])
         _mem[ns]["rule_message_index"][object_type] = index
         _mem[ns]["prior_field_index"][object_type] = sorted(prior_fields_union)
         _mem[ns]["formula_field_index"][object_type] = sorted(formula_fields_union)
+        _mem[ns]["global_ref_index"][object_type] = sorted(global_refs_union)
         _touch(f"{ns}:validation_rules_by_name:{object_type}")
 
 
@@ -321,6 +325,32 @@ def load_formula_field_index(object_type, org_id=None):
         if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
             return []
         return list(_mem[ns]["formula_field_index"].get(object_type, []))
+
+
+def load_global_ref_index(object_type, org_id=None):
+    """Return the union of every $-reference path referenced by any rule's
+    formula for this object type, as dotted SF notation
+    (e.g. "Setup.Bypass__c.Bypass_Validation__c", "User.ProfileId").
+
+    Built at sync time so request-time hydration (Phase 3) doesn't need to
+    re-parse rules to learn what $Setup / $User / $Permission / etc. values
+    must be fetched. Family-aware slicing (SOQL vs auth-session) is the
+    hydrator's responsibility, not the cache's — this index is intentionally
+    flat. Empty list when nothing needs hydration."""
+    ns = _ns(org_id)
+    if _BACKEND == "mongodb":
+        refs = _mongo_load_global_ref_index(object_type)
+        log.debug("Global-ref index for %s from MongoDB: %d ref(s)", object_type, len(refs))
+        return refs
+    if _BACKEND == "redis":
+        refs = _redis_load_global_ref_index(object_type, org_id)
+        log.debug("Global-ref index for %s from Redis [ns=%s]: %d ref(s)", object_type, ns, len(refs))
+        return refs
+    with _lock:
+        _ensure_ns(ns)
+        if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
+            return []
+        return list(_mem[ns]["global_ref_index"].get(object_type, []))
 
 
 # ── Field metadata ──
@@ -522,6 +552,7 @@ def _redis_store_validation_rules(object_type, rules, org_id):
         ("rule_message_index", org_id, object_type),
         ("prior_field_index", org_id, object_type),
         ("formula_field_index", org_id, object_type),
+        ("global_ref_index", org_id, object_type),
     )
     r = _get_redis()
     by_name = {rule["name"]: rule for rule in rules if rule.get("name")}
@@ -529,15 +560,18 @@ def _redis_store_validation_rules(object_type, rules, org_id):
     index = {}
     prior_fields_union = set()
     formula_fields_union = set()
+    global_refs_union = set()
     for rule in rules:
         msg = rule.get("error_message", "")
         if msg and rule.get("name"):
             index.setdefault(msg, []).append(rule["name"])
         prior_fields_union |= set(rule.get("prior_fields") or [])
         formula_fields_union |= set(rule.get("formula_fields") or [])
+        global_refs_union |= set(rule.get("global_refs") or [])
     r.set(_redis_key(org_id, "rule_message_index", object_type), json.dumps(index), ex=_TTL)
     r.set(_redis_key(org_id, "prior_field_index", object_type), json.dumps(sorted(prior_fields_union)), ex=_TTL)
     r.set(_redis_key(org_id, "formula_field_index", object_type), json.dumps(sorted(formula_fields_union)), ex=_TTL)
+    r.set(_redis_key(org_id, "global_ref_index", object_type), json.dumps(sorted(global_refs_union)), ex=_TTL)
 
 
 def _redis_load_validation_rules(object_type, org_id):
@@ -606,6 +640,19 @@ def _redis_load_formula_field_index(object_type, org_id):
     fields = json.loads(data) if data else []
     _l1_set(l1_key, fields)
     return fields
+
+
+def _redis_load_global_ref_index(object_type, org_id):
+    l1_key = ("global_ref_index", org_id, object_type)
+    cached = _l1_get(l1_key)
+    if cached is not None:
+        log.debug("L1 hit: global_ref_index for %s (org=%s)", object_type, org_id or "global")
+        return cached
+    r = _get_redis()
+    data = r.get(_redis_key(org_id, "global_ref_index", object_type))
+    refs = json.loads(data) if data else []
+    _l1_set(l1_key, refs)
+    return refs
 
 
 def _redis_store_field_metadata(object_type, label_to_api, org_id):
@@ -730,6 +777,7 @@ def _mongo_store_validation_rules(object_type, rules):
             "error_message": rule.get("error_message", ""),
             "prior_fields": rule.get("prior_fields") or [],
             "formula_fields": rule.get("formula_fields") or [],
+            "global_refs": rule.get("global_refs") or [],
             "synced_at": now,
         }
         coll.update_one(
@@ -758,6 +806,14 @@ def _mongo_load_formula_field_index(object_type):
         {"object_type": object_type}, {"_id": 0, "formula_fields": 1}
     ))
     return sorted({f for r in rules for f in r.get("formula_fields") or []})
+
+
+def _mongo_load_global_ref_index(object_type):
+    from quopilot.storage.db import get_validation_rules
+    rules = list(get_validation_rules().find(
+        {"object_type": object_type}, {"_id": 0, "global_refs": 1}
+    ))
+    return sorted({p for r in rules for p in r.get("global_refs") or []})
 
 
 def _mongo_load_validation_rules(object_type):

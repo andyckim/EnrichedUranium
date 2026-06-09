@@ -533,3 +533,208 @@ class ReplayFindings_2026_05_26_0129(unittest.TestCase):
         record = {'ApprovalStatus__c': None, 'ReferralCode__c': None, 'SBQQ__BillingCity__c': 'San Diego', 'SBQQ__BillingFrequency__c': None, 'SBQQ__BillingName__c': 'Acme', 'SBQQ__BillingPostalCode__c': None, 'SBQQ__BillingStreet__c': None, 'SBQQ__EndDate__c': None, 'SBQQ__Introduction__c': None, 'SBQQ__Key__c': 'QATESTKEY01', 'SBQQ__MasterContract__c': None, 'SBQQ__MasterEvergreenContract__c': None, 'SBQQ__Notes__c': None, 'SBQQ__PaymentTerms__c': 'Net 30', 'SBQQ__Primary__c': True, 'SBQQ__RenewalTerm__c': None, 'SBQQ__RenewalUpliftRate__c': 1.1, 'SBQQ__ShippingCountry__c': 'US', 'SBQQ__ShippingName__c': 'Acme', 'SBQQ__ShippingStreet__c': None, 'SBQQ__StartDate__c': None, 'SBQQ__Status__c': 'Draft', 'SBQQ__SubscriptionTerm__c': None, 'SBQQ__Type__c': 'Quote', 'SubmittedDate__c': None, '_prior': {'ApprovalStatus__c': None, 'ReferralCode__c': None, 'SBQQ__BillingCity__c': 'San Diego', 'SBQQ__BillingFrequency__c': None, 'SBQQ__BillingName__c': 'Acme', 'SBQQ__BillingPostalCode__c': None, 'SBQQ__BillingStreet__c': None, 'SBQQ__EndDate__c': None, 'SBQQ__Introduction__c': None, 'SBQQ__Key__c': 'QATESTKEY01', 'SBQQ__MasterContract__c': None, 'SBQQ__MasterEvergreenContract__c': None, 'SBQQ__Notes__c': None, 'SBQQ__PaymentTerms__c': 'Net 30', 'SBQQ__Primary__c': True, 'SBQQ__RenewalTerm__c': None, 'SBQQ__RenewalUpliftRate__c': None, 'SBQQ__ShippingCountry__c': 'US', 'SBQQ__ShippingName__c': 'Acme', 'SBQQ__ShippingStreet__c': None, 'SBQQ__StartDate__c': None, 'SBQQ__Status__c': 'Draft', 'SBQQ__SubscriptionTerm__c': None, 'SBQQ__Type__c': 'Quote', 'SubmittedDate__c': None}, '_field_types': {'ApprovalStatus__c': 'picklist', 'ReferralCode__c': 'string', 'SBQQ__Account__c': 'reference', 'SBQQ__BillingCity__c': 'string', 'SBQQ__BillingFrequency__c': 'picklist', 'SBQQ__BillingName__c': 'string', 'SBQQ__BillingPostalCode__c': 'string', 'SBQQ__BillingStreet__c': 'textarea', 'SBQQ__EndDate__c': 'date', 'SBQQ__Introduction__c': 'textarea', 'SBQQ__Key__c': 'string', 'SBQQ__MasterContract__c': 'reference', 'SBQQ__MasterEvergreenContract__c': 'reference', 'SBQQ__Notes__c': 'textarea', 'SBQQ__PaymentTerms__c': 'picklist', 'SBQQ__Primary__c': 'boolean', 'SBQQ__RenewalTerm__c': 'double', 'SBQQ__RenewalUpliftRate__c': 'percent', 'SBQQ__ShippingCountry__c': 'string', 'SBQQ__ShippingName__c': 'string', 'SBQQ__ShippingStreet__c': 'textarea', 'SBQQ__StartDate__c': 'date', 'SBQQ__Status__c': 'picklist', 'SBQQ__SubscriptionTerm__c': 'double', 'SBQQ__Type__c': 'picklist', 'SubmittedDate__c': 'date', 'SubmittedUser__c': 'reference'}}
         result = evaluate(parse_formula('OR(\n    AND(\n        SBQQ__Primary__c == TRUE,\n        CASE(TEXT(SBQQ__Status__c), "In Review", 1, "Denied", 1, "Rejected", 1, 0) = 1\n    ),\n    IF(\n        NOT(ISBLANK(SBQQ__StartDate__c)) && NOT(ISBLANK(SBQQ__EndDate__c)) && SBQQ__EndDate__c >= SBQQ__StartDate__c,\n        AND(\n            SBQQ__SubscriptionTerm__c > 0,\n            MOD(SBQQ__SubscriptionTerm__c, 12) <> 0,\n            ISPICKVAL(SBQQ__BillingFrequency__c, "Annual")\n        ),\n        FALSE\n    ),\n    AND(\n        NOT(ISNULL(SBQQ__RenewalUpliftRate__c)),\n        -(COS(0) + SIN(PI() / 2)) - ATAN(1) * 4 + ASIN(1) * 2 < 2 ^ 2 ^ 1,\n        TAN(SBQQ__RenewalUpliftRate__c) > ACOS(0)\n    ),\n    OR(\n        UPPER(TRIM(SBQQ__BillingName__c)) <> UPPER(TRIM(SBQQ__ShippingName__c)),\n        LEN(LOWER(SBQQ__BillingStreet__c & " | " & SBQQ__ShippingStreet__c)) > 255,\n        LEFT(SBQQ__BillingPostalCode__c, 1) == "0" && RIGHT(SBQQ__BillingPostalCode__c, 1) == "0",\n        MID(NULLVALUE(SBQQ__ShippingCountry__c, "US"), 1, 2) <> "US",\n        REVERSE(LPAD(RPAD(SBQQ__BillingCity__c, 20, "."), 30, "*")) == "",\n        SUBSTITUTE(SBQQ__Notes__c, "TODO", "DONE") <> SBQQ__Notes__c,\n        FIND("urgent", LOWER(SBQQ__Notes__c & BR() & SBQQ__Introduction__c), 1) > 0,\n        BEGINS(SBQQ__Introduction__c, "DRAFT:"),\n        CONTAINS(SBQQ__Notes__c, "\\"verbatim\\"")\n    ),\n    OR(\n        REGEX(SBQQ__Key__c, "^[A-Z0-9]{8,}$") == FALSE,\n        ISPICKVAL(SBQQ__PaymentTerms__c, "Net 90"),\n        AND(NOT(ISBLANK(ReferralCode__c)), NOT(ISNUMBER(ReferralCode__c))),\n        VALUE(ReferralCode__c) > 999999\n    ),\n    OR(\n        AND(\n            NOT(ISNEW()),\n            ISCHANGED(SBQQ__Status__c),\n            TEXT(PRIORVALUE(SBQQ__Status__c)) == "Approved",\n            TEXT(SBQQ__Status__c) <> "Approved"\n        ),\n        AND(\n            NOT(ISNEW()),\n            ISCHANGED(SBQQ__Primary__c),\n            PRIORVALUE(SBQQ__Primary__c) == TRUE\n        )\n    ),\n    AND(\n        LEN(CASESAFEID(SBQQ__Account__c)) <> 18,\n        IF(\n            ISPICKVAL(SBQQ__Type__c, "Renewal"),\n            SBQQ__RenewalTerm__c <= 0 || ISNULL(SBQQ__MasterContract__c),\n            IF(\n                ISPICKVAL(SBQQ__Type__c, "Amendment"),\n                ISNULL(SBQQ__MasterContract__c) && ISNULL(SBQQ__MasterEvergreenContract__c),\n                FALSE\n            )\n        )\n    ),\n    AND(\n        TEXT(ApprovalStatus__c) == "Approved",\n        OR(\n            ISNULL(SubmittedDate__c),\n            ISNULL(SubmittedUser__c),\n            ISBLANK(TEXT(ApprovalStatus__c))\n        )\n    )\n)'), record, is_new=False)
         self.assertEqual(bool(result), False)
+
+
+class GlobalRefTokenizationTests(unittest.TestCase):
+    """$-references (e.g. $Setup.Bypass__c.Bypass_Validation__c) tokenize and
+    parse into a dedicated GlobalRef AST node carrying the dotted path. This
+    keeps them out of record-field walks (extract_fields) and lets the evaluator
+    resolve them from record['_globals'] rather than the record dict itself."""
+
+    def test_tokenizes_setup_three_part_path(self):
+        from quopilot.rules.formula import tokenize
+        toks = tokenize('$Setup.Bypass__c.Bypass_Validation__c')
+        self.assertEqual([t.kind for t in toks], ['GLOBAL_REF', 'EOF'])
+        self.assertEqual(toks[0].value, ('Setup', 'Bypass__c', 'Bypass_Validation__c'))
+
+    def test_tokenizes_user_two_part_path(self):
+        from quopilot.rules.formula import tokenize
+        toks = tokenize('$User.ProfileId')
+        self.assertEqual(toks[0].kind, 'GLOBAL_REF')
+        self.assertEqual(toks[0].value, ('User', 'ProfileId'))
+
+    def test_parses_into_global_ref_node(self):
+        from quopilot.rules.formula import GlobalRef
+        node = parse_formula('$Setup.Bypass__c.Bypass_Validation__c')
+        self.assertIsInstance(node, GlobalRef)
+        self.assertEqual(node.path, ('Setup', 'Bypass__c', 'Bypass_Validation__c'))
+
+    def test_extract_global_refs_collects_paths(self):
+        from quopilot.rules.formula import extract_global_refs
+        node = parse_formula(
+            'AND(NOT($Setup.Bypass__c.Bypass_Validation__c), '
+            '$User.ProfileId == "abc")'
+        )
+        self.assertEqual(
+            extract_global_refs(node),
+            {('Setup', 'Bypass__c', 'Bypass_Validation__c'), ('User', 'ProfileId')},
+        )
+
+    def test_extract_fields_does_not_include_global_paths(self):
+        # The bypass token wasn't a record field; record-field walks must not
+        # pick it up or _attach_persisted_state would try to SOQL it.
+        from quopilot.rules.formula import extract_fields
+        node = parse_formula(
+            'AND(NOT($Setup.Bypass__c.Bypass_Validation__c), SBQQ__Status__c = "Draft")'
+        )
+        self.assertEqual(extract_fields(node), {'SBQQ__Status__c'})
+
+
+class GlobalRefEvaluationTests(unittest.TestCase):
+    """Resolution from record['_globals'], a nested dict mirroring the dotted
+    path. Missing → None (so 3VL can propagate). This is the resolution
+    contract the (future) hydrator must produce."""
+
+    def _eval(self, formula, globals_dict=None, record=None):
+        rec = dict(record or {})
+        if globals_dict is not None:
+            rec['_globals'] = globals_dict
+        return evaluate(parse_formula(formula), rec, is_new=False)
+
+    def test_resolves_three_part_path(self):
+        self.assertFalse(self._eval(
+            '$Setup.Bypass__c.Bypass_Validation__c',
+            {'Setup': {'Bypass__c': {'Bypass_Validation__c': False}}},
+        ))
+        self.assertTrue(self._eval(
+            '$Setup.Bypass__c.Bypass_Validation__c',
+            {'Setup': {'Bypass__c': {'Bypass_Validation__c': True}}},
+        ))
+
+    def test_missing_inner_segment_returns_none(self):
+        self.assertIsNone(self._eval(
+            '$Setup.Bypass__c.Bypass_Validation__c',
+            {'Setup': {'Bypass__c': {}}},
+        ))
+
+    def test_missing_top_segment_returns_none(self):
+        self.assertIsNone(self._eval(
+            '$Setup.Bypass__c.Bypass_Validation__c',
+            {'User': {'Id': 'x'}},
+        ))
+
+    def test_no_globals_key_at_all_returns_none(self):
+        # Record came through with no _globals attached — still resolves to
+        # None rather than KeyError'ing.
+        self.assertIsNone(self._eval('$Setup.X.Y'))
+
+
+class ThreeValuedLogicTests(unittest.TestCase):
+    """Salesforce uses three-valued (Kleene) logic when an operand is null:
+        NOT(null)         = null
+        AND(null, true)   = null     AND(null, false) = false
+        OR(null, true)    = true     OR(null, false)  = null
+    Quopilot must match so bypass-wrapped rules behave correctly when the
+    bypass record doesn't exist (no $Setup record → null → rule doesn't fire,
+    matching SF). Probed via $-references because those are the simplest way
+    to inject a null operand from a formula."""
+
+    def _eval(self, formula, globals_dict=None):
+        rec = {'_globals': globals_dict or {}}
+        return evaluate(parse_formula(formula), rec, is_new=False)
+
+    # NOT
+    def test_NOT_null_is_null(self):
+        self.assertIsNone(self._eval('NOT($Setup.X.Y)'))
+
+    def test_NOT_true_is_false(self):
+        self.assertFalse(self._eval('NOT($Setup.X.Y)',
+                                    {'Setup': {'X': {'Y': True}}}))
+
+    def test_NOT_false_is_true(self):
+        self.assertTrue(self._eval('NOT($Setup.X.Y)',
+                                   {'Setup': {'X': {'Y': False}}}))
+
+    # AND function form
+    def test_AND_null_true_is_null(self):
+        self.assertIsNone(self._eval('AND($Setup.X.Y, TRUE)'))
+
+    def test_AND_null_false_is_false(self):
+        self.assertFalse(self._eval('AND($Setup.X.Y, FALSE)'))
+
+    def test_AND_true_true_is_true(self):
+        self.assertTrue(self._eval('AND($Setup.X.Y, TRUE)',
+                                   {'Setup': {'X': {'Y': True}}}))
+
+    # OR function form
+    def test_OR_null_true_is_true(self):
+        self.assertTrue(self._eval('OR($Setup.X.Y, TRUE)'))
+
+    def test_OR_null_false_is_null(self):
+        self.assertIsNone(self._eval('OR($Setup.X.Y, FALSE)'))
+
+    def test_OR_false_false_is_false(self):
+        self.assertFalse(self._eval('OR($Setup.X.Y, FALSE)',
+                                    {'Setup': {'X': {'Y': False}}}))
+
+    # && / || operators (same semantics as AND/OR)
+    def test_double_amp_null_true_is_null(self):
+        self.assertIsNone(self._eval('$Setup.X.Y && TRUE'))
+
+    def test_double_amp_null_false_is_false(self):
+        self.assertFalse(self._eval('$Setup.X.Y && FALSE'))
+
+    def test_double_pipe_null_true_is_true(self):
+        self.assertTrue(self._eval('$Setup.X.Y || TRUE'))
+
+    def test_double_pipe_null_false_is_null(self):
+        self.assertIsNone(self._eval('$Setup.X.Y || FALSE'))
+
+
+class BypassWrappedRuleTests(unittest.TestCase):
+    """End-to-end: the production bypass pattern
+        AND(NOT($Setup.Bypass__c.Bypass_Validation__c), OR(<branches>))
+    must match SF in all three states: bypass=false (fires normally),
+    bypass=true (admin escape — never fires), missing record (never fires,
+    via 3VL: NOT(null)=null → AND(null, true)=null → falsy)."""
+
+    BYPASS_RULE = (
+        'AND('
+        ' NOT($Setup.Bypass__c.Bypass_Validation__c),'
+        ' OR(SBQQ__Status__c == "Approved", SBQQ__Primary__c == TRUE)'
+        ')'
+    )
+
+    def _fires(self, globals_dict, record):
+        rec = dict(record)
+        rec['_globals'] = globals_dict
+        return bool(evaluate(parse_formula(self.BYPASS_RULE), rec, is_new=False))
+
+    def test_bypass_false_and_branch_fires(self):
+        # Org-default record exists, bypass=false: rule behaves normally.
+        self.assertTrue(self._fires(
+            {'Setup': {'Bypass__c': {'Bypass_Validation__c': False}}},
+            {'SBQQ__Status__c': 'Approved', 'SBQQ__Primary__c': False},
+        ))
+
+    def test_bypass_false_and_branch_does_not_fire(self):
+        self.assertFalse(self._fires(
+            {'Setup': {'Bypass__c': {'Bypass_Validation__c': False}}},
+            {'SBQQ__Status__c': 'Draft', 'SBQQ__Primary__c': False},
+        ))
+
+    def test_bypass_true_overrides_even_when_branch_would_fire(self):
+        # Admin escape: bypass=true → NOT(true)=false → AND short-circuits.
+        self.assertFalse(self._fires(
+            {'Setup': {'Bypass__c': {'Bypass_Validation__c': True}}},
+            {'SBQQ__Status__c': 'Approved', 'SBQQ__Primary__c': True},
+        ))
+
+    def test_missing_bypass_record_does_not_fire(self):
+        # No record at any tier → NOT(null)=null → AND(null, true)=null →
+        # falsy → rule does not fire. Matches SF when no custom-setting
+        # records exist at user, profile, or org-default level.
+        self.assertFalse(self._fires(
+            {},
+            {'SBQQ__Status__c': 'Approved', 'SBQQ__Primary__c': True},
+        ))
+
+
+class GlobalRefDescribeTests(unittest.TestCase):
+    """The describer renders GlobalRef cleanly so plain-English explanations
+    don't crash on bypass-wrapped rules."""
+
+    def test_describe_renders_dollar_path(self):
+        from quopilot.rules.formula import describe_formula
+        out = describe_formula(parse_formula('$Setup.Bypass__c.Bypass_Validation__c'))
+        self.assertIn('$Setup.Bypass__c.Bypass_Validation__c', out)

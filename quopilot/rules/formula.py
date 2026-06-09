@@ -120,6 +120,28 @@ def tokenize(formula):
                 tokens.append(Token('IDENT', word))
             i = j
             continue
+        # $-reference: $Family.Segment(.Segment)+ — e.g. $Setup.Bypass__c.X,
+        # $User.ProfileId, $Permission.ModifyAllData. Lexed as a single
+        # GLOBAL_REF token carrying the tuple of path segments; resolved
+        # against record['_globals'] at evaluation time (never the record
+        # dict, never SOQL'd as a record field).
+        if formula[i] == '$':
+            j = i + 1
+            if j >= len(formula) or not (formula[j].isalpha() or formula[j] == '_'):
+                raise ValueError(f"Expected identifier after '$' at position {i}")
+            segments = []
+            while j < len(formula) and (formula[j].isalpha() or formula[j] == '_'):
+                start = j
+                while j < len(formula) and (formula[j].isalnum() or formula[j] == '_'):
+                    j += 1
+                segments.append(formula[start:j])
+                if j < len(formula) and formula[j] == '.':
+                    j += 1
+                    continue
+                break
+            tokens.append(Token('GLOBAL_REF', tuple(segments)))
+            i = j
+            continue
         raise ValueError(f"Unexpected character: {formula[i]!r}")
     tokens.append(Token('EOF', None))
     return tokens
@@ -134,6 +156,14 @@ class Literal:
 class FieldRef:
     def __init__(self, name):
         self.name = name
+
+class GlobalRef:
+    """A Salesforce $-reference like $Setup.Bypass__c.Bypass_Validation__c or
+    $User.ProfileId. Distinct from FieldRef because it resolves from
+    record['_globals'] (an externally hydrated nested dict) rather than the
+    record itself, and is omitted from record-field walks like extract_fields."""
+    def __init__(self, path):
+        self.path = path  # tuple[str, ...]
 
 class FuncCall:
     def __init__(self, name, args):
@@ -248,6 +278,9 @@ class Parser:
         if tok.kind == 'NULL':
             self.consume()
             return Literal(None)
+        if tok.kind == 'GLOBAL_REF':
+            self.consume()
+            return GlobalRef(tok.value)
         if tok.kind == 'LPAREN':
             self.consume()
             node = self.or_expr()
@@ -374,10 +407,70 @@ def _values_equivalent(a, b):
     return False
 
 
+def _resolve_global(globals_dict, path):
+    """Walk a nested dict by path tuple. Returns the leaf value, or None when
+    any segment is missing — the SF "no $Setup record exists" semantics. The
+    None must propagate through 3VL operators, not short-circuit to False."""
+    if not globals_dict:
+        return None
+    cur = globals_dict
+    for seg in path:
+        if not isinstance(cur, dict) or seg not in cur:
+            return None
+        cur = cur[seg]
+    return cur
+
+
+def _3vl_not(v):
+    if v is None:
+        return None
+    return not v
+
+
+def _3vl_and(a, b):
+    # F dominates; otherwise null contagion.
+    if a is False or b is False:
+        return False
+    if a is None or b is None:
+        return None
+    return bool(a) and bool(b)
+
+
+def _3vl_or(a, b):
+    # T dominates; otherwise null contagion.
+    if a is True or b is True:
+        return True
+    if a is None or b is None:
+        return None
+    return bool(a) or bool(b)
+
+
+def _3vl_all(values):
+    seen_null = False
+    for v in values:
+        if v is False or (v is not None and v is not True and not v):
+            return False
+        if v is None:
+            seen_null = True
+    return None if seen_null else True
+
+
+def _3vl_any(values):
+    seen_null = False
+    for v in values:
+        if v is True or (v is not None and v is not False and v):
+            return True
+        if v is None:
+            seen_null = True
+    return None if seen_null else False
+
+
 def evaluate(node, record, is_new=True):
     """Recursively evaluate an AST node against a Salesforce record dict."""
     if isinstance(node, Literal):
         return node.value
+    if isinstance(node, GlobalRef):
+        return _resolve_global(record.get('_globals'), node.path)
     if isinstance(node, FieldRef):
         v = record.get(node.name)
         # SF evaluates percent fields as their decimal value: a 55% field is
@@ -396,14 +489,16 @@ def evaluate(node, record, is_new=True):
     if isinstance(node, UnaryOp):
         val = evaluate(node.operand, record, is_new)
         if node.op == '!':
-            return not val
+            return _3vl_not(val)
         if node.op == '-':
             return -(val or 0)
     if isinstance(node, BinOp):
         if node.op == '&&':
-            return bool(evaluate(node.left, record, is_new) and evaluate(node.right, record, is_new))
+            return _3vl_and(evaluate(node.left, record, is_new),
+                            evaluate(node.right, record, is_new))
         if node.op == '||':
-            return bool(evaluate(node.left, record, is_new) or evaluate(node.right, record, is_new))
+            return _3vl_or(evaluate(node.left, record, is_new),
+                           evaluate(node.right, record, is_new))
         left = evaluate(node.left, record, is_new)
         right = evaluate(node.right, record, is_new)
         if node.op == '=':
@@ -478,11 +573,11 @@ def evaluate(node, record, is_new=True):
         if n == 'IF':
             return evaluate(a[1], record, is_new) if evaluate(a[0], record, is_new) else evaluate(a[2], record, is_new)
         if n == 'AND':
-            return all(evaluate(x, record, is_new) for x in a)
+            return _3vl_all(evaluate(x, record, is_new) for x in a)
         if n == 'OR':
-            return any(evaluate(x, record, is_new) for x in a)
+            return _3vl_any(evaluate(x, record, is_new) for x in a)
         if n == 'NOT':
-            return not evaluate(a[0], record, is_new)
+            return _3vl_not(evaluate(a[0], record, is_new))
         if n == 'CASE':
             v = evaluate(a[0], record, is_new)
             i = 1
@@ -706,10 +801,14 @@ def evaluate(node, record, is_new=True):
 # ── AST helpers ──
 
 def extract_fields(node):
-    """Return the set of all field API names referenced in the AST."""
+    """Return the set of all field API names referenced in the AST.
+
+    GlobalRef paths ($Setup.X.Y etc.) are intentionally excluded — they don't
+    live on the record and must not be added to hydration sets, or the prior/
+    formula field indexes would push them into SOQL fetches and fail."""
     if isinstance(node, FieldRef):
         return {node.name}
-    if isinstance(node, Literal):
+    if isinstance(node, (Literal, GlobalRef)):
         return set()
     if isinstance(node, UnaryOp):
         return extract_fields(node.operand)
@@ -719,6 +818,28 @@ def extract_fields(node):
         result = set()
         for arg in node.args:
             result |= extract_fields(arg)
+        return result
+    return set()
+
+
+def extract_global_refs(node):
+    """Return the set of GlobalRef path tuples referenced in the AST.
+
+    Counterpart to extract_fields, scoped to $-references. Future request-time
+    hydration will read this index to decide which $Setup / $User / etc.
+    values to fetch."""
+    if isinstance(node, GlobalRef):
+        return {node.path}
+    if isinstance(node, (Literal, FieldRef)):
+        return set()
+    if isinstance(node, UnaryOp):
+        return extract_global_refs(node.operand)
+    if isinstance(node, BinOp):
+        return extract_global_refs(node.left) | extract_global_refs(node.right)
+    if isinstance(node, FuncCall):
+        result = set()
+        for arg in node.args:
+            result |= extract_global_refs(arg)
         return result
     return set()
 
@@ -1048,6 +1169,9 @@ def describe_formula(node, label_map=None):
 
     if isinstance(node, FieldRef):
         return _humanize_field(node.name, lm)
+
+    if isinstance(node, GlobalRef):
+        return '$' + '.'.join(node.path)
 
     if isinstance(node, UnaryOp):
         if node.op == '!' and isinstance(node.operand, FuncCall) and node.operand.name == 'ISPICKVAL':

@@ -1,0 +1,296 @@
+"""Phase 3: request-time hydration of record['_globals'] from $-references.
+
+V1 scope: $Setup (3-tier user → profile → org-default) and $User (Id, ProfileId,
+UserType from UserInfo). $Profile / $Permission / $CustomMetadata defer to 3b.
+
+Failure mode: silent null + WARN log + diagnostic row. The 3VL evaluator
+already handles None in NOT/AND/OR per SF semantics, so a fetch miss makes the
+referenced path null → the surrounding rule typically resolves to null/false →
+rule doesn't fire. Fail-safe: same effect as the admin having intentionally
+flipped the bypass to true.
+
+These tests mock get_org_auth + requests.get so they don't need a live SF org.
+"""
+
+import unittest
+from unittest.mock import patch, MagicMock
+
+from quopilot.rules.formula import parse_formula, evaluate
+from quopilot.storage import cache
+
+
+ORG = "_phase3_test_org"
+OBJ = "SBQQ__Quote__c"
+ACCESS = "test-token"
+INSTANCE = "https://test.my.salesforce.com"
+
+USER_ID = "005000000000001"
+PROFILE_ID = "00e000000000001"
+ORG_DEFAULT_ID = "00D000000000001"
+
+
+def _mock_resp(status=200, body=None):
+    m = MagicMock()
+    m.status_code = status
+    m.json.return_value = body or {}
+    m.text = str(body or "")
+    return m
+
+
+def _userinfo():
+    return _mock_resp(200, {
+        "user_id": USER_ID,
+        "profile_id": PROFILE_ID,
+        "organization_id": ORG_DEFAULT_ID,
+        "user_type": "STANDARD",
+    })
+
+
+def _soql_records(*rows):
+    return _mock_resp(200, {"records": list(rows)})
+
+
+def _seed_index(*dotted_paths):
+    """Seed the cache so attach_globals reads the same paths every test.
+    Backend-agnostic: overwrites whatever was there (memory or Redis) by
+    storing a single fake rule whose global_refs are the desired set —
+    aggregation in store_validation_rules then becomes that set."""
+    cache.store_validation_rules(OBJ, [{
+        "name": "Seed",
+        "formula": "",
+        "error_message": "msg",
+        "prior_fields": [],
+        "formula_fields": [],
+        "global_refs": list(dotted_paths),
+    }], org_id=ORG)
+
+
+def _reset_hydrator_caches():
+    """The hydrator keeps small in-process TTL caches. Wipe between tests so
+    one test doesn't leak a fetched UserInfo into the next."""
+    from quopilot.rules import globals_hydrator
+    globals_hydrator._user_globals_cache.clear()
+    globals_hydrator._setup_values_cache.clear()
+
+
+class FastPathTests(unittest.TestCase):
+    """No $-refs in the index → zero network, zero record mutation. This is
+    the path that matters most: most orgs won't use $-refs at all."""
+
+    def setUp(self):
+        _seed_index()   # empty index — overwrites any prior fixture
+        _reset_hydrator_caches()
+
+    def test_empty_index_no_op(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        # No store_validation_rules call → index is empty
+        rec = {"SBQQ__Status__c": "Draft"}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth") as ga:
+            attach_globals(rec, ORG, OBJ)
+        ga.assert_not_called()
+        self.assertNotIn("_globals", rec)
+
+    def test_no_op_does_not_touch_existing_globals(self):
+        # An upstream caller might pre-attach _globals (tests, replay tooling).
+        # The hydrator's empty-index fast-path must not stomp it.
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {"_globals": {"sentinel": True}}
+        attach_globals(rec, ORG, OBJ)
+        self.assertEqual(rec["_globals"], {"sentinel": True})
+
+
+class FamilyGroupingTests(unittest.TestCase):
+    """Pure helper: split dotted paths by their first segment. The hydrator
+    uses this to dispatch per family. Tested in isolation because it's the
+    one piece guaranteed to need a unit test if family scope ever changes."""
+
+    def test_groups_paths_by_first_segment(self):
+        from quopilot.rules.globals_hydrator import _group_by_family
+        out = _group_by_family([
+            "Setup.Bypass__c.Bypass_Validation__c",
+            "Setup.OtherType__c.X",
+            "User.ProfileId",
+            "User.UserType",
+        ])
+        self.assertEqual(out, {
+            "Setup": [
+                "Setup.Bypass__c.Bypass_Validation__c",
+                "Setup.OtherType__c.X",
+            ],
+            "User": ["User.ProfileId", "User.UserType"],
+        })
+
+
+class UserHydrationTests(unittest.TestCase):
+    """$User.{Id,ProfileId,UserType} resolved from /services/oauth2/userinfo.
+    Other $User fields are NOT supported in V1 — they resolve to None and
+    propagate through 3VL."""
+
+    def setUp(self):
+        _seed_index("User.ProfileId", "User.UserType")
+        _reset_hydrator_caches()
+
+    def test_userinfo_populates_referenced_fields(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   return_value=_userinfo()):
+            attach_globals(rec, ORG, OBJ)
+        self.assertEqual(rec["_globals"]["User"]["ProfileId"], PROFILE_ID)
+        self.assertEqual(rec["_globals"]["User"]["UserType"], "STANDARD")
+
+    def test_userinfo_http_failure_resolves_to_null_no_raise(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   return_value=_mock_resp(500, {"error": "boom"})):
+            attach_globals(rec, ORG, OBJ)
+        # Hydrator MUST NOT raise; downstream rule eval gets None for the path,
+        # 3VL makes the surrounding AND/NOT propagate null.
+        self.assertIsNone(rec.get("_globals", {}).get("User", {}).get("ProfileId"))
+
+    def test_userinfo_network_exception_resolves_to_null_no_raise(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=ConnectionError("dns")):
+            attach_globals(rec, ORG, OBJ)
+        self.assertIsNone(rec.get("_globals", {}).get("User", {}).get("ProfileId"))
+
+    def test_userinfo_cached_across_calls(self):
+        # Second attach_globals call against the same org reuses the UserInfo
+        # — the ~1h55m TTL design intent.
+        from quopilot.rules.globals_hydrator import attach_globals
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   return_value=_userinfo()) as rg:
+            attach_globals({}, ORG, OBJ)
+            attach_globals({}, ORG, OBJ)
+        self.assertEqual(rg.call_count, 1)
+
+
+class SetupThreeTierTests(unittest.TestCase):
+    """Hierarchical custom-setting resolution: user-scoped row wins over
+    profile-scoped, which wins over org-default. Per FIELD (not per row) —
+    a user-scoped row with field=null still falls through to the next tier
+    for that field, matching SF semantics."""
+
+    def setUp(self):
+        _seed_index("Setup.Bypass__c.Bypass_Validation__c")
+        _reset_hydrator_caches()
+
+    def _call(self, setup_rows):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _soql_records(*setup_rows)]):
+            attach_globals(rec, ORG, OBJ)
+        return rec.get("_globals", {}).get("Setup", {}).get("Bypass__c", {})
+
+    def test_user_row_wins_over_profile_and_org(self):
+        out = self._call([
+            {"SetupOwnerId": USER_ID, "Bypass_Validation__c": True},
+            {"SetupOwnerId": PROFILE_ID, "Bypass_Validation__c": False},
+            {"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False},
+        ])
+        self.assertEqual(out["Bypass_Validation__c"], True)
+
+    def test_profile_row_wins_when_no_user_row(self):
+        out = self._call([
+            {"SetupOwnerId": PROFILE_ID, "Bypass_Validation__c": True},
+            {"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False},
+        ])
+        self.assertEqual(out["Bypass_Validation__c"], True)
+
+    def test_org_default_used_when_neither_user_nor_profile_row(self):
+        out = self._call([
+            {"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False},
+        ])
+        self.assertEqual(out["Bypass_Validation__c"], False)
+
+    def test_user_row_with_null_field_falls_through_per_field(self):
+        # Match SF: tier resolution is per-field, not per-row. A user-scoped
+        # row that's silent on this field should not block the profile/org
+        # row's value.
+        out = self._call([
+            {"SetupOwnerId": USER_ID, "Bypass_Validation__c": None},
+            {"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": True},
+        ])
+        self.assertEqual(out["Bypass_Validation__c"], True)
+
+    def test_no_rows_anywhere_yields_null(self):
+        out = self._call([])
+        self.assertIsNone(out["Bypass_Validation__c"])
+
+    def test_soql_failure_yields_null_no_raise(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _mock_resp(500, {"error": "boom"})]):
+            attach_globals(rec, ORG, OBJ)
+        bypass = rec.get("_globals", {}).get("Setup", {}).get("Bypass__c", {})
+        self.assertIsNone(bypass.get("Bypass_Validation__c"))
+
+
+class BypassRuleIntegrationTests(unittest.TestCase):
+    """End-to-end: real bypass-wrapped rule evaluated against a hydrated
+    record. The three setup states (false / true / missing) must produce
+    fires / doesn't-fire / doesn't-fire (the same matrix as Phase 1's
+    BypassWrappedRuleTests, but reached via the hydrator instead of a
+    hand-built _globals dict)."""
+
+    BYPASS_RULE = (
+        'AND('
+        ' NOT($Setup.Bypass__c.Bypass_Validation__c),'
+        ' OR(SBQQ__Status__c == "Approved", SBQQ__Primary__c == TRUE)'
+        ')'
+    )
+
+    def setUp(self):
+        _seed_index("Setup.Bypass__c.Bypass_Validation__c")
+        _reset_hydrator_caches()
+
+    def _fires(self, setup_rows, record):
+        from quopilot.rules.globals_hydrator import attach_globals
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _soql_records(*setup_rows)]):
+            attach_globals(record, ORG, OBJ)
+        return bool(evaluate(parse_formula(self.BYPASS_RULE), record, is_new=False))
+
+    def test_org_default_false_branch_triggers_rule(self):
+        self.assertTrue(self._fires(
+            [{"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False}],
+            {"SBQQ__Status__c": "Approved", "SBQQ__Primary__c": False},
+        ))
+
+    def test_user_bypass_true_overrides(self):
+        self.assertFalse(self._fires(
+            [{"SetupOwnerId": USER_ID, "Bypass_Validation__c": True},
+             {"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False}],
+            {"SBQQ__Status__c": "Approved", "SBQQ__Primary__c": True},
+        ))
+
+    def test_no_setup_records_rule_does_not_fire(self):
+        # Fail-safe: no $Setup row at any tier → 3VL → AND short-circuits to
+        # null/false → rule doesn't fire. Same observable behavior as bypass=true.
+        self.assertFalse(self._fires(
+            [],
+            {"SBQQ__Status__c": "Approved", "SBQQ__Primary__c": True},
+        ))
+
+
+if __name__ == "__main__":
+    unittest.main()
