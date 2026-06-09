@@ -6,6 +6,8 @@ Also fetches validation rule definitions from GitHub repos or the Tooling API.
 
 Usage:
     python -m quopilot.rules.formula <record_json_file> <github_repo_url>
+
+A sample record_json_file lives at examples/record.json.
 """
 
 import hashlib

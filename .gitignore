@@ -1,0 +1,16 @@
+# ── Secrets / dev-only credentials ──
+# Both files are dev-local (JWT signing key + self-signed cert for HTTPS dev).
+# Rotate before production use; never commit production keys here.
+private.pem
+server.crt
+.env
+
+# ── Python ──
+*.pyc
+__pycache__/
+.venv/
+
+# ── Tool output artifacts (regenerable, not source) ──
+sweep_results/
+replay_results/
+triage_results/

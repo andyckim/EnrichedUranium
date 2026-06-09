@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Quopilot Cache Architecture</title>
+<style>
+  body {
+    margin: 0;
+    padding: 32px;
+    background: #F8FAFC;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    display: flex;
+    justify-content: center;
+  }
+  svg { display: block; }
+  text { user-select: none; }
+</style>
+</head>
+<body>
+<svg width="920" height="860" viewBox="0 0 920 860" xmlns="http://www.w3.org/2000/svg">
+<defs>
+  <marker id="arr"      markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0,8 3,0 6" fill="#64748B"/></marker>
+  <marker id="arr-blue" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0,8 3,0 6" fill="#2563EB"/></marker>
+  <marker id="arr-amb"  markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0,8 3,0 6" fill="#D97706"/></marker>
+  <marker id="arr-red"  markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0,8 3,0 6" fill="#B91C1C"/></marker>
+  <marker id="arr-grn"  markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0,8 3,0 6" fill="#15803D"/></marker>
+  <marker id="arr-grn-l" markerWidth="8" markerHeight="6" refX="0" refY="3" orient="auto"><polygon points="8 0,0 3,8 6" fill="#15803D"/></marker>
+</defs>
+
+<!-- ═══════════════════════════════════════════
+     TITLE
+═══════════════════════════════════════════ -->
+<text x="460" y="28" text-anchor="middle" font-size="17" font-weight="700" fill="#0F172A">Quopilot — Cache Architecture</text>
+
+<!-- ═══════════════════════════════════════════
+     CHROME EXTENSION
+═══════════════════════════════════════════ -->
+<rect x="80" y="45" width="700" height="78" rx="8" fill="#EEF2FF" stroke="#4F46E5" stroke-width="2"/>
+<text x="460" y="64" text-anchor="middle" font-size="12" font-weight="700" fill="#3730A3" letter-spacing="0.5">CHROME EXTENSION</text>
+
+<!-- Health request pill -->
+<rect x="120" y="72" width="220" height="36" rx="6" fill="#4F46E5"/>
+<text x="230" y="87" text-anchor="middle" font-size="11" font-weight="600" fill="#fff">POST /api/quote-health</text>
+<text x="230" y="101" text-anchor="middle" font-size="10" fill="#C7D2FE">debounced · field-value fingerprint</text>
+
+<!-- Explain request pill -->
+<rect x="520" y="72" width="220" height="36" rx="6" fill="#4F46E5"/>
+<text x="630" y="87" text-anchor="middle" font-size="11" font-weight="600" fill="#fff">POST /api/explain</text>
+<text x="630" y="101" text-anchor="middle" font-size="10" fill="#C7D2FE">on save error · carries error messages</text>
+
+<!-- Arrows: extension → flask -->
+<line x1="230" y1="123" x2="230" y2="148" stroke="#64748B" stroke-width="1.5" marker-end="url(#arr)"/>
+<line x1="630" y1="123" x2="630" y2="148" stroke="#64748B" stroke-width="1.5" marker-end="url(#arr)"/>
+
+<!-- ═══════════════════════════════════════════
+     FLASK SERVER (outer)
+═══════════════════════════════════════════ -->
+<rect x="40" y="148" width="760" height="360" rx="8" fill="#F0FDF4" stroke="#0F766E" stroke-width="2"/>
+<text x="420" y="168" text-anchor="middle" font-size="11" font-weight="700" fill="#0F766E" letter-spacing="0.5">FLASK SERVER — in-process memory</text>
+
+<!-- Endpoint boxes -->
+<rect x="70" y="177" width="250" height="42" rx="6" fill="#DCFCE7" stroke="#0F766E" stroke-width="1.5"/>
+<text x="195" y="196" text-anchor="middle" font-size="11" font-weight="600" fill="#065F46">process_health_payload()</text>
+<text x="195" y="212" text-anchor="middle" font-size="10" fill="#0F766E">→ eval_cache → L1 → rules eval → at_risk</text>
+
+<rect x="520" y="177" width="250" height="42" rx="6" fill="#DCFCE7" stroke="#0F766E" stroke-width="1.5"/>
+<text x="645" y="196" text-anchor="middle" font-size="11" font-weight="600" fill="#065F46">process_payload()</text>
+<text x="645" y="212" text-anchor="middle" font-size="10" fill="#0F766E">fast: message-index  ·  fallback: eval_cache</text>
+
+<!-- Connector from both endpoints down -->
+<line x1="195" y1="219" x2="195" y2="242" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4,3"/>
+<line x1="645" y1="219" x2="645" y2="242" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4,3"/>
+<line x1="195" y1="242" x2="420" y2="242" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4,3"/>
+<line x1="645" y1="242" x2="420" y2="242" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4,3"/>
+<line x1="420" y1="242" x2="420" y2="257" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr)"/>
+
+<!-- ── EVAL CACHE ── -->
+<rect x="70" y="257" width="720" height="105" rx="6" fill="#FEFCE8" stroke="#D97706" stroke-width="2"/>
+<rect x="70" y="257" width="720" height="24" rx="6" fill="#FEF08A" stroke="#D97706" stroke-width="2"/>
+<rect x="70" y="269" width="720" height="12" fill="#FEF08A"/><!-- square bottom corners on header -->
+<text x="86" y="274" font-size="12" font-weight="700" fill="#92400E">Eval Cache</text>
+<rect x="640" y="261" width="130" height="18" rx="3" fill="#D97706"/>
+<text x="705" y="274" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">TTL · 60 seconds</text>
+
+<text x="86" y="298" font-size="11" fill="#78350F"><tspan font-weight="600">key </tspan>  (org_id, object_type, md5(sorted field values))</text>
+<text x="86" y="316" font-size="11" fill="#78350F"><tspan font-weight="600">value</tspan>  get_validation_error_details() result, labels already enriched</text>
+<text x="86" y="334" font-size="10" fill="#92400E" font-style="italic">Both endpoints share this cache. Whichever runs first populates it; the other gets a free hit.</text>
+<text x="86" y="350" font-size="10" fill="#92400E" font-style="italic">Fast-path (message-index) skips this cache entirely — it only evaluates 1–2 rules anyway.</text>
+
+<!-- miss arrow: eval → L1 -->
+<line x1="420" y1="362" x2="420" y2="382" stroke="#D97706" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr-amb)"/>
+<text x="430" y="376" font-size="10" fill="#D97706" font-weight="600">miss</text>
+
+<!-- ── L1 CACHE ── -->
+<rect x="70" y="382" width="720" height="110" rx="6" fill="#DBEAFE" stroke="#2563EB" stroke-width="2"/>
+<rect x="70" y="382" width="720" height="24" rx="6" fill="#BFDBFE" stroke="#2563EB" stroke-width="2"/>
+<rect x="70" y="394" width="720" height="12" fill="#BFDBFE"/>
+<text x="86" y="399" font-size="12" font-weight="700" fill="#1E3A8A">L1 In-Process Cache</text>
+<rect x="610" y="386" width="160" height="18" rx="3" fill="#2563EB"/>
+<text x="690" y="399" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">TTL · 5 minutes</text>
+
+<!-- Three data type pills -->
+<rect x="86" y="410" width="190" height="28" rx="5" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+<text x="181" y="422" text-anchor="middle" font-size="11" font-weight="600" fill="#1E40AF">field_metadata</text>
+<text x="181" y="435" text-anchor="middle" font-size="9" fill="#3B82F6">label → api_name map</text>
+
+<rect x="295" y="410" width="250" height="28" rx="5" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+<text x="420" y="422" text-anchor="middle" font-size="11" font-weight="600" fill="#1E40AF">validation_rules_by_name</text>
+<text x="420" y="435" text-anchor="middle" font-size="9" fill="#3B82F6">rule_name → rule dict</text>
+
+<rect x="564" y="410" width="210" height="28" rx="5" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+<text x="669" y="422" text-anchor="middle" font-size="11" font-weight="600" fill="#1E40AF">rule_message_index</text>
+<text x="669" y="435" text-anchor="middle" font-size="9" fill="#3B82F6">error_message → [rule_names]</text>
+
+<text x="86" y="460" font-size="10" fill="#1E40AF" font-style="italic">Shared L1 key between load_validation_rules() and load_rules_by_messages() — first call warms it for both.</text>
+<text x="86" y="474" font-size="10" fill="#1E40AF" font-style="italic">Evicted immediately on sync (store_validation_rules / store_field_metadata) — no stale data after a rule update.</text>
+
+<!-- miss arrow: L1 → Redis -->
+<line x1="420" y1="492" x2="420" y2="517" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr-blue)"/>
+<text x="430" y="510" font-size="10" fill="#2563EB" font-weight="600">miss</text>
+
+<!-- ═══════════════════════════════════════════
+     REDIS (L2)
+═══════════════════════════════════════════ -->
+<rect x="80" y="517" width="700" height="115" rx="8" fill="#FEF2F2" stroke="#B91C1C" stroke-width="2"/>
+<rect x="80" y="517" width="700" height="24" rx="8" fill="#FECACA" stroke="#B91C1C" stroke-width="2"/>
+<rect x="80" y="529" width="700" height="12" fill="#FECACA"/>
+<text x="96" y="534" font-size="12" font-weight="700" fill="#7F1D1D">L2 Redis</text>
+<rect x="590" y="521" width="170" height="18" rx="3" fill="#B91C1C"/>
+<text x="675" y="534" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">TTL · 3600 seconds</text>
+
+<text x="96" y="557" font-size="11" fill="#7F1D1D"><tspan font-family="monospace">{org_id}:field_metadata:{object_type}</tspan></text>
+<text x="96" y="574" font-size="11" fill="#7F1D1D"><tspan font-family="monospace">{org_id}:validation_rules_by_name:{object_type}</tspan></text>
+<text x="96" y="591" font-size="11" fill="#7F1D1D"><tspan font-family="monospace">{org_id}:rule_message_index:{object_type}</tspan></text>
+<text x="96" y="610" font-size="10" fill="#991B1B" font-style="italic">Survives server restarts · shared across worker processes · source of truth on cold start or L1 expiry</text>
+<text x="96" y="624" font-size="10" fill="#991B1B" font-style="italic">On L1 miss: fetch from Redis → populate L1. On L1 hit: zero Redis round-trips.</text>
+
+<!-- miss arrow: Redis → Salesforce -->
+<line x1="420" y1="632" x2="420" y2="657" stroke="#B91C1C" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr-red)"/>
+<text x="430" y="650" font-size="10" fill="#B91C1C" font-weight="600">miss → lazy sync</text>
+
+<!-- ═══════════════════════════════════════════
+     SALESFORCE
+═══════════════════════════════════════════ -->
+<rect x="200" y="657" width="480" height="72" rx="8" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="2"/>
+<text x="440" y="677" text-anchor="middle" font-size="12" font-weight="700" fill="#1E40AF">Salesforce API</text>
+<text x="440" y="695" text-anchor="middle" font-size="11" fill="#1E40AF">Tooling API → validation rules &amp; formulas</text>
+<text x="440" y="711" text-anchor="middle" font-size="11" fill="#1E40AF">Describe API → field metadata (label ↔ api_name)</text>
+
+<!-- ═══════════════════════════════════════════
+     SYNC RETURN PATH (right side)
+═══════════════════════════════════════════ -->
+<!-- Salesforce → right → up to Redis -->
+<path d="M 680 693 Q 850 693 850 575" stroke="#15803D" stroke-width="1.5" fill="none" stroke-dasharray="5,4" marker-end="url(#arr-grn)"/>
+<!-- Redis → up → evict L1 -->
+<path d="M 850 517 Q 850 450 790 450" stroke="#15803D" stroke-width="1.5" fill="none" stroke-dasharray="5,4" marker-end="url(#arr-grn)"/>
+
+<!-- Sync labels -->
+<text x="858" y="596" text-anchor="start" font-size="10" fill="#15803D" font-weight="600" transform="rotate(-90,858,596)">sync: write to Redis</text>
+<text x="858" y="468" text-anchor="start" font-size="10" fill="#15803D" font-weight="600" transform="rotate(-90,858,468)">evict L1</text>
+
+<!-- ═══════════════════════════════════════════
+     LEGEND
+═══════════════════════════════════════════ -->
+<rect x="80" y="748" width="760" height="80" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+<text x="460" y="766" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Legend</text>
+
+<!-- legend items row 1 -->
+<line x1="100" y1="780" x2="134" y2="780" stroke="#64748B" stroke-width="1.5" marker-end="url(#arr)"/>
+<text x="140" y="784" font-size="10" fill="#475569">request / response</text>
+
+<line x1="270" y1="780" x2="304" y2="780" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr)"/>
+<text x="310" y="784" font-size="10" fill="#475569">cache lookup (miss path)</text>
+
+<line x1="470" y1="780" x2="504" y2="780" stroke="#15803D" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arr-grn)"/>
+<text x="510" y="784" font-size="10" fill="#475569">sync: write Redis + evict L1</text>
+
+<!-- legend row 2 -->
+<rect x="100" y="793" width="12" height="12" rx="2" fill="#FEFCE8" stroke="#D97706" stroke-width="1.5"/>
+<text x="118" y="803" font-size="10" fill="#475569">Eval Cache — per record fingerprint, 60 s</text>
+
+<rect x="310" y="793" width="12" height="12" rx="2" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.5"/>
+<text x="328" y="803" font-size="10" fill="#475569">L1 Cache — per object type, 5 min</text>
+
+<rect x="500" y="793" width="12" height="12" rx="2" fill="#FEF2F2" stroke="#B91C1C" stroke-width="1.5"/>
+<text x="518" y="803" font-size="10" fill="#475569">L2 Redis — per org + object type, 1 h</text>
+
+</svg>
+</body>
+</html>
