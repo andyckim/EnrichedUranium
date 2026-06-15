@@ -56,6 +56,13 @@ _setup_values_cache: dict = {}
 
 # UserInfo JSON keys -> SF $User field names. V1 covers the three most-common
 # Setup-hierarchy resolution inputs. Anything else stays None.
+#
+# Caveat: /services/oauth2/userinfo does NOT return profile_id (verified
+# empirically; the OIDC profile claim is a URL pointer to /id/<org>/<user>,
+# not the Profile-record ID). The mapping is kept for forward-compat — if SF
+# ever surfaces it as a claim, we'll pick it up automatically — but in
+# practice ProfileId is always missing here and _hydrate_user has to do a
+# one-shot SOQL fallback to fill it in.
 _USERINFO_TO_SF = {
     "user_id": "Id",
     "profile_id": "ProfileId",
@@ -151,8 +158,46 @@ def _hydrate_user(org_id) -> Optional[dict]:
         sf_name: info.get(json_key)
         for json_key, sf_name in _USERINFO_TO_SF.items()
     }
+
+    # UserInfo never returns profile_id (see _USERINFO_TO_SF docstring). Without
+    # ProfileId we can't query the profile tier of $Setup hierarchical custom
+    # settings, so a bypass-wrapped rule whose only Bypass__c row is at the
+    # profile level evaluates as null/false and the rule silently doesn't fire
+    # — exactly the SF/quopilot disagreement verify_bypass.py surfaced. The
+    # fallback is one extra SOQL per token-cycle (~2h), then cached.
+    if data.get("Id") and not data.get("ProfileId"):
+        data["ProfileId"] = _fetch_profile_id(access_token, instance_url, data["Id"])
+
     _user_globals_cache[org_id] = {"data": data, "ts": time.time()}
     return data
+
+
+def _fetch_profile_id(access_token, instance_url, user_id) -> Optional[str]:
+    """One-shot SOQL fallback when UserInfo omits profile_id. Returns the
+    ProfileId or None on failure — caller treats both the same (3VL takes over
+    for any $Setup path that needed it)."""
+    try:
+        url = f"{instance_url}/services/data/{API_VERSION}/query/"
+        resp = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {access_token}",
+                     "Accept": "application/json"},
+            params={"q": f"SELECT ProfileId FROM User WHERE Id = '{user_id}'"},
+            timeout=15,
+        )
+    except Exception as e:
+        log.warning("ProfileId SOQL fallback failed for user=%s: %s", user_id, e)
+        return None
+
+    if resp.status_code != 200:
+        log.warning(
+            "ProfileId SOQL HTTP %d for user=%s: %s",
+            resp.status_code, user_id, resp.text[:200],
+        )
+        return None
+
+    records = (resp.json() or {}).get("records", [])
+    return records[0].get("ProfileId") if records else None
 
 
 # ── $Setup ──
