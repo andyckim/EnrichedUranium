@@ -104,6 +104,8 @@ def explain_product_error():
     """Match a CPQ product rule toast to its rule and return an explanation."""
     if request.method == "OPTIONS":
         return "", 204
+    if not config.PRODUCT_RULES_ENABLED:
+        return jsonify({"error": "feature_disabled"}), 404
 
     payload = request.get_json()
     if not payload:
@@ -142,6 +144,8 @@ def explain_pricing():
     """
     if request.method == "OPTIONS":
         return "", 204
+    if not config.PRICING_RULES_ENABLED:
+        return jsonify({"error": "feature_disabled"}), 404
 
     payload = request.get_json()
     if not payload:
