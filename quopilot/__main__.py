@@ -10,7 +10,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 from quopilot.salesforce.oauth import ensure_org_credentials_indexes
-from quopilot.server import app
+from quopilot.server import create_app
 from quopilot.storage.cache import (
     ensure_llm_explanation_indexes,
     ensure_pricing_indexes,
@@ -37,4 +37,5 @@ log.info("Multi-tenant mode: rules sync lazily on first request per org")
 
 # start_watcher()
 
+app = create_app()
 app.run(port=5001, debug=True)
