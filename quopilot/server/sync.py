@@ -14,7 +14,7 @@ import logging
 
 from flask import Blueprint, jsonify, request
 
-from quopilot import sanitize
+from quopilot import config, sanitize
 from quopilot.rules.pricing import sync_pricing_rules
 from quopilot.rules.product import sync_product_rules
 from quopilot.rules.validation import sync_field_metadata, sync_validation_rules
@@ -31,6 +31,8 @@ def sync_product():
     """Fetch all CPQ product rules from Salesforce and cache them."""
     if request.method == "OPTIONS":
         return "", 204
+    if not config.PRODUCT_RULES_ENABLED:
+        return jsonify({"error": "feature_disabled"}), 404
 
     log.info("POST /api/sync-product-rules — triggered")
 
@@ -49,6 +51,8 @@ def sync_pricing():
     """Fetch all CPQ price rules + their conditions/actions from Salesforce and cache them."""
     if request.method == "OPTIONS":
         return "", 204
+    if not config.PRICING_RULES_ENABLED:
+        return jsonify({"error": "feature_disabled"}), 404
 
     log.info("POST /api/sync-pricing-rules — triggered")
 
