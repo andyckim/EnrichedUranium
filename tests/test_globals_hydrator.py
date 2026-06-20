@@ -175,6 +175,78 @@ class UserHydrationTests(unittest.TestCase):
         self.assertEqual(rg.call_count, 1)
 
 
+class ProfileIdSoqlFallbackTests(unittest.TestCase):
+    """UserInfo (/services/oauth2/userinfo) doesn't return profile_id — that
+    field doesn't exist on the OIDC profile claim. Without ProfileId we can't
+    look up the profile tier of any $Setup hierarchical custom setting, which
+    means bypass-wrapped rules with profile-scoped Bypass__c rows silently
+    fail to bypass. The hydrator falls back to a one-shot SOQL when UserInfo
+    returns a user_id but no profile_id."""
+
+    def setUp(self):
+        _seed_index("Setup.Bypass__c.Bypass_Validation__c")
+        _reset_hydrator_caches()
+
+    @staticmethod
+    def _userinfo_without_profile():
+        return _mock_resp(200, {
+            "user_id": USER_ID,
+            "organization_id": ORG_DEFAULT_ID,
+            "user_type": "STANDARD",
+            # profile_id intentionally absent — production case.
+        })
+
+    def test_soql_fallback_fills_profileid_when_userinfo_omits_it(self):
+        from quopilot.rules import globals_hydrator
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[
+                       self._userinfo_without_profile(),
+                       _soql_records({"ProfileId": PROFILE_ID}),
+                       _soql_records(),   # empty setup-rows query
+                   ]):
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+
+        cached = globals_hydrator._user_globals_cache[ORG]["data"]
+        self.assertEqual(cached["ProfileId"], PROFILE_ID)
+        self.assertEqual(cached["Id"], USER_ID)
+
+    def test_soql_fallback_skipped_when_userinfo_includes_profile_id(self):
+        # Forward-compat path: if SF ever starts returning profile_id in the
+        # OIDC claim, we use it directly and skip the SOQL fetch.
+        from quopilot.rules import globals_hydrator
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _soql_records()]) as rg:
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+
+        # Exactly two HTTP calls: UserInfo + setup-rows SOQL. No ProfileId SOQL.
+        self.assertEqual(rg.call_count, 2)
+        self.assertEqual(
+            globals_hydrator._user_globals_cache[ORG]["data"]["ProfileId"],
+            PROFILE_ID,
+        )
+
+    def test_soql_fallback_failure_leaves_profileid_none_no_raise(self):
+        from quopilot.rules import globals_hydrator
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[
+                       self._userinfo_without_profile(),
+                       _mock_resp(500, {"error": "boom"}),
+                       _soql_records(),
+                   ]):
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+
+        cached = globals_hydrator._user_globals_cache[ORG]["data"]
+        self.assertIsNone(cached["ProfileId"])
+        # User id is still set — partial hydration is the design intent.
+        self.assertEqual(cached["Id"], USER_ID)
+
+
 class SetupThreeTierTests(unittest.TestCase):
     """Hierarchical custom-setting resolution: user-scoped row wins over
     profile-scoped, which wins over org-default. Per FIELD (not per row) —
