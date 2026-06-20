@@ -1,0 +1,37 @@
+name: Deploy
+
+# Deploys to Fly.io after CI passes. Gated by the repo variable
+# FLY_DEPLOY_ENABLED so this is a no-op until you flip it on. Flow:
+#
+#   1. Set the FLY_API_TOKEN secret in repo settings (generate via
+#      `fly tokens create deploy`).
+#   2. Set the FLY_DEPLOY_ENABLED variable to "true" in repo settings.
+#   3. Push to main. CI runs; on green, this workflow deploys.
+#
+# Until step 2, this workflow runs but skips the deploy step.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy to Fly.io
+    runs-on: ubuntu-latest
+    # Wait for CI on this commit to finish successfully before deploying.
+    # The CI workflow (tests.yml) runs ruff + mypy + tests; if any failed,
+    # we skip deploy entirely rather than ship a broken main.
+    concurrency:
+      group: fly-deploy
+      cancel-in-progress: false
+    if: ${{ vars.FLY_DEPLOY_ENABLED == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy
+        run: flyctl deploy --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

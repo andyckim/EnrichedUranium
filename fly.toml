@@ -1,0 +1,71 @@
+# Fly.io config. Generated for the quopilot Flask backend.
+#
+# First-time setup, after editing this file:
+#   1. brew install flyctl
+#   2. fly auth login
+#   3. fly apps create <app-name>   (or `fly launch --copy-config --no-deploy`)
+#   4. Set secrets — see docs/deploy.md for the full list
+#   5. fly deploy
+#
+# `app` and `primary_region` are the two values you'll likely edit before
+# first deploy. Everything else is a sensible default that scales smoothly.
+
+app = "quopilot"
+primary_region = "iad"   # US East (Ashburn). Closest to most SF orgs.
+
+[build]
+  # Uses ./Dockerfile by default. Keep this empty unless you switch to
+  # buildpacks (don't — Docker is the portable artifact).
+
+[env]
+  # PORT is consumed by gunicorn via the Dockerfile CMD. Must match
+  # http_service.internal_port below.
+  PORT = "8080"
+  PYTHONUNBUFFERED = "1"
+  LOG_LEVEL = "INFO"
+
+  # Production cache backend. Redis URL is set as a secret separately.
+  CACHE_BACKEND = "redis"
+
+  # Production feature flags — product/pricing are still beta surfaces.
+  PRODUCT_RULES_ENABLED = "false"
+  PRICING_RULES_ENABLED = "false"
+  QUOTE_HEALTH_ENABLED = "true"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Auto-stop when idle saves cost; auto-start handles the next request.
+  # For V1 we keep at least one machine running so the first user doesn't
+  # eat the cold-start latency (~3-5s for index ensures + create_app).
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    # When in-flight requests cross soft_limit, Fly starts a new machine;
+    # hard_limit refuses new connections. Sized for shared-cpu-1x + 2 workers
+    # × 4 threads = 8 concurrent in-flight. Conservative.
+    soft_limit = 25
+    hard_limit = 50
+
+# /metrics is the Prometheus endpoint registered by quopilot/server/system.py.
+# Fly's checker treats any 200 as healthy. We don't need auth here because the
+# only deployment is Fly's internal network reaching the container.
+[checks]
+  [checks.alive]
+    type = "http"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "get"
+    path = "/metrics"
+
+# Smallest viable size. shared-cpu-1x + 512MB handles V1 traffic comfortably.
+# Bump to shared-cpu-2x + 1GB when you start seeing memory pressure under
+# concurrent LLM-fallback requests.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
