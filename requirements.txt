@@ -10,3 +10,6 @@ requests==2.33.1
 
 # Per-rule replay MCP server (tools/replay)
 mcp>=1.0
+
+# Production WSGI server (gunicorn quopilot.wsgi:app); see Dockerfile + fly.toml
+gunicorn>=22.0

@@ -1,0 +1,148 @@
+# Deploying quopilot to Fly.io
+
+One-shot checklist for the first deploy. Subsequent deploys are auto-triggered
+by pushing to `main` (after the GitHub Actions deploy gate is enabled — see
+step 8).
+
+## 1. Prerequisites
+
+- A Fly.io account (https://fly.io/sign-up)
+- `flyctl` installed: `brew install flyctl`
+- A Salesforce Connected App configured for production OAuth (separate from
+  your dev Connected App; production callback URL points at your Fly app's
+  HTTPS hostname)
+- A MongoDB Atlas account (free M0 tier works for V1)
+- An Upstash Redis account (free tier) — or you can co-locate a Fly Redis app
+
+## 2. Authenticate and create the app
+
+```bash
+fly auth login
+fly apps create quopilot          # or whatever name you set in fly.toml
+```
+
+If the app name in `fly.toml` differs from `quopilot`, edit it before this
+step. App names are globally unique on Fly; you may need to pick something
+like `quopilot-prod` or `<your-org>-quopilot`.
+
+## 3. Set runtime secrets
+
+Each `fly secrets set` call triggers a redeploy. To batch them:
+
+```bash
+fly secrets set \
+  SF_CLIENT_ID="<connected-app-consumer-key>" \
+  SF_USERNAME="<integration-user@yourorg.com>" \
+  SF_OAUTH_CLIENT_ID="<connected-app-consumer-key>" \
+  SF_OAUTH_CLIENT_SECRET="<connected-app-consumer-secret>" \
+  SF_OAUTH_REDIRECT_URI="https://<app-name>.fly.dev/api/auth/callback" \
+  WEBHOOK_SECRET="$(openssl rand -hex 32)" \
+  ANTHROPIC_API_KEY="<sk-ant-...>" \
+  JIRA_BASE_URL="https://yourteam.atlassian.net/" \
+  JIRA_PROJECT_KEY="<key>" \
+  JIRA_EMAIL="<you@yourorg.com>" \
+  JIRA_API_TOKEN="<jira-api-token>" \
+  MONGO_URI="mongodb+srv://<user>:<pw>@<cluster>.mongodb.net" \
+  MONGO_DB_NAME="quopilot" \
+  REDIS_URL="rediss://default:<pw>@<host>:<port>"
+```
+
+### The JWT signing key
+
+`quopilot/salesforce/auth.py` reads the JWT key from a file at the path
+`SF_PRIVATE_KEY_FILE` points to. We never commit the key, never put it in
+the image — `quopilot/wsgi.py` writes it to disk at startup from a secret env
+var:
+
+```bash
+fly secrets set SF_PRIVATE_KEY="$(cat path/to/production-private.pem)"
+```
+
+The wsgi entry point writes this to `private.pem` in the container's working
+directory with mode 0600 before the rest of the app boots.
+
+## 4. Configure the Salesforce Connected App callback
+
+In the Connected App's OAuth settings, the Callback URL must include:
+
+```
+https://<app-name>.fly.dev/api/auth/callback
+```
+
+Plus your custom domain once that's set up (step 7). Salesforce allows
+multiple callback URLs, separated by newlines.
+
+## 5. First deploy
+
+```bash
+fly deploy
+```
+
+Watches the build, deploys to the configured region. Takes ~3-5 minutes the
+first time (image build is uncached).
+
+Verify:
+
+```bash
+curl https://<app-name>.fly.dev/metrics      # should return Prometheus output
+fly logs                                      # should show "Cache backend: redis ..."
+fly status                                    # should show 1 machine running healthy
+```
+
+## 6. Sync rules into the cache
+
+The first `/api/explain` call lazily syncs validation rules per org, but you
+can pre-warm:
+
+```bash
+curl -X POST 'https://<app-name>.fly.dev/api/sync-validation-rules?objectType=SBQQ__Quote__c' \
+  -H "X-Salesforce-Id: <a-user-sf-id-in-the-org>"
+```
+
+## 7. Custom domain (optional, recommended)
+
+```bash
+fly certs add api.quopilot.com               # or whatever you own
+# Add the CNAME Fly tells you to add at your DNS provider
+fly certs check api.quopilot.com             # verifies issuance
+```
+
+Then update `SF_OAUTH_REDIRECT_URI` and the Connected App's callback URL to
+the new hostname.
+
+## 8. Enable auto-deploy from main
+
+The `.github/workflows/deploy.yml` workflow is gated by the repo variable
+`FLY_DEPLOY_ENABLED`. After verifying the first manual deploy works:
+
+1. **Create a deploy token:** `fly tokens create deploy`
+2. **Set the GitHub secret:** repo Settings → Secrets and variables →
+   Actions → New repository secret → `FLY_API_TOKEN` = the token from above
+3. **Enable the gate:** repo Settings → Secrets and variables → Actions →
+   Variables tab → New repository variable → `FLY_DEPLOY_ENABLED` = `true`
+
+From then on, every push to `main` deploys to Fly after the CI tests pass.
+
+## 9. Operational basics
+
+```bash
+fly logs                          # tail logs
+fly status                        # machine health
+fly scale show                    # current size + count
+fly scale memory 1024             # bump RAM if you hit pressure
+fly scale count 2                 # add a second machine for redundancy
+fly ssh console                   # shell into the running container
+fly releases                      # deploy history
+fly releases rollback             # roll back to previous release
+```
+
+## 10. Things to verify before going live
+
+- [ ] `PRODUCT_RULES_ENABLED=false` and `PRICING_RULES_ENABLED=false` are set
+      via `fly secrets set` or as `[env]` in `fly.toml`
+- [ ] `WEBHOOK_SECRET` is a fresh 32+ char random string, not the dev one
+- [ ] The Connected App's callback URL matches `SF_OAUTH_REDIRECT_URI`
+- [ ] Sentry (or equivalent) is wired up — currently a TODO in the punch list
+- [ ] CORS allowlist excludes `*` — currently still open in the punch list
+- [ ] The Chrome extension is pointed at `https://<app-name>.fly.dev`, not
+      `http://localhost:5001`

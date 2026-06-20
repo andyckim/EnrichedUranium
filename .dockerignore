@@ -1,0 +1,35 @@
+# Source-tree noise that doesn't belong in the image.
+.git/
+.github/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Dev-only artifacts and scratchpads.
+.env
+.env.example
+docs/
+examples/
+replay_results/
+sweep_results/
+triage_results/
+
+# Tests + dev tools should NOT ship in the runtime image. They're verified by
+# CI before this image is built; baking them in would only bloat the layer.
+tests/
+tools/
+
+# Secrets must NEVER ship in the image. Fly secrets inject them at runtime.
+private.pem
+server.crt
+*.pem
+
+# IDE / OS noise.
+.vscode/
+.idea/
+.DS_Store

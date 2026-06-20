@@ -1,4 +1,9 @@
-"""Entry point: python -m quopilot"""
+"""Dev-only entry point: `python -m quopilot`.
+
+Runs Flask's single-threaded dev server with debug=True. Suitable for local
+development only. Production uses gunicorn against quopilot.wsgi:app via the
+Dockerfile / Procfile — see docs/deploy.md.
+"""
 
 import logging
 
