@@ -27,9 +27,20 @@ bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 
 @bp.route("/login", methods=["GET"])
 def auth_login():
-    """Redirect the user to the Salesforce OAuth authorization page."""
-    log.info("GET /api/auth/login — initiating OAuth flow")
-    url, _ = create_authorize_url()
+    """Redirect the user to the Salesforce OAuth authorization page.
+
+    Accepts ?env=production (default) or ?env=sandbox. The choice round-trips
+    through OAuth state so the callback exchanges against the same endpoint
+    that issued the auth code, and is persisted to the org's credentials doc
+    so subsequent refresh-token exchanges hit the right endpoint too.
+    """
+    env = request.args.get("env") or "production"
+    log.info("GET /api/auth/login — initiating OAuth flow (env=%s)", env)
+    try:
+        url, _ = create_authorize_url(env=env)
+    except ValueError as e:
+        log.warning("GET /api/auth/login — invalid env %r: %s", env, e)
+        return jsonify({"error": str(e)}), 400
     return redirect(url)
 
 

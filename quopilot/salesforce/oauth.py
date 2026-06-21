@@ -1,4 +1,15 @@
-"""Salesforce OAuth 2.0 Web Server flow with PKCE for end-user login."""
+"""Salesforce OAuth 2.0 Web Server flow with PKCE for end-user login.
+
+Each customer org chooses its environment (production vs. sandbox) at OAuth
+time. The chosen login URL is round-tripped through the OAuth state (via the
+_pending_verifiers entry) so the callback can use the same URL for the token
+exchange, then persisted to the org's credentials doc so subsequent refresh-
+token exchanges hit the right endpoint.
+
+A refresh token issued by test.salesforce.com (sandbox) can ONLY be exchanged
+back against test.salesforce.com — using the wrong endpoint silently fails or
+returns invalid_grant. This module's job is to make sure that doesn't happen.
+"""
 
 import base64
 import hashlib
@@ -15,7 +26,18 @@ from quopilot.subscription import ensure_trial
 
 log = logging.getLogger("quopilot.salesforce.oauth")
 
-_pending_verifiers: dict[str, str] = {}
+# Allowed env values for OAuth entry. Mapped to the Salesforce login endpoint
+# they correspond to. Keep this short and exhaustive — custom My Domain URLs
+# are out of scope for V1 (they'd need a different validation strategy).
+SUPPORTED_LOGIN_ENVS = {
+    "production": "https://login.salesforce.com",
+    "sandbox": "https://test.salesforce.com",
+}
+
+# state -> (code_verifier, login_url). login_url is captured here (not just on
+# the org's credentials doc) so the callback's token exchange — which happens
+# before any org_id is known — uses the correct endpoint.
+_pending_verifiers: dict[str, tuple[str, str]] = {}
 
 
 def _generate_pkce():
@@ -27,17 +49,31 @@ def _generate_pkce():
     return verifier, challenge
 
 
-def create_authorize_url():
+def create_authorize_url(env="production"):
     """Return the Salesforce OAuth authorization URL with PKCE and a state key.
 
+    Args:
+        env: "production" or "sandbox". Determines which login endpoint the
+             user is sent to and (via the round-tripped state) which endpoint
+             the callback exchanges the code against.
+
     Returns:
-        Tuple of (authorize_url, state).  The state is used to look up
-        the code_verifier when the callback arrives.
+        Tuple of (authorize_url, state). The state is used to look up
+        the code_verifier and login URL when the callback arrives.
+
+    Raises:
+        ValueError: if env is not one of SUPPORTED_LOGIN_ENVS.
     """
+    if env not in SUPPORTED_LOGIN_ENVS:
+        raise ValueError(
+            f"Invalid env {env!r}; expected one of {sorted(SUPPORTED_LOGIN_ENVS)}"
+        )
+    login_url = SUPPORTED_LOGIN_ENVS[env]
+
     verifier, challenge = _generate_pkce()
     state = base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode("ascii")
 
-    _pending_verifiers[state] = verifier
+    _pending_verifiers[state] = (verifier, login_url)
 
     params = {
         "response_type": "code",
@@ -48,31 +84,36 @@ def create_authorize_url():
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     }
-    url = f"{config.SF_LOGIN_URL}/services/oauth2/authorize?{urllib.parse.urlencode(params)}"
-    log.info("Generated OAuth authorize URL (state=%s)", state)
+    url = f"{login_url}/services/oauth2/authorize?{urllib.parse.urlencode(params)}"
+    log.info("Generated OAuth authorize URL (state=%s, env=%s)", state, env)
     return url, state
 
 
 def exchange_code(code, state):
     """Exchange an authorization code for tokens and user identity.
 
+    The login URL captured at create_authorize_url time is retrieved from the
+    state entry and used for the token exchange — must match the endpoint that
+    issued the auth code, or Salesforce returns invalid_grant.
+
     Args:
         code: The authorization code from the callback.
         state: The state parameter returned by Salesforce, used to retrieve
-               the matching code_verifier.
+               the matching code_verifier + login URL.
 
     Returns:
         Dict with 'access_token', 'instance_url', and 'user' (identity info).
     """
-    verifier = _pending_verifiers.pop(state, None)
-    if not verifier:
+    entry = _pending_verifiers.pop(state, None)
+    if not entry:
         log.error("Invalid or expired state parameter: %s", state)
         raise RuntimeError("Invalid or expired state parameter")
+    verifier, login_url = entry
 
-    log.info("Exchanging authorization code for tokens (state=%s)", state)
+    log.info("Exchanging authorization code for tokens (state=%s, login=%s)", state, login_url)
 
     resp = requests.post(
-        f"{config.SF_LOGIN_URL}/services/oauth2/token",
+        f"{login_url}/services/oauth2/token",
         data={
             "grant_type": "authorization_code",
             "client_id": config.SF_OAUTH_CLIENT_ID,
@@ -106,6 +147,7 @@ def exchange_code(code, state):
             org_id=org_id,
             refresh_token=refresh_token,
             instance_url=token_data["instance_url"],
+            login_url=login_url,
         )
     elif not refresh_token:
         log.warning("No refresh_token in token response — org credentials not stored")
@@ -165,21 +207,30 @@ def upsert_user(identity):
     return user
 
 
-def _store_org_credentials(org_id, refresh_token, instance_url):
-    """Upsert per-org OAuth credentials (one refresh token per Salesforce org)."""
+def _store_org_credentials(org_id, refresh_token, instance_url, login_url=None):
+    """Upsert per-org OAuth credentials (one refresh token per Salesforce org).
+
+    login_url, if provided, records which Salesforce login endpoint issued the
+    refresh token. Subsequent refresh-token exchanges MUST hit the same endpoint
+    or SF returns invalid_grant. Omitted only when called from legacy code
+    paths; new OAuth flows always supply it.
+    """
     coll = get_org_credentials()
     now = datetime.now(timezone.utc)
+    update = {
+        "org_id": org_id,
+        "refresh_token": refresh_token,
+        "instance_url": instance_url,
+        "updated_at": now,
+    }
+    if login_url:
+        update["login_url"] = login_url
     coll.update_one(
         {"org_id": org_id},
-        {"$set": {
-            "org_id": org_id,
-            "refresh_token": refresh_token,
-            "instance_url": instance_url,
-            "updated_at": now,
-        }},
+        {"$set": update},
         upsert=True,
     )
-    log.debug("Upserted org credentials for org=%s", org_id)
+    log.debug("Upserted org credentials for org=%s (login_url=%s)", org_id, login_url or "<not set>")
 
 
 def load_org_credentials(org_id):
