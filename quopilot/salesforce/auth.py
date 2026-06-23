@@ -139,8 +139,14 @@ def get_org_auth(org_id):
             "A user from this org must log in via OAuth first."
         )
 
+    # creds.get("login_url") falls back to None for legacy docs stored before
+    # per-org login URL was tracked. _exchange_refresh_token then uses
+    # config.SF_LOGIN_URL as a final fallback, preserving pre-existing behavior
+    # for orgs that OAuth'd against production (the default).
     access_token, instance_url = _exchange_refresh_token(
-        creds["refresh_token"], creds["instance_url"]
+        creds["refresh_token"],
+        creds["instance_url"],
+        login_url=creds.get("login_url"),
     )
 
     _org_tokens[org_id] = {
@@ -153,9 +159,17 @@ def get_org_auth(org_id):
     return access_token, instance_url
 
 
-def _exchange_refresh_token(refresh_token, instance_url):
-    """Exchange a refresh token for a fresh access token."""
-    token_url = f"{config.SF_LOGIN_URL}/services/oauth2/token"
+def _exchange_refresh_token(refresh_token, instance_url, login_url=None):
+    """Exchange a refresh token for a fresh access token.
+
+    login_url is the Salesforce endpoint that originally issued the refresh
+    token (production vs. sandbox). Refresh tokens are endpoint-scoped — a
+    sandbox-issued token can ONLY be exchanged against test.salesforce.com,
+    and vice versa. Falls back to config.SF_LOGIN_URL for legacy org docs
+    stored before this field was tracked.
+    """
+    login_url = login_url or config.SF_LOGIN_URL
+    token_url = f"{login_url}/services/oauth2/token"
     log.debug("POST %s (grant_type=refresh_token)", token_url)
 
     resp = requests.post(
