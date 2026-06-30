@@ -221,6 +221,27 @@ class OutageLoggingAndReprobe(RedisFallbackTestBase):
         self.assertTrue(cache._redis_healthy)
         self.assertTrue(any("recovered" in m for m in cm.output), cm.output)
 
+    def test_l1_hit_during_outage_does_not_falsely_recover(self):
+        """During an outage the in-process L1 can serve validation_rules without
+        touching Redis. A load served entirely from L1 must NOT mark Redis
+        healthy or log a (false) recovery, even after the re-probe window."""
+        cache._redis_healthy = False
+        cache._redis_down_since = time.time() - (cache._REDIS_RETRY_INTERVAL + 1)
+        cache._l1[("validation_rules_by_name", "o", "SBQQ__Quote__c")] = {
+            "R1": {"name": "R1"},
+        }
+        cache._l1_ts[("validation_rules_by_name", "o", "SBQQ__Quote__c")] = time.time()
+        # No client set: any actual Redis contact would raise AttributeError.
+        self._use(_DeadRedis())
+
+        with self.assertLogs("quopilot.storage.cache", level="WARNING") as cm:
+            loaded = cache.load_validation_rules("SBQQ__Quote__c", org_id="o")
+            cache.log.warning("sentinel")  # ensure assertLogs has at least one record
+
+        self.assertEqual(loaded, [{"name": "R1"}])
+        self.assertFalse(cache._redis_healthy)
+        self.assertFalse(any("recovered" in m for m in cm.output), cm.output)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,10 +80,12 @@ def _is_fresh(key):
 # ── Redis helpers ──
 
 _redis_client = None
+_redis_contact = threading.local()
 
 
 def _get_redis():
     global _redis_client
+    _redis_contact.reached = True
     if _redis_client is None:
         import redis
         log.info("Connecting to Redis at %s", config.REDIS_URL)
@@ -126,8 +128,11 @@ def _redis_errors():
 
 def _redis_should_try():
     """True if we should attempt a Redis op now. While Redis is marked down we
-    skip it entirely (serving from memory) and only let a single probe through
-    once _REDIS_RETRY_INTERVAL has elapsed."""
+    skip it entirely (serving from memory) until _REDIS_RETRY_INTERVAL has
+    elapsed, after which every op may attempt Redis again until one fails and
+    re-marks it down. The simple health flag has no single-flight, so a sustained
+    outage lets a burst of ops through (each paying a connection/timeout) at the
+    start of each retry window."""
     if _redis_healthy:
         return True
     return (time.time() - _redis_down_since) >= _REDIS_RETRY_INTERVAL
@@ -167,9 +172,11 @@ def _try_redis(fn, *args):
     must fall through to its in-memory code path. Never raises a Redis error."""
     if not _redis_should_try():
         return (False, None)
+    _redis_contact.reached = False
     try:
         result = fn(*args)
-        _mark_redis_up()
+        if _redis_contact.reached:
+            _mark_redis_up()
         return (True, result)
     except _redis_errors() as exc:
         _mark_redis_down(exc)
