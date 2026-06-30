@@ -17,6 +17,8 @@ See https://developer.chrome.com/blog/private-network-access-preflight.
 from flask import Flask
 from flask_cors import CORS
 
+from quopilot import config
+
 from . import admin, admin_dashboard, auth, explain, feedback, sync, system, webhooks
 
 
@@ -27,6 +29,11 @@ def _allow_private_network_access(response):
 
 def create_app() -> Flask:
     app = Flask(__name__)
+
+    # Used by Flask for any signed cookies and as the basis for the OAuth state
+    # cookie's encryption key (salesforce/oauth.py). Required in production -
+    # config fails fast if it's unset there.
+    app.secret_key = config.FLASK_SECRET_KEY
 
     # Register the PNA handler FIRST so it runs LAST (Flask runs after_request
     # in reverse-registration order). Otherwise flask_cors overrides our value.

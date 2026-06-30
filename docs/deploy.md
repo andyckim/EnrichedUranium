@@ -36,6 +36,7 @@ fly secrets set \
   SF_OAUTH_CLIENT_ID="<connected-app-consumer-key>" \
   SF_OAUTH_CLIENT_SECRET="<connected-app-consumer-secret>" \
   SF_OAUTH_REDIRECT_URI="https://<app-name>.fly.dev/api/auth/callback" \
+  FLASK_SECRET_KEY="$(openssl rand -hex 32)" \
   WEBHOOK_SECRET="$(openssl rand -hex 32)" \
   ANTHROPIC_API_KEY="<sk-ant-...>" \
   JIRA_BASE_URL="https://yourteam.atlassian.net/" \
@@ -46,6 +47,20 @@ fly secrets set \
   MONGO_DB_NAME="quopilot" \
   REDIS_URL="rediss://default:<pw>@<host>:<port>"
 ```
+
+### The Flask secret key (OAuth state cookie)
+
+`FLASK_SECRET_KEY` keys the encrypted, short-lived cookie that carries the
+OAuth PKCE state (`code_verifier`, CSRF `state`, login URL) between
+`/api/auth/login` and `/api/auth/callback`.
+The app runs under gunicorn with `--workers 2`, so the callback usually lands
+on a different worker than the login;
+the cookie lets any worker complete the exchange without shared memory.
+It must be a single, stable, random value shared by every worker - generate it
+once with `openssl rand -hex 32` (already included in the batch above) and never
+rotate it mid-flight or in-progress logins will fail.
+Because `QUOPILOT_ENV=production` is set in `fly.toml`, `config.py` fails fast at
+startup if `FLASK_SECRET_KEY` is missing in production.
 
 ### The JWT signing key
 
@@ -141,6 +156,8 @@ fly releases rollback             # roll back to previous release
 - [ ] `PRODUCT_RULES_ENABLED=false` and `PRICING_RULES_ENABLED=false` are set
       via `fly secrets set` or as `[env]` in `fly.toml`
 - [ ] `WEBHOOK_SECRET` is a fresh 32+ char random string, not the dev one
+- [ ] `FLASK_SECRET_KEY` is a fresh 32+ char random string (not the dev
+      default) - OAuth login fails silently across workers without a stable one
 - [ ] The Connected App's callback URL matches `SF_OAUTH_REDIRECT_URI`
 - [ ] Sentry (or equivalent) is wired up — currently a TODO in the punch list
 - [ ] CORS allowlist excludes `*` — currently still open in the punch list

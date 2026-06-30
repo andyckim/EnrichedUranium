@@ -24,6 +24,10 @@ primary_region = "iad"   # US East (Ashburn). Closest to most SF orgs.
   PYTHONUNBUFFERED = "1"
   LOG_LEVEL = "INFO"
 
+  # Production mode. Makes config.py fail fast if FLASK_SECRET_KEY (the OAuth
+  # state cookie's signing/encryption key) is missing - see docs/deploy.md.
+  QUOPILOT_ENV = "production"
+
   # Production cache backend. Redis URL is set as a secret separately.
   CACHE_BACKEND = "redis"
 

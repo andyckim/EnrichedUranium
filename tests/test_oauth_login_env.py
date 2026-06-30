@@ -33,27 +33,21 @@ class CreateAuthorizeUrlEnvTests(unittest.TestCase):
     """create_authorize_url(env=) accepts 'production'/'sandbox' and routes
     the URL + stored login URL accordingly. Invalid env raises ValueError."""
 
-    def setUp(self):
-        oauth._pending_verifiers.clear()
-
     def test_default_env_is_production(self):
-        url, state = oauth.create_authorize_url()
+        url, state, verifier, login_url = oauth.create_authorize_url()
         self.assertIn("login.salesforce.com", url)
         self.assertNotIn("test.salesforce.com", url)
-        verifier, login_url = oauth._pending_verifiers[state]
         self.assertEqual(login_url, "https://login.salesforce.com")
 
     def test_explicit_production_env(self):
-        url, state = oauth.create_authorize_url(env="production")
+        url, state, verifier, login_url = oauth.create_authorize_url(env="production")
         self.assertIn("login.salesforce.com", url)
-        _, login_url = oauth._pending_verifiers[state]
         self.assertEqual(login_url, "https://login.salesforce.com")
 
     def test_sandbox_env_uses_test_salesforce_com(self):
-        url, state = oauth.create_authorize_url(env="sandbox")
+        url, state, verifier, login_url = oauth.create_authorize_url(env="sandbox")
         self.assertIn("test.salesforce.com", url)
         self.assertNotIn("login.salesforce.com", url)
-        _, login_url = oauth._pending_verifiers[state]
         self.assertEqual(login_url, "https://test.salesforce.com")
 
     def test_invalid_env_raises_value_error(self):
@@ -92,15 +86,14 @@ class AuthLoginRouteTests(unittest.TestCase):
 
 class ExchangeCodeUsesStoredLoginUrlTests(unittest.TestCase):
     """Token exchange MUST hit the same endpoint that issued the auth code.
-    The endpoint is captured at create_authorize_url time and round-tripped
-    via the state -> verifier mapping; this test pins that round-trip."""
-
-    def setUp(self):
-        oauth._pending_verifiers.clear()
+    The endpoint is captured at create_authorize_url time and carried to the
+    callback in the encrypted state cookie; this test pins that round-trip by
+    passing the captured verifier + login_url straight into exchange_code."""
 
     def test_sandbox_exchange_calls_test_salesforce(self):
-        # Seed the verifier as if the user had clicked through ?env=sandbox.
-        _, state = oauth.create_authorize_url(env="sandbox")
+        # Capture the verifier + login_url as if the user had clicked through
+        # ?env=sandbox; these are what the callback pulls from the cookie.
+        _, _, verifier, login_url = oauth.create_authorize_url(env="sandbox")
 
         token_resp = _mock_resp(200, {
             "access_token": "tok",
@@ -119,7 +112,7 @@ class ExchangeCodeUsesStoredLoginUrlTests(unittest.TestCase):
              patch("quopilot.salesforce.oauth.requests.get",
                    return_value=identity_resp), \
              patch("quopilot.salesforce.oauth._store_org_credentials") as store:
-            oauth.exchange_code("auth-code", state)
+            oauth.exchange_code("auth-code", verifier, login_url)
 
         # POST went to test.salesforce.com, not login.salesforce.com.
         call_url = post.call_args[0][0]

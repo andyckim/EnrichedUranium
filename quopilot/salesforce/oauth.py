@@ -1,24 +1,37 @@
 """Salesforce OAuth 2.0 Web Server flow with PKCE for end-user login.
 
 Each customer org chooses its environment (production vs. sandbox) at OAuth
-time. The chosen login URL is round-tripped through the OAuth state (via the
-_pending_verifiers entry) so the callback can use the same URL for the token
+time. The chosen login URL is carried through the flow in an encrypted state
+cookie (see server/auth.py) so the callback can use the same URL for the token
 exchange, then persisted to the org's credentials doc so subsequent refresh-
 token exchanges hit the right endpoint.
 
 A refresh token issued by test.salesforce.com (sandbox) can ONLY be exchanged
 back against test.salesforce.com — using the wrong endpoint silently fails or
 returns invalid_grant. This module's job is to make sure that doesn't happen.
+
+PKCE state is STATELESS by design. The app runs under gunicorn with multiple
+workers and no shared memory, so the worker that handles /api/auth/callback is
+usually NOT the one that handled /api/auth/login. Keeping the code_verifier in
+a per-process dict therefore failed ~50% of logins. Instead the verifier +
+state + login_url travel in a short-lived, encrypted cookie (encode_oauth_state
+/ decode_oauth_state below); any worker can decrypt it with the shared
+FLASK_SECRET_KEY. The cookie is encrypted (not merely signed) because the PKCE
+code_verifier must stay confidential - Flask/itsdangerous signed cookies are
+readable by the client, Fernet's authenticated encryption is not.
 """
 
 import base64
+import binascii
 import hashlib
+import json
 import logging
 import os
 import urllib.parse
 from datetime import datetime, timezone
 
 import requests
+from cryptography.fernet import Fernet, InvalidToken
 
 from quopilot import config
 from quopilot.storage.db import get_org_credentials, get_users
@@ -34,10 +47,61 @@ SUPPORTED_LOGIN_ENVS = {
     "sandbox": "https://test.salesforce.com",
 }
 
-# state -> (code_verifier, login_url). login_url is captured here (not just on
-# the org's credentials doc) so the callback's token exchange — which happens
-# before any org_id is known — uses the correct endpoint.
-_pending_verifiers: dict[str, tuple[str, str]] = {}
+# Name + lifetime of the encrypted PKCE state cookie set on /api/auth/login and
+# read (then cleared) on /api/auth/callback. 10 minutes matches the old in-
+# process verifier lifetime - long enough for a human to finish the SF login,
+# short enough to bound replay if the cookie leaks.
+OAUTH_STATE_COOKIE = "quopilot_oauth_state"
+OAUTH_STATE_TTL_SECONDS = 600
+
+
+def _fernet() -> Fernet:
+    """Build the Fernet cipher used to encrypt the OAuth state cookie.
+
+    The key is derived from config.FLASK_SECRET_KEY (SHA-256 → 32-byte urlsafe
+    base64), so every gunicorn worker that shares the secret can decrypt a
+    cookie any other worker issued. Derived per call (cheap) so tests that
+    patch FLASK_SECRET_KEY take effect without module reloads.
+    """
+    key = base64.urlsafe_b64encode(
+        hashlib.sha256(config.FLASK_SECRET_KEY.encode("utf-8")).digest()
+    )
+    return Fernet(key)
+
+
+def encode_oauth_state(state, code_verifier, login_url):
+    """Encrypt the PKCE state needed by the callback into a cookie-safe token.
+
+    The payload (state, code_verifier, login_url) is JSON-encoded then encrypted
+    with Fernet - authenticated encryption, so it's both tamper-proof and
+    confidential (the code_verifier is never exposed to the client).
+    """
+    payload = json.dumps(
+        {"state": state, "code_verifier": code_verifier, "login_url": login_url}
+    )
+    return _fernet().encrypt(payload.encode("utf-8")).decode("ascii")
+
+
+def decode_oauth_state(token, ttl=OAUTH_STATE_TTL_SECONDS):
+    """Decrypt + validate an OAuth state cookie token.
+
+    Returns the payload dict, or None if the token is missing, tampered with,
+    expired (older than ttl seconds), or otherwise undecryptable. Callers treat
+    None as "invalid or expired state" and reject the callback.
+    """
+    if not token:
+        return None
+    try:
+        raw = _fernet().decrypt(token.encode("ascii"), ttl=ttl)
+    except (InvalidToken, binascii.Error, ValueError, TypeError):
+        return None
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or "code_verifier" not in data:
+        return None
+    return data
 
 
 def _generate_pkce():
@@ -58,8 +122,10 @@ def create_authorize_url(env="production"):
              the callback exchanges the code against.
 
     Returns:
-        Tuple of (authorize_url, state). The state is used to look up
-        the code_verifier and login URL when the callback arrives.
+        Tuple of (authorize_url, state, code_verifier, login_url). The caller
+        (server/auth.py) stashes state/code_verifier/login_url in the encrypted
+        state cookie so the callback - possibly on another worker - can finish
+        the exchange. state doubles as the CSRF binding.
 
     Raises:
         ValueError: if env is not one of SUPPORTED_LOGIN_ENVS.
@@ -73,8 +139,6 @@ def create_authorize_url(env="production"):
     verifier, challenge = _generate_pkce()
     state = base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode("ascii")
 
-    _pending_verifiers[state] = (verifier, login_url)
-
     params = {
         "response_type": "code",
         "client_id": config.SF_OAUTH_CLIENT_ID,
@@ -86,31 +150,25 @@ def create_authorize_url(env="production"):
     }
     url = f"{login_url}/services/oauth2/authorize?{urllib.parse.urlencode(params)}"
     log.info("Generated OAuth authorize URL (state=%s, env=%s)", state, env)
-    return url, state
+    return url, state, verifier, login_url
 
 
-def exchange_code(code, state):
+def exchange_code(code, code_verifier, login_url):
     """Exchange an authorization code for tokens and user identity.
 
-    The login URL captured at create_authorize_url time is retrieved from the
-    state entry and used for the token exchange — must match the endpoint that
+    code_verifier and login_url come from the encrypted state cookie (decoded
+    and CSRF-checked by the callback). login_url MUST match the endpoint that
     issued the auth code, or Salesforce returns invalid_grant.
 
     Args:
         code: The authorization code from the callback.
-        state: The state parameter returned by Salesforce, used to retrieve
-               the matching code_verifier + login URL.
+        code_verifier: The PKCE verifier issued at create_authorize_url time.
+        login_url: The Salesforce login endpoint the auth code was issued from.
 
     Returns:
         Dict with 'access_token', 'instance_url', and 'user' (identity info).
     """
-    entry = _pending_verifiers.pop(state, None)
-    if not entry:
-        log.error("Invalid or expired state parameter: %s", state)
-        raise RuntimeError("Invalid or expired state parameter")
-    verifier, login_url = entry
-
-    log.info("Exchanging authorization code for tokens (state=%s, login=%s)", state, login_url)
+    log.info("Exchanging authorization code for tokens (login=%s)", login_url)
 
     resp = requests.post(
         f"{login_url}/services/oauth2/token",
@@ -120,7 +178,7 @@ def exchange_code(code, state):
             "client_secret": config.SF_OAUTH_CLIENT_SECRET,
             "redirect_uri": config.SF_OAUTH_REDIRECT_URI,
             "code": code,
-            "code_verifier": verifier,
+            "code_verifier": code_verifier,
         },
         timeout=30,
     )

@@ -55,6 +55,26 @@ CACHE_BACKEND = _optional("CACHE_BACKEND", "memory")
 CACHE_TTL = _optional("CACHE_TTL", "3600")
 REDIS_URL = _optional("REDIS_URL", "redis://localhost:6379/0")
 
+# ── App environment ──
+# Drives "fail fast in prod" checks. Set QUOPILOT_ENV=production in the deploy
+# env (see fly.toml). Anything else (default) is treated as local/dev.
+QUOPILOT_ENV = _optional("QUOPILOT_ENV", "development").lower()
+IS_PRODUCTION = QUOPILOT_ENV == "production"
+
+# ── Flask secret key (signed/encrypted cookies) ──
+# Used as app.secret_key and to derive the encryption key for the OAuth PKCE
+# state cookie (see salesforce/oauth.py + server/auth.py). The app runs under
+# gunicorn with multiple workers and no shared memory, so PKCE state can't live
+# in a per-process dict - it travels in a cookie keyed off this secret instead.
+# REQUIRED in production (fail fast). A fixed dev default keeps local
+# `python -m quopilot` zero-config; it must NOT be used in production.
+if IS_PRODUCTION:
+    FLASK_SECRET_KEY = _require("FLASK_SECRET_KEY")
+else:
+    FLASK_SECRET_KEY = _optional(
+        "FLASK_SECRET_KEY", "dev-insecure-secret-key-change-me-in-prod"
+    )
+
 # ── Logging ──
 LOG_LEVEL = _optional("LOG_LEVEL", "INFO")
 
@@ -81,3 +101,8 @@ PRICING_RULES_ENABLED = _optional("PRICING_RULES_ENABLED", "true").lower() == "t
 SF_OAUTH_CLIENT_ID = _optional("SF_OAUTH_CLIENT_ID") or SF_CLIENT_ID
 SF_OAUTH_CLIENT_SECRET = _require("SF_OAUTH_CLIENT_SECRET")
 SF_OAUTH_REDIRECT_URI = _optional("SF_OAUTH_REDIRECT_URI", "http://localhost:5001/api/auth/callback")
+
+# The OAuth state cookie is marked Secure only when the redirect URI is HTTPS
+# (i.e. production). Local dev runs over http://localhost, where a Secure cookie
+# would never be sent back on the callback - so we relax it there automatically.
+OAUTH_COOKIE_SECURE = SF_OAUTH_REDIRECT_URI.lower().startswith("https")
