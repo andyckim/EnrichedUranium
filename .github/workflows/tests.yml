@@ -31,4 +31,7 @@ jobs:
         run: mypy quopilot/
 
       - name: Unit tests
-        run: python -m unittest discover tests -v
+        # -t . imports modules as `tests.<name>`, so tests/__init__.py runs and
+        # seeds placeholder env for config (the suite is hermetic; no real creds
+        # in CI). Bare `discover tests` sets top_level_dir=tests and skips it.
+        run: python -m unittest discover -s tests -t . -v
