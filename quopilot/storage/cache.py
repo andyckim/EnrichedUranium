@@ -82,6 +82,16 @@ def _is_fresh(key):
 _redis_client = None
 _redis_contact = threading.local()
 
+# Bound how long a Redis op may block before degrading to memory. Without these,
+# a black-holed/partitioned host hangs the request thread for the OS TCP timeout
+# (tens of seconds) before _try_redis can catch the failure, which the re-probe
+# bursts then amplify. Defaults are generous for a healthy same-host/LAN Redis
+# (sub-ms) but small enough to fail fast into the memory fallback.
+_REDIS_SOCKET_CONNECT_TIMEOUT = float(
+    getattr(config, "REDIS_SOCKET_CONNECT_TIMEOUT", 1.0)
+)
+_REDIS_SOCKET_TIMEOUT = float(getattr(config, "REDIS_SOCKET_TIMEOUT", 2.0))
+
 
 def _get_redis():
     global _redis_client
@@ -89,7 +99,12 @@ def _get_redis():
     if _redis_client is None:
         import redis
         log.info("Connecting to Redis at %s", config.REDIS_URL)
-        _redis_client = redis.from_url(config.REDIS_URL, decode_responses=True)
+        _redis_client = redis.from_url(
+            config.REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=_REDIS_SOCKET_CONNECT_TIMEOUT,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT,
+        )
     return _redis_client
 
 
