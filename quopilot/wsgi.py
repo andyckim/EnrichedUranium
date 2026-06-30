@@ -21,8 +21,29 @@ This module differs from __main__.py in three deliberate ways:
 
 import logging
 import os
+import sys
 
 from quopilot import config
+
+
+def _require_shared_cache_backend():
+    """Refuse to boot under gunicorn with a per-process cache backend.
+
+    Production runs multiple workers (see Dockerfile --workers). The "memory"
+    backend is an in-process dict, so each worker would hold an independent
+    rule cache: duplicate sync storms and answers that differ depending on
+    which worker serves the request. Only "redis" (shared) or "mongodb"
+    (persisted) are valid here. This is the prod-only entry point, so the dev
+    server (__main__.py) is unaffected and may keep using "memory"."""
+    backend = config.CACHE_BACKEND
+    if backend not in ("redis", "mongodb"):
+        print(
+            f"ERROR: CACHE_BACKEND={backend!r} is not valid in production. "
+            "gunicorn runs multiple workers, so the cache must be shared across "
+            "them — set CACHE_BACKEND to 'redis' (or 'mongodb').",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def _materialize_private_key():
@@ -40,6 +61,7 @@ def _materialize_private_key():
     os.chmod(path, 0o600)
 
 
+_require_shared_cache_backend()
 _materialize_private_key()
 
 
