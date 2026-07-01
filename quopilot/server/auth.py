@@ -20,7 +20,7 @@ the existing postMessage channel. See salesforce/session_token.py.
 import json
 import logging
 
-from flask import Blueprint, jsonify, make_response, redirect, request
+from flask import Blueprint, g, jsonify, make_response, redirect, request
 
 from quopilot import config, sanitize
 from quopilot.salesforce.oauth import (
@@ -154,21 +154,16 @@ def auth_callback():
 
 @bp.route("/me", methods=["GET", "OPTIONS"])
 def auth_me():
-    """Return the current user's profile from MongoDB using the X-Salesforce-Id header."""
+    """Return the current user's profile from MongoDB.
+
+    Identity comes from the before_request auth gate (g.sf_user_id), verified
+    from the session token (or the legacy header during dual-accept) - not
+    re-read from a client header here.
+    """
     if request.method == "OPTIONS":
         return "", 204
 
-    sf_id = request.headers.get("X-Salesforce-Id")
-    if not sf_id:
-        log.debug("GET /api/auth/me — no X-Salesforce-Id header")
-        return jsonify({"error": "Not authenticated"}), 401
-
-    try:
-        sf_id = sanitize.salesforce_id(sf_id)
-    except ValueError as e:
-        log.warning("GET /api/auth/me — invalid X-Salesforce-Id: %s", e)
-        return jsonify({"error": str(e)}), 400
-
+    sf_id = g.sf_user_id  # set by the auth gate; guaranteed present past the gate
     log.info("GET /api/auth/me — sf_id=%s", sf_id)
 
     from quopilot.storage.db import get_users

@@ -186,22 +186,22 @@ def feedback():
 
 @bp.route("/escalations", methods=["GET", "OPTIONS"])
 def escalations():
-    """Return all escalated tickets for a user, with current Jira statuses."""
+    """Return the caller's OWN escalated tickets, with current Jira statuses.
+
+    Identity comes from the before_request auth gate (_resolve_sf_user_id ->
+    g.sf_user_id), never a ?salesforce_id query param - a caller may only read
+    their own tickets, so the query-param IDOR is closed cryptographically: you
+    cannot mint a token for another user.
+    """
     if request.method == "OPTIONS":
         return "", 204
 
-    sf_id = request.args.get("salesforce_id")
+    sf_id = _resolve_sf_user_id()
     if not sf_id:
-        log.warning("GET /api/escalations — missing salesforce_id")
-        return jsonify({"error": "Missing salesforce_id"}), 400
+        log.warning("GET /api/escalations — no authenticated identity")
+        return jsonify({"error": "unauthenticated"}), 401
 
-    try:
-        sf_id = sanitize.salesforce_id(sf_id)
-    except ValueError as e:
-        log.warning("GET /api/escalations — invalid salesforce_id: %s", e)
-        return jsonify({"error": str(e)}), 400
-
-    log.info("GET /api/escalations — salesforce_id=%s", sf_id)
+    log.info("GET /api/escalations — sf_id=%s", sf_id)
 
     try:
         result = get_user_escalations(sf_id)
