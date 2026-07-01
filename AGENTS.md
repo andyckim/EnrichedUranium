@@ -1,0 +1,290 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What Quopilot is
+
+Quopilot is the Flask **backend** for a Chrome extension that helps Salesforce CPQ sales reps understand and fix errors they hit in the Salesforce UI.
+When a rep saves a Quote and Salesforce throws a cryptic validation-rule or CPQ product/pricing-rule error toast, the extension scrapes the page and POSTs it here; the backend identifies *which* rule fired, *why*, and *how to fix it*, in plain English.
+Two things make this non-trivial and are the core of the codebase:
+
+1. **We re-implement Salesforce's formula engine** (`rules/formula/`) so we can evaluate validation-rule formulas ourselves, offline, without asking Salesforce. This is what lets us answer "why did this fire?" and "what would fire if you saved right now?" (proactive health check) with zero Salesforce round-trips on the hot path.
+2. **We mirror Salesforce/CPQ's evaluation quirks** - SF null semantics, CPQ before-trigger cascades, label-vs-API-name storage - because the whole product value is predicting exactly what SF will do. Most bugs are a place where our evaluator diverges from SF; most of the tooling (`tools/`) exists to find those divergences.
+
+Unresolvable errors escalate to Jira. Explanations the deterministic engine can't phrase well fall back to an LLM (Anthropic), which can later be promoted back to deterministic via user thumbs feedback.
+
+## Stack
+
+- **Python 3.12**, **Flask 3** (app-factory + blueprints). Dev server: `python -m quopilot` (port 5001, debug). Prod: **gunicorn** against `quopilot.wsgi:app` (Docker + Fly.io; see `docs/deploy.md`, `fly.toml`).
+- **MongoDB** (`pymongo`) - users, org credentials, subscriptions, escalations, append-only event/feedback/disagreement logs, and optionally rule cache.
+- **Redis** (optional) - shared multi-worker cache, tenant-namespaced.
+- **Anthropic** (`anthropic`) - Haiku 4.5 for per-branch explanation fallback; Sonnet 4.6 in the offline triage tool.
+- **Salesforce** - Tooling API (rule metadata), REST API (record state / Describe), OAuth2 PKCE (end-user login) + JWT Bearer (global fallback).
+- **Jira Cloud** - escalation tickets. **Prometheus/Grafana** (`prometheus-client`, `docker-compose.yml`) - metrics.
+- **MCP** (`mcp`) - the per-rule replay tool exposes an MCP server (`.mcp.json`) so an LLM session can drive convergence testing.
+- Tooling: **ruff** (lint) + **mypy** (type-check), wired into CI (`.github/workflows/tests.yml`). No autoformatter - match surrounding style.
+
+## Repo layout
+
+```
+quopilot/
+  __main__.py        Dev entry point (python -m quopilot): ensure_*_indexes, then create_app().run()
+  wsgi.py            Prod entry point (gunicorn quopilot.wsgi:app)
+  config.py          ALL env/.env config; _require() exits if a required var is missing
+  metrics.py         Prometheus Counters/Histograms
+  sanitize.py        Request-boundary input sanitizers (salesforce_id, object_type, text, oauth_token)
+  subscription.py    Org subscription state (14-day trial / active) - gates the explain endpoints
+  jira.py            Jira ticket creation + escalation status
+  server/            Flask app factory + one blueprint per domain
+    __init__.py        create_app() + blueprint registration (PNA-vs-CORS order matters - see below)
+    deps.py            Cross-cutting request helpers: _resolve_org_id, _check_subscription, warmup
+    explain.py         /api/explain, /quote-health, /explain-product-error, /explain-pricing
+    sync.py            /api/sync-{validation,product,pricing}-rules
+    feedback.py        /api/report-error, /save-completed, /feedback, /escalations
+    auth.py            /api/auth/{login,callback,me} (OAuth PKCE)
+    webhooks.py        /api/webhook/rule-change (cache invalidation; WEBHOOK_SECRET)
+    admin.py           /api/admin/* JSON (activate-org, cache-clear, dashboard aggregations)
+    admin_dashboard.py /admin/dashboard (server-rendered HTML)
+    _admin_guard.py    is_admin gate for the dashboard endpoints
+    system.py          /metrics (Prometheus scrape)
+  rules/
+    validation.py      Validation-rule sync + the /api/explain & /quote-health pipelines
+    product.py         CPQ product-rule sync + toast matching
+    pricing.py         CPQ pricing-rule trace explainer (V1 deterministic)
+    cascades.py        CPQ before-trigger sibling-mutation simulation
+    globals_hydrator.py Request-time hydration of $User / $Setup ($-references)
+    watcher.py         Background poller for ValidationRule LastModifiedDate changes
+    formula/           Hand-written SF formula engine (was a single formula.py; now a package)
+      tokenizer.py ast.py parser.py evaluator.py describer.py branches.py llm.py github.py
+  salesforce/
+    api.py             Record fetch + Lightning URL parsing; API_VERSION
+    auth.py            JWT Bearer + per-org token cache (get_org_auth)
+    oauth.py           OAuth PKCE + per-org refresh-token storage
+  storage/
+    cache.py           Pluggable cache (memory / mongodb / redis) - the load_*/store_* dispatch
+    db.py              Mongo connection + collection accessors
+    events.py          Append-only error-event log (drives admin dashboard); fire-and-forget
+    feedback.py        Append-only thumbs log (drives LLM→deterministic promotion)
+    disagreements.py   Append-only SF/quopilot disagreement log (false_negative/false_positive)
+tools/                 Offline test/diagnostic harnesses (NOT shipped in the request path)
+  sweep/               Formula conformance: our evaluator vs SF formula fields
+  replay/              Per-rule convergence: real SF saves as oracle (+ MCP server)
+  triage/              Auto-investigate logged disagreements (LLM-assisted, diagnosis only)
+tests/                 unittest suite (formula, pricing, globals, feature flags, oauth, disagreements, redis cache fallback)
+```
+
+The `README.md` predates the `server/` and `formula/` package splits and still describes them as single files - trust this file and the code over the README.
+
+## Terminology
+
+- **Rule** - a Salesforce **ValidationRule** (formula → error message). The thing we evaluate. CPQ adds **product rules** and **pricing rules** (separate managed-package objects, separate endpoints).
+- **Branch** - one triggering path through a rule's formula (an OR-arm / AND-clause). Explanations are per-branch; feedback and event aggregation key on `(rule_name, branch_index)`.
+- **Oracle** - ground truth for tests. Salesforce itself: a formula field (sweep) or a real record save (replay) tells us what SF actually computes.
+- **Cascade** - a CPQ before-trigger side effect on a *sibling* record (e.g. unsetting the old primary Quote) that makes an error look unexplainable until simulated.
+- **Hydration** - fetching record state we can't get from the page payload (persisted prior values for PRIORVALUE/ISCHANGED, off-layout fields, $User/$Setup globals) and attaching it under underscore-prefixed keys.
+- **Disagreement** - a case where our evaluator and SF differ. **false_negative**: SF errored, we found nothing (dangerous - silent miss). **false_positive**: we predicted failure at health-check, the save succeeded (noisy).
+- **Residue** - rule branches the heuristic record generator can't construct; handed to an LLM session to solve.
+- **Org / tenant** - a Salesforce org, isolated by `organization_id`. `org_id=None` → the `_global` namespace (single-org / pre-auth fallback).
+
+## Companion repos
+
+This is the Quopilot **backend** (Flask). It pairs with `../DepletedUranium`, the Chrome extension that scrapes Salesforce Lightning pages and calls these endpoints. Many backend changes (response shape, new error fields, new `cause` tags, new `source` tags) require corresponding renderer updates in `DepletedUranium/src/content/overlay-renderer.js` and styles in `DepletedUranium/src/styles/overlay.css`. When in doubt, grep both repos.
+
+## Commands
+
+```bash
+# Run the server (Flask, debug mode, port 5001)
+.venv/bin/python -m quopilot
+
+# Install dev tooling (ruff + mypy)
+.venv/bin/pip install -e ".[dev]"
+
+# Lint + type-check (same as CI)
+.venv/bin/ruff check .
+.venv/bin/mypy quopilot/
+
+# Run all tests
+.venv/bin/python -m unittest discover tests -v
+
+# Run a single test file / class / method
+.venv/bin/python -m unittest tests.test_formula -v
+.venv/bin/python -m unittest tests.test_formula.NullSemanticsTests
+.venv/bin/python -m unittest tests.test_formula.TypeAwareNullValueTests.test_both_branches_fire_in_same_record
+.venv/bin/python -m unittest tests.test_pricing -v
+
+# Force-resync from Salesforce (bypasses TTL). sync-validation-rules also
+# refreshes field_metadata + field_types in the same call.
+curl -X POST 'http://localhost:5001/api/sync-validation-rules?objectType=SBQQ__Quote__c'
+curl -X POST 'http://localhost:5001/api/sync-product-rules'
+curl -X POST 'http://localhost:5001/api/sync-pricing-rules'
+
+# Wipe the in-process eval/prior caches (diagnostic; does NOT clear
+# field_metadata/field_types/validation_rules in Redis or Mongo).
+# Auth: Authorization: Bearer $WEBHOOK_SECRET.
+curl -X POST -H "Authorization: Bearer $WEBHOOK_SECRET" \
+  http://localhost:5001/api/admin/cache-clear
+
+# Observability
+docker compose up -d   # Prometheus on :9090, Grafana on :3000
+```
+
+There is **no autoformatter**; match the surrounding style. CI runs `ruff check .` then `mypy quopilot/` then the unittest suite (`.github/workflows/tests.yml`) - run all three locally before pushing. Ruff is intentionally conservative today (`select = ["F", "I"]`: pyflakes + import sort only).
+
+For the offline conformance/convergence harnesses (`tools/sweep`, `tools/replay`, `tools/triage`) see **End-to-end & conformance testing** below.
+
+## Architecture
+
+### Two-phase: sync vs. request-time
+
+Sync (rules/validation.py, rules/product.py, rules/pricing.py) hits Salesforce via the Tooling/REST APIs and writes to `storage/cache.py`. Request-time code (process_payload, process_health_payload, process_pricing_payload) reads only from cache. **Don't add Salesforce round-trips to the hot path** without an explicit reason — the design assumes O(0) SF calls per `/api/explain`. Exceptions: `_attach_persisted_state` and the cascade module both fetch persisted record state because PRIORVALUE/ISCHANGED and CPQ side effects can't be derived from the page payload.
+
+### Endpoints (server/ blueprints)
+
+`server.py` is now a package: `server/__init__.py:create_app()` registers one thin blueprint per domain (explain, sync, feedback, auth, webhooks, admin, admin_dashboard, system). Blueprints handle routing/sanitization/auth only and delegate all logic to `rules/`, `storage/`, `salesforce/`, `jira.py`, `subscription.py`. The product surface is `POST /api/explain` (+ `quote-health`, `explain-product-error`, `explain-pricing`); the rest are sync, feedback/escalation, OAuth, webhook, admin-dashboard, and `/metrics`.
+
+**The HTTP layer has its own deep-dive skill** — see `quopilot/server/SKILL.md` (the app factory + CORS/Private-Network-Access ordering trap, the cross-cutting request helpers in `deps.py` — `_resolve_org_id` / `_check_subscription` / lazy warmup, the four auth models, the full route table with per-endpoint contracts, the OAuth sandbox-vs-prod endpoint-pinning invariant, and feature-flag 404 gating). Read it before adding/changing an endpoint or touching auth, org resolution, or warmup.
+
+### Request pipeline (rules/validation.py)
+
+`process_payload` is the `/api/explain` endpoint; `process_health_payload` is the proactive `/api/quote-health` check; `report_save_completed` (`/api/save-completed`) closes the false-positive feedback loop. Both eval endpoints share `_prepare_evaluation_context` (label map + field_types, payload→record with label→API mirroring, persisted-state + `$`-globals hydration), then resolve errors three-tier (eval cache → message-index → full scan), merge cascades, filter by SF text, log disagreements, mark unfixable, render, and emit metrics/events.
+
+**This pipeline has its own deep-dive skill** — see `quopilot/rules/SKILL.md` (full call graph, the three in-process caches, hydration/unfixable tagging, the FN/FP disagreement machinery, the `_record_fingerprint` skip-set rules, and the cold-cache ordering trap). Read it before editing `validation.py`, the explain/health endpoints, or the eval/prior/health caches.
+
+### Pricing rule explainer (rules/pricing.py)
+
+V1 deterministic explainer that mirrors the validation-rule pipeline for CPQ pricing rules. `sync_pricing_rules` fetches `SBQQ__PriceRule__c` + `SBQQ__PriceCondition__c` + `SBQQ__PriceAction__c` via SOQL and caches them by org. `process_pricing_payload` evaluates conditions + applies actions against each line in the payload, returning per-line mutation traces shaped as `{lines: [{line_id, product, field_traces: {api: [{rule, rule_id, from, to, because, action_description}]}, skipped_rules}]}`.
+
+Two quirks worth knowing:
+- **CPQ stores labels, not API names**, in `SBQQ__PriceCondition__c.SBQQ__Field__c`. `_resolve_field_to_api` does the inverse lookup against the cached Describe label→API map. Picklist-style aliases that don't appear as field labels (e.g., "Discount (%)" → `SBQQ__Discount__c`) live in the hardcoded `_PRICING_FIELD_ALIASES` table.
+- **Unsupported rule types are skipped, not failed.** Lookup queries, Summary Variables, and custom condition logic are flagged via `_rule_unsupported_reason` and surfaced as `skipped_rules` on each line, so the renderer can fall back to an LLM explanation later.
+
+### Cache layering (storage/cache.py)
+
+Three backends behind one interface, selected via `CACHE_BACKEND`:
+- **memory** — in-process dicts, no persistence
+- **mongodb** — survives restarts, persisted documents
+- **redis** — shared across workers, with an **in-process L1 (5 min TTL)** sitting in front; the L1 is evicted explicitly on `store_*` calls so syncs propagate without waiting for TTL
+
+Every public function takes `org_id=None`; this becomes a Redis key prefix or Mongo filter. `org_id=None` resolves to the `_global` namespace (single-org / pre-auth fallback). When you add a new cache key, follow the same pattern: namespace, L1 in front (Redis only), explicit eviction in the corresponding `store_*` call.
+
+Public cache facets:
+- `validation_rules`, `rule_message_index`, `prior_field_index`, `formula_field_index` — populated by `sync_validation_rules`
+- `field_metadata` (label → API name) + `field_types` (API name → Describe type) — populated by `sync_field_metadata`, both fetched in the same Describe call
+- `product_rules`, `pricing_rules`
+- `llm_explanation` — L2 behind formula.py's in-process `_llm_cache` (L1). Keyed by rule + branch + redacted record shape, namespaced per org.
+- `explanation_feedback` — append-only (storage/feedback.py); drives the "promote LLM to deterministic" workflow.
+
+### Per-rule field indexes
+
+At sync time, every rule's formula AST is parsed and two index sets are computed and cached alongside the rules:
+- `prior_field_index` — fields used in PRIORVALUE/ISCHANGED (drives `_prior` hydration)
+- `formula_field_index` — every field referenced by any rule's formula (drives off-layout hydration)
+
+Request-time hydration (`_attach_persisted_state`) fetches the union of these sets via REST and attaches them to the record. Errors that depend on a hydrated (off-layout) field are tagged `unfixable: true` because the user can't change a field they can't see.
+
+### CPQ cascade simulation (rules/cascades.py)
+
+CPQ's managed-package before-triggers mutate sibling records on quote save. The most important case: setting `SBQQ__Primary__c = true` causes CPQ to set Primary=false on the existing primary sibling, and a validation rule with `PRIORVALUE/ISCHANGED(Primary)` fires on *that* sibling. Our per-record evaluator never sees the sibling, so the error looks unexplainable.
+
+`evaluate_cascades` simulates the side effect: query for the sibling primary, hydrate its `formula_field_index ∪ prior_field_index`, set Primary=false + `_prior['SBQQ__Primary__c']=true`, and run the same evaluator against it. Errors are tagged with `cause`, `affected_record_id`, `affected_record_name` so the renderer surfaces them as side effects, not direct errors. This module never raises — failures log at WARNING and return `[]`.
+
+When the SF page scraper hands us the Opportunity's display name instead of its Id, `_resolve_opportunity_id` REST-fallback fetches the canonical Id.
+
+### Formula evaluator (rules/formula/ package)
+
+`rules/formula` was split from a single `formula.py` into a package; `formula/__init__.py` re-exports the old public API verbatim (using the `name as name` alias form so ruff treats them as explicit re-exports), so existing `from quopilot.rules.formula import …` imports still work. Submodule map: `tokenizer.py` (lexer + GLOBAL_REF) → `ast.py` (node classes + extract_/flatten_ walkers) → `parser.py` (precedence-climbing) → `evaluator.py` (`_TEXT_TYPES`, 3VL helpers, `evaluate`, `_to_num`, `_values_equivalent`) → `describer.py` (`describe_*`, `_fix_for_condition`) → `branches.py` (`get_validation_error_details`, `get_at_risk_details`) → `llm.py` (Haiku fallback + L1 cache) → `github.py` (Tooling/GitHub rule fetch).
+
+**The engine has its own deep-dive skill** — see `quopilot/rules/formula/SKILL.md` (3VL logic, the value-coercion helpers, the interdependent null-semantics quirks, percent scaling, change detection, the describe/fix heuristics, the LLM fallback + L1/L2 cache, and how to add a function). Read it before touching the evaluator, describer, or LLM fallback. The summary below is the orientation; the skill is the detail.
+
+Tokenizer → AST parser → evaluator → describer, all hand-written, no dependency on Salesforce libs. The evaluator handles SF type quirks (`_to_num` parses `"$0.00"`, `"55.00%"`, accounting parens; `_values_equivalent` does numeric-tolerant `==` for ISCHANGED). When tests fail because of a value-shape edge case, the fix usually belongs in `_to_num` or `_values_equivalent`, not in the rule-specific code.
+
+#### SF null-semantics quirks the evaluator handles
+
+Salesforce's formula engine treats text-typed and numeric-typed nulls differently. The evaluator matches SF behavior with four narrow fixes (each has a regression test in `tests/test_formula.NullSemanticsTests` and `TypeAwareNullValueTests`):
+
+1. **`NULLVALUE` is split from `BLANKVALUE`**: NULLVALUE substitutes only on strict `None`; BLANKVALUE substitutes on `None` or `""`.
+2. **`NULLVALUE` is type-aware for text**: when the arg is a `FieldRef` and `record['_field_types'][api]` is in `_TEXT_TYPES`, NULLVALUE is a no-op — matches SF docs ("text fields are never null, NULLVALUE doesn't work for text — use BLANKVALUE").
+3. **RPAD/LPAD/REVERSE propagate `None`**: SF text functions return null when input is null. Without this, validation rules like `REVERSE(LPAD(RPAD(text_field, 20, "."), 30, "*")) == ""` silently never fire.
+4. **`=` / `==` treats `None == ""` as true** for text equality.
+
+These four fixes are interdependent. Notably, we do NOT blanket-coerce text-typed Nones to `""` at ingress — doing so breaks the RPAD/LPAD/REVERSE null-propagation path. Type-awareness lives in the NULLVALUE handler instead.
+
+#### LLM fallback + L1/L2 cache
+
+`describe_triggered_branches` produces per-branch human-readable descriptions and fixes. When `_is_adequate` rejects the deterministic description, `_llm_explain_branch` calls Claude Haiku 4.5 via `client.messages.parse` (Pydantic-typed structured output) to produce a plain-English description + fix. Branches carry a `source: 'deterministic' | 'llm'` tag so the renderer can gate the thumbs feedback UI on LLM-rewritten output only.
+
+Caching layout:
+- **L1** — `_llm_cache` in `formula/llm.py`, in-process dict, never evicted. Skips the network call when the same (rule, branch, redacted record) is re-asked within the process lifetime.
+- **L2** — `cache.load_llm_explanation` / `store_llm_explanation`, namespaced per `org_id`. Survives process restarts and is shared across workers.
+
+L1 lookups first; on miss, L2; on miss, Anthropic API. Both layers are evicted/overridden when the explanation is promoted to deterministic via `/api/feedback`.
+
+**Known issue**: the LLM rewrites `branch.fixes` but `get_validation_error_details` builds `field.suggestion` independently from `_fix_for_condition`, so LLM-produced fixes don't currently match a field for clickable application in the renderer. The renderer falls through to text-only paragraph rendering for those.
+
+### Multi-tenant flow
+
+A user OAuths via `/api/auth/login` → `/api/auth/callback`; the refresh token is upserted into MongoDB keyed by `organization_id` (along with the login URL it was issued from — a sandbox token only re-exchanges against test.salesforce.com). Subsequent requests carry the `X-Salesforce-Id` header, which resolves org → refresh token → fresh access token (cached ~1h55m in `salesforce/auth.py`). All cache keys are namespaced per org (`org_id=None` → `_global`). The header→org_id resolution, the subscription gate, and the lazy cold-cache warmup all live in `server/deps.py` and are documented in **`quopilot/server/SKILL.md`** — pass the resolved `org_id` into every cache and Salesforce call.
+
+### CORS / Private Network Access
+
+The CPQ Quote Line Editor lives in a `*.vf.force.com` Visualforce iframe (a *public* origin under Chrome's PNA policy), so the dev server's preflight must return `Access-Control-Allow-Private-Network: true`. There's a registration-order trap (our handler vs flask_cors's default `false`) in `server/__init__.py:create_app()` — the detail and the rest of the HTTP layer live in **`quopilot/server/SKILL.md`**.
+
+### $-reference hydration (rules/globals_hydrator.py)
+
+V1 supports two global families in formulas: `$User.{Id, ProfileId, UserType}` (from the OAuth `userinfo` endpoint) and `$Setup.X__c.Field` (three-tier SOQL on a hierarchical custom setting: user → profile → org-default, first non-null per field wins). At sync time a per-object `global_ref_index` is built; `_prepare_evaluation_context` hydrates `record['_globals']` from it, parallel to `_attach_persisted_state`, and does nothing when the index is empty (fast path). **Failure mode is silent by design**: a failed call resolves the path to `None`, and the 3VL evaluator propagates the null - typically a bypass-wrapped rule then won't fire, matching "admin enabled the bypass." `$Profile`/`$Permission`/`$CustomMetadata` are out of scope and skipped with a WARN. Caches are in-process per worker: `user_globals` (per org, ~1h55m TTL), `setup_values` (per org+setting_type, 300s).
+
+### Subscription gating (subscription.py)
+
+Every org gets a 14-day trial (`ensure_trial`, created at OAuth callback). `is_active` allows `status == "active"` or an unexpired trial; `_check_subscription` in `server/deps.py` returns a 403 `subscription_inactive` early-out used by the explain endpoints. `activate_org` (sales-led, via `/api/admin/activate-org`) flips an org to a full subscription. State lives in the `org_subscriptions` Mongo collection.
+
+### Observability + append-only logs
+
+Three fire-and-forget Mongo logs feed the admin dashboard and the disagreement-investigation workflow. All three use a small `ThreadPoolExecutor` so writes never block the request hot path; exceptions are logged at WARNING and swallowed; all are TTL-purged via a `timestamp` index.
+
+- **`storage/events.py`** - every error returned by `/api/explain` and `/api/explain-product-error` (`{org_id, rule_name, object_type, kind, salesforce_user_id, record_id, error_message, timestamp}`). TTL 90d. Drives `/api/admin/top-rules|top-users|rule-timeseries|top-branches|branch-timeseries`.
+- **`storage/feedback.py`** - thumbs on LLM-rendered branches, keyed `(org_id, rule_name, branch_index, salesforce_user_id)`. TTL 90d. Drives the LLM→deterministic promotion.
+- **`storage/disagreements.py`** - SF/quopilot divergences. `false_negative` written from `validation._log_evaluator_disagreement_diagnostic`; `false_positive` written from `/api/save-completed` against the last health-check prediction. TTL 30d (debugging artifacts, not records). Consumed by `tools/triage`.
+
+`metrics.py` defines the Prometheus counters/histograms (`quopilot_rule_triggers_total`, `quopilot_escalations_total`, `quopilot_explain_duration_seconds`, `quopilot_sync_duration_seconds`); `/metrics` exposes them.
+
+### Rule-change watcher (rules/watcher.py)
+
+ValidationRule is metadata and can't fire Flows/Outbound Messaging, so cache freshness relies on polling: a background thread queries the Tooling API for `LastModifiedDate` changes per org every `RULE_POLL_INTERVAL` seconds (default 300; `0` disables), intersects changed objects with what's cached, and re-syncs only those. **Currently not started** - `start_watcher()` is commented out in `__main__.py`; cache freshness in practice comes from the `/api/webhook/rule-change` endpoint, TTL expiry, and manual sync.
+
+### End-to-end & conformance testing
+
+The product's correctness *is* "does our evaluator match Salesforce?", so the real end-to-end tests live in `tools/` and use **Salesforce itself as the oracle**. They need a dev org (and `sf` CLI / network), are gitignored in their results dirs, and are not part of the unittest suite or CI. Three layers, each covering what the others can't:
+
+- **`tools/sweep`** - *formula conformance.* A throwaway `QATest__c` object carries one formula field per function under test; SF evaluates them, we evaluate the same formula in-process, and disagreements are reported (and optionally auto-appended as failing-first regression tests to `tests/test_formula.py`). Oracle = SF formula fields, no save/rule-install needed. Verdicts: agree / disagree (candidate bug) / gap (function unimplemented) / sf_error (bad test spec). `.venv/bin/python -m tools.sweep.runner --org devhub` (use `--dry-run` for a harness-only smoke test).
+  - **Cannot cover**: PRIORVALUE / ISCHANGED / ISNEW (formula fields have no prior-value context) or Apex.
+- **`tools/replay`** - *composed-rule convergence.* For each real ValidationRule, generate a record that exercises a branch, **save it to a throwaway Quote in the dev org** (the save evaluates all active rules and returns the fired set = ground truth), run the same record through quopilot in-process, and diff. Change-detection branches use a two-save dance (clean baseline persists the prior, the observed save trips ISCHANGED/PRIORVALUE). Hard branches the heuristic can't construct ("residue") are handed to an LLM session via the **MCP server** (`.mcp.json`, `tools/replay/mcp_server.py`). `.venv/bin/python -m tools.replay.runner [--generate]`.
+  - **Cannot cover**: objects other than `SBQQ__Quote__c` (without extending `config.OBJECT_TYPE`), and ISNEW()-gated branches (replay always uses an existing record).
+- **`tools/triage`** - *diagnose logged disagreements.* Drains the untriaged backlog in `storage/disagreements`: re-evaluates quopilot (auto-closes if a fix already landed), guards change-detection cases that can't be reproduced from a redacted record, pattern-matches known bug classes (`patterns.py`), and only then escalates to an LLM (Sonnet 4.6) for a proposed root cause + fix. **Diagnosis only** - never writes tests or re-saves to SF. `.venv/bin/python -m tools.triage.runner`.
+
+**What the in-repo unittest suite (`tests/`) covers**: the formula engine's known SF quirks, pricing traces, `$`-globals hydration, feature-flag gating, OAuth login-env wiring, disagreement logging, and the Redis degrade-to-memory fallback (`tests/test_cache_redis_fallback.py`) - all hermetic, no SF/network. **What it cannot**: actual Salesforce divergence (that's the `tools/` oracles' job) and the live extension↔backend↔SF round trip (manual, against a real org + the DepletedUranium extension).
+
+## Conventions
+
+- Use `cache.load_*` / `cache.store_*` rather than backend-specific calls. The dispatch lives in cache.py.
+- Hydration metadata on the record dict is underscore-prefixed (`_prior`, `_hydrated_fields`, `_field_types`). Treat these as request-scope only — they should never round-trip to Salesforce. Add new metadata keys to `_record_fingerprint`'s skip set if they shouldn't change cache identity.
+- Cascade detection failures log WARN and return `[]` — never let a cascade bug block the main evaluation path.
+- `payload_to_record` keys fields by their *label* first, then mirrors to API names via the cached label map. Don't assume API-name keys are present before that mirror happens.
+- The `error_message` field on each error in the response is the rule's stored message text; the SF-reported text drift fallback in `_filter_errors_by_message` deliberately returns the full set rather than empty when the filter would drop everything (text drift between SF response and our cache is recoverable; "couldn't identify" is not).
+- `_TEXT_TYPES` lives in `formula/evaluator.py` (used by the type-aware NULLVALUE branch). If you extend it — adding a new Describe `type` value that SF treats as text — that single definition is the source of truth; the evaluator looks it up against `record['_field_types'][api]`.
+- Sanitize untrusted input at the request boundary via `quopilot.sanitize` (`salesforce_id`, `object_type`, `text`, `oauth_token`); blueprints call these before passing values into cache keys or SOQL.
+- New `rules/formula` public symbols must be re-exported from `formula/__init__.py` using the `name as name` alias form (ruff flags a plain re-import as unused).
+- Append-only logs (`storage/events|feedback|disagreements`) must stay fire-and-forget: swallow exceptions at WARNING, never block the request path. Match the existing `ThreadPoolExecutor` pattern.
+- New endpoints behind a not-yet-shipped surface should be feature-flagged in `config.py` and return **404** when disabled (see `QUOTE_HEALTH_ENABLED` / `PRODUCT_RULES_ENABLED` / `PRICING_RULES_ENABLED`).
+
+## Gotchas & past misunderstandings
+
+Recorded so they aren't repeated:
+
+- **`server.py` and `rules/formula.py` are no longer single files.** They are the `server/` (blueprints) and `rules/formula/` packages. The `README.md` and older docs/commit messages still say `formula.py` / `server.py`; trust the package layout. `formula/__init__.py` preserves the flat import path, so `from quopilot.rules.formula import evaluate` still works.
+- **A linter/type-checker *is* wired up now.** Earlier notes said "no linter." It's ruff + mypy + a unittest job in CI - run all three before pushing, not just the tests.
+- **`tools/` is not application code and not in the request path.** It's offline SF-oracle test tooling; don't import from it in `quopilot/`, and don't expect it to run in CI (it needs a live dev org).
+- **The rule-change watcher does not run by default** (`start_watcher()` is commented out in `__main__.py`). Don't assume caches self-refresh on rule edits via polling - they refresh via webhook, TTL, or manual sync.
+- **The cold-cache ordering trap is real and still open** (see *Request pipeline*): if rules aren't synced before `_prepare_evaluation_context`, `_attach_persisted_state` returns early and every PRIORVALUE/ISCHANGED rule silently evaluates False. Warmup (`server/deps.py`) and the explicit `_get_cached_rules` mitigate it, but the hoist-into-prep is still pending.
+- **Backend response-shape changes usually need a renderer change in the companion extension** (`../DepletedUranium`). New `cause`/`source` tags, error fields, or `skipped_rules` shapes are silently dropped if the overlay renderer doesn't handle them - grep both repos.
+- **`org_id=None` is a real, valid value** (the `_global` namespace), not "unset/error." Pass it through; cache and SF calls expect it.
+- **Redis is a degrade-to-memory cache, not a source of truth - losing it is non-fatal.** Every Redis op in `storage/cache.py` is routed through `_try_redis`: on any redis failure (connection/timeout) the public function falls through to the in-memory backend, which lazy-syncs from Salesforce and is TTL-bounded. The outage is logged once and Redis is re-probed at most every `_REDIS_RETRY_INTERVAL` (a `_redis_healthy` flag, not a circuit-breaker lib). The client is built with bounded `socket_connect_timeout`/`socket_timeout` (`_REDIS_SOCKET_CONNECT_TIMEOUT`/`_REDIS_SOCKET_TIMEOUT`, overridable via `config`) so a black-holed/partitioned host fails fast into the memory fallback instead of hanging the request thread for the OS TCP timeout. Recovery is only marked when an op actually contacts Redis (a `_redis_contact` thread-local), so L1 hits during an outage don't falsely flap it back to healthy. Don't add code paths that let a redis exception escape `cache.py` to the request - that reintroduces the 500-on-Redis-loss SPOF. Note the 5-min L1 (validation rules / field metadata only) can mask an outage on a warm worker; product/pricing/LLM caches have no L1.

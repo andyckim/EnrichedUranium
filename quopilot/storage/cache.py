@@ -8,6 +8,12 @@ Three backends, selected by CACHE_BACKEND in .env:
     stores rule data in the database.
   - "redis": Shared across workers, supports tenant-namespaced keys.
 
+Redis is an optimization, not a source of truth. If Redis is unavailable,
+every Redis op transparently degrades to the in-memory backend (see
+_try_redis): the service stays up - slower, per-worker, lazy-syncing from
+Salesforce, and TTL-bounded - instead of returning 500s. Losing Redis is a
+performance event, never an outage.
+
 All backends expose the same interface. Every public function accepts an
 optional org_id parameter for multi-tenant isolation. When org_id is None,
 the "_global" namespace is used for backward compatibility.
@@ -74,19 +80,122 @@ def _is_fresh(key):
 # ── Redis helpers ──
 
 _redis_client = None
+_redis_contact = threading.local()
+
+# Bound how long a Redis op may block before degrading to memory. Without these,
+# a black-holed/partitioned host hangs the request thread for the OS TCP timeout
+# (tens of seconds) before _try_redis can catch the failure, which the re-probe
+# bursts then amplify. Defaults are generous for a healthy same-host/LAN Redis
+# (sub-ms) but small enough to fail fast into the memory fallback.
+_REDIS_SOCKET_CONNECT_TIMEOUT = float(
+    getattr(config, "REDIS_SOCKET_CONNECT_TIMEOUT", 1.0)
+)
+_REDIS_SOCKET_TIMEOUT = float(getattr(config, "REDIS_SOCKET_TIMEOUT", 2.0))
 
 
 def _get_redis():
     global _redis_client
+    _redis_contact.reached = True
     if _redis_client is None:
         import redis
         log.info("Connecting to Redis at %s", config.REDIS_URL)
-        _redis_client = redis.from_url(config.REDIS_URL, decode_responses=True)
+        _redis_client = redis.from_url(
+            config.REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=_REDIS_SOCKET_CONNECT_TIMEOUT,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT,
+        )
     return _redis_client
 
 
 def _redis_key(org_id, *parts):
     return ":".join([_ns(org_id)] + list(parts))
+
+
+# ── Redis availability / degrade-to-memory ──
+# Redis is a shared-cache optimization, not a source of truth: the in-memory
+# backend below can serve every request (lazy-syncing from Salesforce, TTL-
+# bounded). So a Redis outage must never 500 the request path. Every Redis op
+# is routed through _try_redis: on ANY redis failure (connection/timeout/etc.)
+# the public function falls through to its in-memory code path. We track a
+# single health flag so a dead Redis is logged ONCE per outage and re-probed
+# at most once per _REDIS_RETRY_INTERVAL, instead of hammered on every request.
+
+_REDIS_RETRY_INTERVAL = 30  # seconds between re-probes while Redis is down
+_redis_healthy = True
+_redis_down_since = 0.0
+_redis_health_lock = threading.Lock()
+_redis_exc_types = None
+
+
+def _redis_errors():
+    """Exception types that mean 'Redis is unavailable, degrade to memory'.
+    Imported lazily because redis is only a dependency under the redis backend."""
+    global _redis_exc_types
+    if _redis_exc_types is None:
+        try:
+            import redis
+            _redis_exc_types = (redis.RedisError, OSError)
+        except ImportError:
+            _redis_exc_types = (OSError,)
+    return _redis_exc_types
+
+
+def _redis_should_try():
+    """True if we should attempt a Redis op now. While Redis is marked down we
+    skip it entirely (serving from memory) until _REDIS_RETRY_INTERVAL has
+    elapsed, after which every op may attempt Redis again until one fails and
+    re-marks it down. The simple health flag has no single-flight, so a sustained
+    outage lets a burst of ops through (each paying a connection/timeout) at the
+    start of each retry window."""
+    if _redis_healthy:
+        return True
+    return (time.time() - _redis_down_since) >= _REDIS_RETRY_INTERVAL
+
+
+def _mark_redis_down(exc):
+    global _redis_healthy, _redis_down_since
+    with _redis_health_lock:
+        was_healthy = _redis_healthy
+        _redis_healthy = False
+        _redis_down_since = time.time()
+    if was_healthy:
+        log.warning(
+            "Redis unavailable (%s); degrading to in-memory cache backend. "
+            "Service stays up but each worker lazy-syncs from Salesforce and is "
+            "TTL-bounded. Re-probing at most every %ds.",
+            exc, _REDIS_RETRY_INTERVAL,
+        )
+
+
+def _mark_redis_up():
+    global _redis_healthy
+    if _redis_healthy:
+        return
+    with _redis_health_lock:
+        recovered = not _redis_healthy
+        _redis_healthy = True
+    if recovered:
+        log.warning("Redis recovered; resuming Redis cache backend.")
+
+
+def _try_redis(fn, *args):
+    """Run a Redis backend op, degrading to memory on failure.
+
+    Returns (ok, result). ok=True means the Redis op succeeded and `result` is
+    its return value; ok=False means Redis was skipped/failed and the caller
+    must fall through to its in-memory code path. Never raises a Redis error."""
+    if not _redis_should_try():
+        return (False, None)
+    _redis_contact.reached = False
+    try:
+        result = fn(*args)
+        if _redis_contact.reached:
+            _mark_redis_up()
+        return (True, result)
+    except _redis_errors() as exc:
+        _mark_redis_down(exc)
+        return (False, None)
 
 
 # ── L1 in-process cache (Redis backend only) ──
@@ -130,7 +239,10 @@ def store_product_rules(rules, org_id=None):
     if _BACKEND == "mongodb":
         return _mongo_store_product_rules(rules)
     if _BACKEND == "redis":
-        return _redis_store_product_rules(rules, org_id)
+        if _try_redis(_redis_store_product_rules, rules, org_id)[0]:
+            return
+        # Redis down: fall through to in-memory store so the worker keeps a
+        # consistent copy and the post-sync reload reads it back.
     with _lock:
         _ensure_ns(ns)
         _mem[ns]["product_rules"] = list(rules)
@@ -145,9 +257,11 @@ def load_product_rules(org_id=None):
         log.debug("Loaded %d product rule(s) from MongoDB", len(rules))
         return rules
     if _BACKEND == "redis":
-        rules = _redis_load_product_rules(org_id)
-        log.debug("Loaded %d product rule(s) from Redis [ns=%s]", len(rules), ns)
-        return rules
+        ok, rules = _try_redis(_redis_load_product_rules, org_id)
+        if ok:
+            log.debug("Loaded %d product rule(s) from Redis [ns=%s]", len(rules), ns)
+            return rules
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:product_rules"):
@@ -168,7 +282,9 @@ def store_pricing_rules(rules, org_id=None):
     if _BACKEND == "mongodb":
         return _mongo_store_pricing_rules(rules)
     if _BACKEND == "redis":
-        return _redis_store_pricing_rules(rules, org_id)
+        if _try_redis(_redis_store_pricing_rules, rules, org_id)[0]:
+            return
+        # Redis down: fall through to in-memory store.
     with _lock:
         _ensure_ns(ns)
         _mem[ns]["pricing_rules"] = list(rules)
@@ -183,9 +299,11 @@ def load_pricing_rules(org_id=None):
         log.debug("Loaded %d pricing rule(s) from MongoDB", len(rules))
         return rules
     if _BACKEND == "redis":
-        rules = _redis_load_pricing_rules(org_id)
-        log.debug("Loaded %d pricing rule(s) from Redis [ns=%s]", len(rules), ns)
-        return rules
+        ok, rules = _try_redis(_redis_load_pricing_rules, org_id)
+        if ok:
+            log.debug("Loaded %d pricing rule(s) from Redis [ns=%s]", len(rules), ns)
+            return rules
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:pricing_rules"):
@@ -205,7 +323,11 @@ def store_validation_rules(object_type, rules, org_id=None):
     if _BACKEND == "mongodb":
         return _mongo_store_validation_rules(object_type, rules)
     if _BACKEND == "redis":
-        return _redis_store_validation_rules(object_type, rules, org_id)
+        # _redis_store_validation_rules does 5 sequential SETs; a mid-sequence
+        # failure is treated as best-effort and falls through to the in-memory
+        # store so the worker ends with a consistent copy.
+        if _try_redis(_redis_store_validation_rules, object_type, rules, org_id)[0]:
+            return
     with _lock:
         _ensure_ns(ns)
         _mem[ns]["validation_rules_by_name"][object_type] = {r["name"]: r for r in rules if r.get("name")}
@@ -235,9 +357,11 @@ def load_validation_rules(object_type, org_id=None):
         log.debug("Loaded %d validation rule(s) for %s from MongoDB", len(rules), object_type)
         return rules
     if _BACKEND == "redis":
-        rules = _redis_load_validation_rules(object_type, org_id)
-        log.debug("Loaded %d validation rule(s) for %s from Redis [ns=%s]", len(rules), object_type, ns)
-        return rules
+        ok, rules = _try_redis(_redis_load_validation_rules, object_type, org_id)
+        if ok:
+            log.debug("Loaded %d validation rule(s) for %s from Redis [ns=%s]", len(rules), object_type, ns)
+            return rules
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
@@ -262,9 +386,11 @@ def load_rules_by_messages(object_type, messages, org_id=None):
         log.debug("Message-matched %d rule(s) for %s from MongoDB", len(rules), object_type)
         return rules
     if _BACKEND == "redis":
-        rules = _redis_load_rules_by_messages(object_type, messages, org_id)
-        log.debug("Message-matched %d rule(s) for %s from Redis [ns=%s]", len(rules), object_type, ns)
-        return rules
+        ok, rules = _try_redis(_redis_load_rules_by_messages, object_type, messages, org_id)
+        if ok:
+            log.debug("Message-matched %d rule(s) for %s from Redis [ns=%s]", len(rules), object_type, ns)
+            return rules
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
@@ -294,9 +420,11 @@ def load_prior_field_index(object_type, org_id=None):
         log.debug("Prior field index for %s from MongoDB: %s", object_type, fields)
         return fields
     if _BACKEND == "redis":
-        fields = _redis_load_prior_field_index(object_type, org_id)
-        log.debug("Prior field index for %s from Redis [ns=%s]: %s", object_type, ns, fields)
-        return fields
+        ok, fields = _try_redis(_redis_load_prior_field_index, object_type, org_id)
+        if ok:
+            log.debug("Prior field index for %s from Redis [ns=%s]: %s", object_type, ns, fields)
+            return fields
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
@@ -317,9 +445,11 @@ def load_formula_field_index(object_type, org_id=None):
         log.debug("Formula field index for %s from MongoDB: %d field(s)", object_type, len(fields))
         return fields
     if _BACKEND == "redis":
-        fields = _redis_load_formula_field_index(object_type, org_id)
-        log.debug("Formula field index for %s from Redis [ns=%s]: %d field(s)", object_type, ns, len(fields))
-        return fields
+        ok, fields = _try_redis(_redis_load_formula_field_index, object_type, org_id)
+        if ok:
+            log.debug("Formula field index for %s from Redis [ns=%s]: %d field(s)", object_type, ns, len(fields))
+            return fields
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
@@ -343,9 +473,11 @@ def load_global_ref_index(object_type, org_id=None):
         log.debug("Global-ref index for %s from MongoDB: %d ref(s)", object_type, len(refs))
         return refs
     if _BACKEND == "redis":
-        refs = _redis_load_global_ref_index(object_type, org_id)
-        log.debug("Global-ref index for %s from Redis [ns=%s]: %d ref(s)", object_type, ns, len(refs))
-        return refs
+        ok, refs = _try_redis(_redis_load_global_ref_index, object_type, org_id)
+        if ok:
+            log.debug("Global-ref index for %s from Redis [ns=%s]: %d ref(s)", object_type, ns, len(refs))
+            return refs
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:validation_rules_by_name:{object_type}"):
@@ -362,7 +494,9 @@ def store_field_metadata(object_type, label_to_api, org_id=None):
     if _BACKEND == "mongodb":
         return _mongo_store_field_metadata(object_type, label_to_api)
     if _BACKEND == "redis":
-        return _redis_store_field_metadata(object_type, label_to_api, org_id)
+        if _try_redis(_redis_store_field_metadata, object_type, label_to_api, org_id)[0]:
+            return
+        # Redis down: fall through to in-memory store.
     with _lock:
         _ensure_ns(ns)
         _mem[ns]["field_metadata"][object_type] = dict(label_to_api)
@@ -377,9 +511,11 @@ def load_field_metadata(object_type, org_id=None):
         log.debug("Loaded %d field metadata entries for %s from MongoDB", len(meta), object_type)
         return meta
     if _BACKEND == "redis":
-        meta = _redis_load_field_metadata(object_type, org_id)
-        log.debug("Loaded %d field metadata entries for %s from Redis [ns=%s]", len(meta), object_type, ns)
-        return meta
+        ok, meta = _try_redis(_redis_load_field_metadata, object_type, org_id)
+        if ok:
+            log.debug("Loaded %d field metadata entries for %s from Redis [ns=%s]", len(meta), object_type, ns)
+            return meta
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:field_metadata:{object_type}"):
@@ -402,7 +538,9 @@ def store_field_types(object_type, api_to_type, org_id=None):
     if _BACKEND == "mongodb":
         return _mongo_store_field_types(object_type, api_to_type)
     if _BACKEND == "redis":
-        return _redis_store_field_types(object_type, api_to_type, org_id)
+        if _try_redis(_redis_store_field_types, object_type, api_to_type, org_id)[0]:
+            return
+        # Redis down: fall through to in-memory store.
     with _lock:
         _ensure_ns(ns)
         _mem[ns]["field_types"][object_type] = dict(api_to_type)
@@ -415,7 +553,10 @@ def load_field_types(object_type, org_id=None):
     if _BACKEND == "mongodb":
         return _mongo_load_field_types(object_type)
     if _BACKEND == "redis":
-        return _redis_load_field_types(object_type, org_id)
+        ok, types = _try_redis(_redis_load_field_types, object_type, org_id)
+        if ok:
+            return types
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         if not _is_fresh(f"{ns}:field_types:{object_type}"):
@@ -431,9 +572,11 @@ def get_cached_object_types(org_id=None):
         log.debug("Cached object types (MongoDB): %s", types)
         return types
     if _BACKEND == "redis":
-        types = _redis_get_cached_object_types(org_id)
-        log.debug("Cached object types (Redis, ns=%s): %s", ns, types)
-        return types
+        ok, types = _try_redis(_redis_get_cached_object_types, org_id)
+        if ok:
+            log.debug("Cached object types (Redis, ns=%s): %s", ns, types)
+            return types
+        # Redis down: fall through to in-memory backend.
     with _lock:
         _ensure_ns(ns)
         types = [
@@ -455,7 +598,10 @@ def get_cached_object_types(org_id=None):
 def load_llm_explanation(cache_key, org_id=None):
     """Return cached LLM explanation dict {description, fix, target_field}, or None."""
     if _BACKEND == "redis":
-        return _redis_load_llm_explanation(cache_key, org_id)
+        # On Redis failure, degrade to the memory backend's behavior (None);
+        # formula.py's in-process L1 dict already covers the warm path.
+        ok, explanation = _try_redis(_redis_load_llm_explanation, cache_key, org_id)
+        return explanation if ok else None
     if _BACKEND == "mongodb":
         return _mongo_load_llm_explanation(cache_key, org_id)
     return None
@@ -464,7 +610,9 @@ def load_llm_explanation(cache_key, org_id=None):
 def store_llm_explanation(cache_key, explanation, org_id=None):
     """Persist an LLM explanation by content-hash key. No-op on memory backend."""
     if _BACKEND == "redis":
-        return _redis_store_llm_explanation(cache_key, explanation, org_id)
+        # On Redis failure, degrade to the memory backend's behavior (no-op).
+        _try_redis(_redis_store_llm_explanation, cache_key, explanation, org_id)
+        return
     if _BACKEND == "mongodb":
         return _mongo_store_llm_explanation(cache_key, explanation, org_id)
 

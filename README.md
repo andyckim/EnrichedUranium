@@ -221,6 +221,8 @@ Rules persisted in MongoDB collections (`product_rules`, `validation_rules`, `fi
 
 Shared across multiple workers/processes. Keys are namespaced by organization ID for multi-tenant isolation (e.g. `00D5f000000XXXX:product_rules`). TTL is enforced natively by Redis. Set `CACHE_BACKEND=redis` and configure `REDIS_URL`.
 
+Redis is an optimization, not a source of truth. If Redis is unavailable, every Redis op transparently degrades to the in-memory backend: the service stays up (slower, per-worker, lazy-syncing from Salesforce, TTL-bounded) instead of returning 500s. The outage is logged once at WARNING and Redis is periodically re-probed; bounded socket timeouts keep a hung/partitioned Redis host from stalling the request thread.
+
 ## Multi-Tenant Architecture
 
 Quopilot supports multiple Salesforce orgs (tenants) simultaneously. Each tenant's data is isolated by their Salesforce Organization ID.
