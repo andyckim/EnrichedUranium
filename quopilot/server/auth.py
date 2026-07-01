@@ -12,10 +12,18 @@ authenticated org doesn't pay the cold-cache penalty on its first /api/explain.
 import json
 import logging
 
-from flask import Blueprint, jsonify, redirect, request
+from flask import Blueprint, jsonify, make_response, redirect, request
 
-from quopilot import sanitize
-from quopilot.salesforce.oauth import create_authorize_url, exchange_code, upsert_user
+from quopilot import config, sanitize
+from quopilot.salesforce.oauth import (
+    OAUTH_STATE_COOKIE,
+    OAUTH_STATE_TTL_SECONDS,
+    create_authorize_url,
+    decode_oauth_state,
+    encode_oauth_state,
+    exchange_code,
+    upsert_user,
+)
 from quopilot.subscription import get_org_subscription, subscription_info
 
 from .deps import _ensure_org_warmup
@@ -29,19 +37,31 @@ bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 def auth_login():
     """Redirect the user to the Salesforce OAuth authorization page.
 
-    Accepts ?env=production (default) or ?env=sandbox. The choice round-trips
-    through OAuth state so the callback exchanges against the same endpoint
-    that issued the auth code, and is persisted to the org's credentials doc
-    so subsequent refresh-token exchanges hit the right endpoint too.
+    Accepts ?env=production (default) or ?env=sandbox. The choice - along with
+    the PKCE code_verifier and CSRF state - is carried in a short-lived,
+    encrypted cookie so the callback (which may land on a different gunicorn
+    worker) can finish the exchange against the same endpoint and persist the
+    login URL to the org's credentials doc.
     """
     env = request.args.get("env") or "production"
     log.info("GET /api/auth/login — initiating OAuth flow (env=%s)", env)
     try:
-        url, _ = create_authorize_url(env=env)
+        url, state, code_verifier, login_url = create_authorize_url(env=env)
     except ValueError as e:
         log.warning("GET /api/auth/login — invalid env %r: %s", env, e)
         return jsonify({"error": str(e)}), 400
-    return redirect(url)
+
+    resp = redirect(url)
+    resp.set_cookie(
+        OAUTH_STATE_COOKIE,
+        encode_oauth_state(state, code_verifier, login_url),
+        max_age=OAUTH_STATE_TTL_SECONDS,
+        httponly=True,
+        secure=config.OAUTH_COOKIE_SECURE,
+        samesite="Lax",
+        path="/api/auth",
+    )
+    return resp
 
 
 @bp.route("/callback", methods=["GET"])
@@ -61,10 +81,23 @@ def auth_callback():
         log.warning("GET /api/auth/callback — invalid token: %s", e)
         return jsonify({"error": str(e)}), 400
 
+    # PKCE state travels in an encrypted, single-use cookie set on /login.
+    # Decode it, then require the returned ?state to match the cookie's state -
+    # that equality is the CSRF binding. A missing/expired/tampered cookie or a
+    # mismatched state are all rejected as "invalid or expired state".
+    stored = decode_oauth_state(request.cookies.get(OAUTH_STATE_COOKIE))
+    if not stored or not state or stored.get("state") != state:
+        log.warning("GET /api/auth/callback — invalid or expired state cookie")
+        resp = jsonify({"error": "Invalid or expired state parameter"})
+        resp.delete_cookie(OAUTH_STATE_COOKIE, path="/api/auth")
+        return resp, 400
+
     log.info("GET /api/auth/callback — exchanging code (state=%s)", state)
 
     try:
-        result = exchange_code(code, state)
+        result = exchange_code(
+            code, stored["code_verifier"], stored.get("login_url")
+        )
         user = upsert_user(result["user"])
         log.info("GET /api/auth/callback — authenticated user %s (org=%s)",
                  user.get("username"), user.get("organization_id"))
@@ -79,7 +112,7 @@ def auth_callback():
             "email": user.get("email", ""),
             "subscription": subscription_info(sub),
         })
-        return f"""
+        resp = make_response(f"""
         <html><body><script>
             window.opener?.postMessage({{
                 type: "sfx-login",
@@ -87,10 +120,15 @@ def auth_callback():
             }}, "*");
             window.close();
         </script><p>Logged in. You can close this window.</p></body></html>
-        """
+        """)
+        # Single-use: clear the state cookie now that the exchange succeeded.
+        resp.delete_cookie(OAUTH_STATE_COOKIE, path="/api/auth")
+        return resp
     except Exception as e:
         log.exception("GET /api/auth/callback — failed")
-        return jsonify({"error": str(e)}), 500
+        resp = jsonify({"error": str(e)})
+        resp.delete_cookie(OAUTH_STATE_COOKIE, path="/api/auth")
+        return resp, 500
 
 
 @bp.route("/me", methods=["GET", "OPTIONS"])
