@@ -115,3 +115,68 @@ SF_TOKEN_ENC_KEY = _optional("SF_TOKEN_ENC_KEY")
 # (i.e. production). Local dev runs over http://localhost, where a Secure cookie
 # would never be sent back on the callback - so we relax it there automatically.
 OAUTH_COOKIE_SECURE = SF_OAUTH_REDIRECT_URI.lower().startswith("https")
+
+
+# ── Production posture guard (fail closed) ──
+# Refuse to boot in production when the security posture is misconfigured in a
+# way _require() cannot catch. Scoped to genuine, zero-false-positive security
+# misconfigurations so it never blocks a legitimate deploy. Pure + inspectable
+# so it can be unit-tested without env/import gymnastics.
+_INSECURE_SECRET_DEFAULT = "dev-insecure-secret-key-change-me-in-prod"
+
+
+def production_posture_errors(
+    *,
+    is_production,
+    flask_secret_key,
+    oauth_cookie_secure,
+    on_fly,  # bool: are we running on Fly (FLY_APP_NAME present)?
+):
+    """Return a list of fail-closed posture problems. Empty == safe to boot."""
+    problems = []
+
+    # Belt-and-suspenders for this guard's exact worry: deployed to Fly but the
+    # prod posture never engaged because QUOPILOT_ENV wasn't set to production.
+    if on_fly and not is_production:
+        problems.append(
+            "Running on Fly (FLY_APP_NAME set) but QUOPILOT_ENV is not "
+            "'production' - the production security posture is not engaged. "
+            "Set QUOPILOT_ENV=production."
+        )
+
+    if not is_production:
+        return problems  # dev/local: nothing else is enforced
+
+    # _require catches an *unset* secret; it cannot catch someone pasting the
+    # known in-repo dev-default literal, which makes signed/encrypted cookies
+    # forgeable. No escape hatch - this is never legitimate in production.
+    if flask_secret_key == _INSECURE_SECRET_DEFAULT:
+        problems.append(
+            "FLASK_SECRET_KEY is the insecure dev default - set a fresh "
+            "random value (openssl rand -hex 32)."
+        )
+
+    # A non-Secure auth-state cookie in production is a real downgrade.
+    if not oauth_cookie_secure:
+        problems.append(
+            "OAUTH_COOKIE_SECURE is False (SF_OAUTH_REDIRECT_URI is not https) "
+            "- the OAuth state cookie would be sent without the Secure flag."
+        )
+
+    return problems
+
+
+_posture_problems = production_posture_errors(
+    is_production=IS_PRODUCTION,
+    flask_secret_key=FLASK_SECRET_KEY,
+    oauth_cookie_secure=OAUTH_COOKIE_SECURE,
+    on_fly=bool(os.getenv("FLY_APP_NAME")),
+)
+if _posture_problems:
+    print(
+        "ERROR: insecure production configuration - refusing to start:",
+        file=sys.stderr,
+    )
+    for _p in _posture_problems:
+        print(f"       - {_p}", file=sys.stderr)
+    sys.exit(1)
