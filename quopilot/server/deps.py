@@ -23,6 +23,14 @@ from quopilot.subscription import get_org_subscription, is_active, subscription_
 log = logging.getLogger("quopilot.server")
 
 
+def _bearer_token():
+    """Return the token from an 'Authorization: Bearer <token>' header, or None."""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        return auth[len("Bearer "):].strip() or None
+    return None
+
+
 def _resolve_org_id():
     """Look up the caller's organization_id from the X-Salesforce-Id header."""
     sf_id = request.headers.get("X-Salesforce-Id")
