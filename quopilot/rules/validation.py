@@ -478,6 +478,16 @@ def _filter_errors_by_message(errors, error_messages):
     return errors
 
 
+def _value_shape(v):
+    """Describe a value's shape for diagnostics WITHOUT emitting the value.
+    Privacy (P0): raw customer field values must never reach the log sink; log
+    presence + type only. Full (redacted) values live in the persisted
+    disagreements row for triage."""
+    if v is None:
+        return "absent/None"
+    return f"present(type={type(v).__name__})"
+
+
 def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new,
                                            org_id=None, object_type=None,
                                            record_id=None, salesforce_user_id=None):
@@ -496,20 +506,24 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
     log.warning("  payload errorMessages (what extension scraped from SF):")
     for em in list(error_messages)[:5]:
         log.warning("    %r", em[:300])
-    log.warning("  record['SBQQ__CustomerDiscount__c'] = %r (type=%s, _to_num=%r)",
-                record.get('SBQQ__CustomerDiscount__c'),
-                type(record.get('SBQQ__CustomerDiscount__c')).__name__,
-                _to_num(record.get('SBQQ__CustomerDiscount__c')))
-    log.warning("  record['SBQQ__BillingCountry__c']   = %r", record.get('SBQQ__BillingCountry__c'))
-    log.warning("  record['SBQQ__BillingState__c']     = %r", record.get('SBQQ__BillingState__c'))
-    log.warning("  record['SBQQ__ShippingCountry__c']  = %r", record.get('SBQQ__ShippingCountry__c'))
-    log.warning("  record['SBQQ__ShippingState__c']    = %r", record.get('SBQQ__ShippingState__c'))
-    log.warning("  record['SBQQ__Primary__c']          = %r (prior=%r)",
-                record.get('SBQQ__Primary__c'),
-                record.get('_prior', {}).get('SBQQ__Primary__c'))
-    log.warning("  record['SBQQ__Status__c']           = %r (prior=%r)",
-                record.get('SBQQ__Status__c'),
-                record.get('_prior', {}).get('SBQQ__Status__c'))
+    _prior = record.get('_prior', {})
+    _diag_fields = (
+        'SBQQ__CustomerDiscount__c', 'SBQQ__BillingCountry__c', 'SBQQ__BillingState__c',
+        'SBQQ__ShippingCountry__c', 'SBQQ__ShippingState__c',
+        'SBQQ__Primary__c', 'SBQQ__Status__c',
+    )
+    log.warning("  record field shapes (values redacted for privacy):")
+    for f in _diag_fields:
+        if f in _prior:
+            log.warning("    %-30s %s (prior %s)",
+                        f, _value_shape(record.get(f)), _value_shape(_prior.get(f)))
+        else:
+            log.warning("    %-30s %s", f, _value_shape(record.get(f)))
+    # Numeric-coercion signal for the discount without the number itself — the
+    # single most common divergence (string/"$"/"%"/paren shapes collapsing to null).
+    _d = _to_num(record.get('SBQQ__CustomerDiscount__c'))
+    log.warning("    SBQQ__CustomerDiscount__c _to_num -> %s",
+                "None" if _d is None else "non-null number")
     log.warning("  rule(s) considered: %s", [r.get('name') for r in rules[:5]])
 
     # Per-branch evaluation trace — both for the log AND for the persisted row,
