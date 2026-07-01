@@ -11,15 +11,15 @@ g.sf_user_id / g.org_id. These tests pin:
   4. expired / tampered bearer -> 401.
   5. OPTIONS preflight passes through without auth.
   6. allowlisted bootstrap routes are reachable without a token.
-  7. DUAL_ACCEPT: a legacy header-only request -> 200; with DUAL_ACCEPT off the
-     same request -> 401 (pins the migration switch).
+  7. TOKEN-ONLY: a legacy X-Salesforce-Id header alone -> 401 (no fallback, no
+     toggle - this is a first-prod release with no legacy clients).
 
 We patch process_payload (the /api/explain handler body) so the gate is tested
 in isolation - a MagicMock records whether it ran and with what identity.
 """
 
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from quopilot import config
 from quopilot.salesforce.session_token import mint_session_token
@@ -54,10 +54,16 @@ class _GateBase(unittest.TestCase):
 
 class NoAuthTests(_GateBase):
     def test_no_authorization_is_401_and_handler_not_called(self):
-        with patch.object(config, "DUAL_ACCEPT", False):
-            r = self._explain()
+        r = self._explain()
         self.assertEqual(r.status_code, 401)
         self.assertEqual(r.get_json(), {"error": "unauthenticated"})
+        self.process_payload.assert_not_called()
+
+    def test_legacy_header_alone_is_401(self):
+        # Token-only: the legacy X-Salesforce-Id header no longer authenticates
+        # (no DUAL_ACCEPT, no fallback). Header-only -> 401, handler not reached.
+        r = self._explain(headers={"X-Salesforce-Id": VALID_ID})
+        self.assertEqual(r.status_code, 401)
         self.process_payload.assert_not_called()
 
 
@@ -88,18 +94,16 @@ class SpoofRegressionTests(_GateBase):
 
 class BadTokenTests(_GateBase):
     def test_expired_bearer_is_401(self):
-        with patch.object(config, "DUAL_ACCEPT", False):
-            with patch.object(config, "SESSION_TTL_SECONDS", -1):
-                headers = _bearer(VALID_ID)
-            r = self._explain(headers=headers)
+        with patch.object(config, "SESSION_TTL_SECONDS", -1):
+            headers = _bearer(VALID_ID)
+        r = self._explain(headers=headers)
         self.assertEqual(r.status_code, 401)
         self.process_payload.assert_not_called()
 
     def test_tampered_bearer_is_401(self):
         headers = _bearer(VALID_ID)
         headers["Authorization"] = headers["Authorization"][:-3] + "xxx"
-        with patch.object(config, "DUAL_ACCEPT", False):
-            r = self._explain(headers=headers)
+        r = self._explain(headers=headers)
         self.assertEqual(r.status_code, 401)
         self.process_payload.assert_not_called()
 
@@ -119,25 +123,6 @@ class PreflightAndAllowlistTests(_GateBase):
         r = self.client.post("/api/auth/refresh")
         self.assertEqual(r.status_code, 401)
         self.assertEqual(r.get_json(), {"error": "unauthenticated"})
-
-
-class DualAcceptTests(_GateBase):
-    def test_legacy_header_only_allowed_in_dual_accept(self):
-        fake_users = MagicMock()
-        fake_users.find_one.return_value = {"organization_id": "00DLEGACY"}
-        with patch.object(config, "DUAL_ACCEPT", True), \
-             patch("quopilot.storage.db.get_users", return_value=fake_users):
-            r = self._explain(headers={"X-Salesforce-Id": VALID_ID})
-        self.assertEqual(r.status_code, 200)
-        _, kwargs = self.process_payload.call_args
-        self.assertEqual(kwargs["salesforce_user_id"], VALID_ID)
-        self.assertEqual(kwargs["org_id"], "00DLEGACY")
-
-    def test_legacy_header_rejected_when_dual_accept_off(self):
-        with patch.object(config, "DUAL_ACCEPT", False):
-            r = self._explain(headers={"X-Salesforce-Id": VALID_ID})
-        self.assertEqual(r.status_code, 401)
-        self.process_payload.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -126,12 +126,6 @@ OAUTH_COOKIE_SECURE = SF_OAUTH_REDIRECT_URI.lower().startswith("https")
 SESSION_TTL_SECONDS = int(_optional("SESSION_TTL_SECONDS", "43200"))  # 12h
 SESSION_SIGNING_KEY = _optional("SESSION_SIGNING_KEY")
 
-# DUAL_ACCEPT keeps the legacy (spoofable) X-Salesforce-Id header working
-# alongside bearer tokens during the migration. Flip to false only after the
-# extension has adopted tokens and legacy traffic has drained to ~0 (the
-# token-only cutover); until then old clients keep working unchanged.
-DUAL_ACCEPT = _optional("DUAL_ACCEPT", "true").lower() == "true"
-
 # ── CORS allowlist ──
 # The extension calls this API from three cross-origin surfaces: Salesforce
 # Lightning pages (*.lightning.force.com), the CPQ Visualforce iframe

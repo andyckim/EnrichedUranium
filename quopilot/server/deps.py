@@ -1,13 +1,14 @@
 """Cross-cutting request helpers shared by every blueprint.
 
-`_resolve_org_id` is THE single place that maps an X-Salesforce-Id header to
-the caller's organization_id — every cache call and SF API call downstream
-needs that org_id, so funnel it through here. `_check_subscription` is the
-subscription gate, returning the early-out (response, status) tuple endpoints
-use. Warmup state (_warmup_lock, _warmup_in_progress, _do_warmup_sync,
-_ensure_org_warmup) lives here because both the OAuth callback and /api/auth/me
-trigger it and they must see the same lock — duplicating it across blueprints
-would let two cold orgs race into parallel Tooling-API floods.
+`_resolve_org_id` returns the caller's organization_id as resolved by the
+before_request auth gate (from the verified session token) — every cache call
+and SF API call downstream needs that org_id, so funnel it through here.
+`_check_subscription` is the subscription gate, returning the early-out
+(response, status) tuple endpoints use. Warmup state (_warmup_lock,
+_warmup_in_progress, _do_warmup_sync, _ensure_org_warmup) lives here because
+both the OAuth callback and /api/auth/me trigger it and they must see the same
+lock — duplicating it across blueprints would let two cold orgs race into
+parallel Tooling-API floods.
 """
 
 import logging
@@ -35,9 +36,8 @@ def _resolve_org_id():
     """Return the caller's organization_id as resolved by the before_request
     auth gate (server/__init__.py:_authenticate).
 
-    Identity now comes from a verified session token (or, during dual-accept,
-    the legacy X-Salesforce-Id header) - not re-read from the request here, so a
-    client can't name an org it didn't authenticate as. g.org_id may be None
+    Identity comes from a verified session token - not re-read from the request
+    here, so a client can't name an org it didn't authenticate as. g.org_id may be None
     (the valid _global namespace). getattr guards the rare path where a handler
     runs outside the gate (e.g. a test that doesn't set g)."""
     from flask import g

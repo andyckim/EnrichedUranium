@@ -17,7 +17,7 @@ See https://developer.chrome.com/blog/private-network-access-preflight.
 from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 
-from quopilot import config, sanitize
+from quopilot import config
 from quopilot.salesforce.session_token import verify_session_token
 
 from . import admin, admin_dashboard, auth, explain, feedback, sync, system, webhooks
@@ -30,16 +30,14 @@ def _allow_private_network_access(response):
 
 
 # Routes reachable WITHOUT a session token: the OAuth bootstrap (login/callback),
-# the token endpoints that self-validate (refresh) or are the transitional
-# header upgrade (token), and the machine endpoints that keep their own
-# WEBHOOK_SECRET gate. /metrics is not under /api/ (so it short-circuits before
-# the allowlist anyway) but is listed for clarity - it's network-restricted at
-# the edge, not by this credential.
+# the refresh endpoint that self-validates its own bearer, and the machine
+# endpoints that keep their own WEBHOOK_SECRET gate. /metrics is not under /api/
+# (so it short-circuits before the allowlist anyway) but is listed for clarity -
+# it's network-restricted at the edge, not by this credential.
 _AUTH_ALLOWLIST = frozenset({
     "/api/auth/login",
     "/api/auth/callback",
     "/api/auth/refresh",
-    "/api/auth/token",
     "/api/webhook/rule-change",
     "/api/admin/activate-org",
     "/api/admin/cache-clear",
@@ -47,37 +45,17 @@ _AUTH_ALLOWLIST = frozenset({
 })
 
 
-def _legacy_header_identity():
-    """DUAL-ACCEPT (transitional): derive identity from the legacy, spoofable
-    X-Salesforce-Id header when no valid bearer token is present.
-
-    Mirrors the old deps.py resolution: sanitize the header, look up the org.
-    Returns None when the header is absent or malformed (-> the gate 401s).
-    Removed at the token-only cutover (S4).
-    """
-    sf_id = request.headers.get("X-Salesforce-Id")
-    if not sf_id:
-        return None
-    try:
-        sf_id = sanitize.salesforce_id(sf_id)
-    except ValueError:
-        return None
-    from quopilot.storage.db import get_users
-    user = get_users().find_one({"salesforce_id": sf_id}, {"organization_id": 1})
-    org_id = user.get("organization_id") if user else None
-    return {"sf_user_id": sf_id, "org_id": org_id}
-
-
 def _authenticate():
     """before_request gate: verify the bearer session token and stash the
     verified identity on `g`, replacing per-endpoint trust in a client header.
 
     Order: let CORS preflight through, skip non-/api/ paths and the explicit
-    allowlist, then require a valid bearer token. In DUAL_ACCEPT mode, fall back
-    to the legacy header path so existing clients keep working; otherwise 401.
-    The identity on `g` is what every downstream helper (deps._resolve_org_id /
-    _resolve_sf_user_id, the admin guard, escalations) reads - so no endpoint
-    can be spoofed by a client naming a different user than it authenticated as.
+    allowlist, then require a valid bearer token - 401 otherwise. This is a
+    first-prod release with no legacy clients, so the gate is token-only: there
+    is no X-Salesforce-Id fallback. The identity on `g` is what every downstream
+    helper (deps._resolve_org_id / _resolve_sf_user_id, the admin guard,
+    escalations) reads - so no endpoint can be spoofed by a client naming a
+    different user than it authenticated as.
     """
     if request.method == "OPTIONS":
         return None  # CORS preflight - flask_cors answers it; never gate it
@@ -88,8 +66,6 @@ def _authenticate():
         return None
 
     claims = verify_session_token(_bearer_token())
-    if claims is None and config.DUAL_ACCEPT:
-        claims = _legacy_header_identity()
     if claims is None:
         return jsonify({"error": "unauthenticated"}), 401
 
@@ -114,12 +90,12 @@ def create_app() -> Flask:
     # CORS is locked to the Salesforce + pinned-extension origins (no "*"). We
     # use bearer tokens, not cookies, so credentials are never sent cross-origin
     # and Access-Control-Allow-Credentials stays unset (supports_credentials
-    # defaults to False). X-Salesforce-Id stays in allow_headers during dual-
-    # accept; drop it at the token-only cutover.
+    # defaults to False). Auth is token-only, so the only auth header we accept
+    # is Authorization.
     CORS(app, resources={r"/api/*": {
         "origins": config.CORS_ALLOWED_ORIGINS,
         "methods": ["GET", "POST", "OPTIONS"],
-        "allow_headers": ["Content-Type", "Authorization", "X-Salesforce-Id"],
+        "allow_headers": ["Content-Type", "Authorization"],
     }})
 
     # Server-verified request authentication for every /api/* route (except the

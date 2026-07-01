@@ -36,8 +36,6 @@ def report_error():
     try:
         if payload.get("recordId"):
             payload["recordId"] = sanitize.salesforce_id(payload["recordId"])
-        if payload.get("salesforce_id"):
-            payload["salesforce_id"] = sanitize.salesforce_id(payload["salesforce_id"])
         if payload.get("rule"):
             payload["rule"] = sanitize.text(payload["rule"], max_len=255)
         if payload.get("errorMessage"):
@@ -56,7 +54,10 @@ def report_error():
             record_id=payload.get("recordId"),
             rule=payload.get("rule"),
             all_fields=payload.get("allFields", []),
-            salesforce_id=payload.get("salesforce_id"),
+            # Attribute the escalation to the VERIFIED caller (auth gate), never
+            # a client-supplied body id - otherwise an authenticated caller could
+            # poison another user's escalations list (read by salesforce_id).
+            salesforce_id=_resolve_sf_user_id(),
             org_id=org_id,
             error_message=payload.get("errorMessage"),
         )
@@ -124,8 +125,8 @@ def feedback():
     Branch identity is (rule, branch_index) — same contract as error_events. The
     extension only renders the feedback UI on LLM-tagged branches today, but the
     endpoint accepts both `source` values so we can extend the UI later without
-    a backend change. org_id and salesforce_user_id are resolved from the
-    X-Salesforce-Id header, mirroring /api/explain.
+    a backend change. org_id and salesforce_user_id come from the verified auth
+    gate (g), mirroring /api/explain.
     """
     if request.method == "OPTIONS":
         return "", 204

@@ -6,7 +6,6 @@ Routes:
                                token, notify popup
     GET  /api/auth/me        — return the current user's profile from MongoDB
     POST /api/auth/refresh   — issue a fresh session token from a valid one
-    POST /api/auth/token     — TRANSITIONAL: upgrade the legacy header to a token
 
 Both /auth/callback and /auth/me call _ensure_org_warmup so a freshly
 authenticated org doesn't pay the cold-cache penalty on its first /api/explain.
@@ -157,8 +156,7 @@ def auth_me():
     """Return the current user's profile from MongoDB.
 
     Identity comes from the before_request auth gate (g.sf_user_id), verified
-    from the session token (or the legacy header during dual-accept) - not
-    re-read from a client header here.
+    from the session token - not re-read from a client header here.
     """
     if request.method == "OPTIONS":
         return "", 204
@@ -201,38 +199,4 @@ def auth_refresh():
 
     token = mint_session_token(claims["sf_user_id"], claims["org_id"])
     log.info("POST /api/auth/refresh — reissued token for sf_id=%s", claims["sf_user_id"])
-    return jsonify({"token": token})
-
-
-@bp.route("/token", methods=["POST", "OPTIONS"])
-def auth_token():
-    """TRANSITIONAL (dual-accept only): mint a session token from the legacy
-    X-Salesforce-Id header for an already-logged-in user.
-
-    This lets existing installs obtain a token WITHOUT a full re-login during
-    the migration. It is the one endpoint that still trusts the (spoofable)
-    header, so it is explicitly time-boxed and removed at the token-only cutover
-    (S4). It only mints for a user that actually exists in Mongo, and from that
-    stored user's own (salesforce_id, organization_id). Allowlisted in the gate.
-    """
-    if request.method == "OPTIONS":
-        return "", 204
-
-    sf_id = request.headers.get("X-Salesforce-Id")
-    if not sf_id:
-        return jsonify({"error": "unauthenticated"}), 401
-    try:
-        sf_id = sanitize.salesforce_id(sf_id)
-    except ValueError as e:
-        log.warning("POST /api/auth/token — invalid X-Salesforce-Id: %s", e)
-        return jsonify({"error": str(e)}), 400
-
-    from quopilot.storage.db import get_users
-    user = get_users().find_one({"salesforce_id": sf_id})
-    if not user:
-        log.warning("POST /api/auth/token — unknown user for sf_id=%s", sf_id)
-        return jsonify({"error": "unauthenticated"}), 401
-
-    token = mint_session_token(user["salesforce_id"], user.get("organization_id"))
-    log.info("POST /api/auth/token — issued token for sf_id=%s (legacy upgrade)", sf_id)
     return jsonify({"token": token})

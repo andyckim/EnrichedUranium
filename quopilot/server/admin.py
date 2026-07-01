@@ -16,6 +16,13 @@ Dashboard data endpoints (session-token identity via the auth gate + is_admin fl
 Branch identity is the integer index into flatten_or(ast); the description
 is included for display only. Aggregating by description would conflate /
 split rows due to LLM-rewrite nondeterminism.
+
+These data endpoints are correctly secured (auth gate + is_admin) but are NOT
+reachable from the server-rendered /admin/dashboard page yet: that page still
+drives them with the legacy X-Salesforce-Id header, which no longer
+authenticates. The dashboard's own first-party auth is DEFERRED to a follow-up;
+until then it is internal-only and must be network-restricted (see
+server/admin_dashboard.py and docs/deploy.md).
 """
 
 import logging

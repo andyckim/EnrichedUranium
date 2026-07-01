@@ -9,7 +9,6 @@ only ever read their own escalations.
 import unittest
 from unittest.mock import patch
 
-from quopilot import config
 from quopilot.salesforce.session_token import mint_session_token
 from quopilot.server import create_app
 
@@ -29,8 +28,7 @@ class EscalationsAuthzTests(unittest.TestCase):
         return {"Authorization": "Bearer " + mint_session_token(sf_user_id, "00DORG")}
 
     def test_query_param_without_token_is_401(self):
-        with patch.object(config, "DUAL_ACCEPT", False):
-            r = self.client.get(f"/api/escalations?salesforce_id={VICTIM_ID}")
+        r = self.client.get(f"/api/escalations?salesforce_id={VICTIM_ID}")
         self.assertEqual(r.status_code, 401)
         self.get_user_escalations.assert_not_called()
 

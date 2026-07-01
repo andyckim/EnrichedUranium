@@ -8,15 +8,13 @@ Pins that:
      not "*".
   3. POST /api/auth/refresh returns a fresh token for a valid bearer, and 401s
      for an absent/expired token.
-  4. POST /api/auth/token (transitional) mints for a known-user header and 401s
-     for an unknown user.
 """
 
 import json
 import re
 import unittest
 import urllib.parse
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from quopilot.salesforce import oauth, session_token
 from quopilot.server import create_app
@@ -107,41 +105,6 @@ class RefreshTests(unittest.TestCase):
             "/api/auth/refresh",
             headers={"Authorization": f"Bearer {stale}"},
         )
-        self.assertEqual(r.status_code, 401)
-
-
-class TransitionalTokenTests(unittest.TestCase):
-    def setUp(self):
-        self.client = create_app().test_client()
-
-    def test_known_user_header_gets_token(self):
-        fake_users = MagicMock()
-        fake_users.find_one.return_value = {
-            "salesforce_id": "005AAA", "organization_id": "00DORG",
-        }
-        with patch("quopilot.storage.db.get_users", return_value=fake_users):
-            r = self.client.post(
-                "/api/auth/token",
-                headers={"X-Salesforce-Id": "005000000000001AAA"},
-            )
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(
-            session_token.verify_session_token(r.get_json()["token"]),
-            {"sf_user_id": "005AAA", "org_id": "00DORG"},
-        )
-
-    def test_unknown_user_header_401(self):
-        fake_users = MagicMock()
-        fake_users.find_one.return_value = None
-        with patch("quopilot.storage.db.get_users", return_value=fake_users):
-            r = self.client.post(
-                "/api/auth/token",
-                headers={"X-Salesforce-Id": "005000000000001AAA"},
-            )
-        self.assertEqual(r.status_code, 401)
-
-    def test_missing_header_401(self):
-        r = self.client.post("/api/auth/token")
         self.assertEqual(r.status_code, 401)
 
 
