@@ -1,6 +1,7 @@
 """Load and validate configuration from environment variables (.env file)."""
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -115,6 +116,42 @@ SF_TOKEN_ENC_KEY = _optional("SF_TOKEN_ENC_KEY")
 # (i.e. production). Local dev runs over http://localhost, where a Secure cookie
 # would never be sent back on the callback - so we relax it there automatically.
 OAUTH_COOKIE_SECURE = SF_OAUTH_REDIRECT_URI.lower().startswith("https")
+
+# ── Session tokens (request authentication) ──
+# HS256 JWT session tokens are minted at the OAuth callback and verified in the
+# /api before_request gate (salesforce/session_token.py, server/__init__.py).
+# The signing key derives from FLASK_SECRET_KEY (domain-separated via HKDF) so
+# any gunicorn worker can verify a token any other minted; SESSION_SIGNING_KEY
+# overrides that derivation when a dedicated key is preferred.
+SESSION_TTL_SECONDS = int(_optional("SESSION_TTL_SECONDS", "43200"))  # 12h
+SESSION_SIGNING_KEY = _optional("SESSION_SIGNING_KEY")
+
+# DUAL_ACCEPT keeps the legacy (spoofable) X-Salesforce-Id header working
+# alongside bearer tokens during the migration. Flip to false only after the
+# extension has adopted tokens and legacy traffic has drained to ~0 (the
+# token-only cutover); until then old clients keep working unchanged.
+DUAL_ACCEPT = _optional("DUAL_ACCEPT", "true").lower() == "true"
+
+# ── CORS allowlist ──
+# The extension calls this API from three cross-origin surfaces: Salesforce
+# Lightning pages (*.lightning.force.com), the CPQ Visualforce iframe
+# (*.vf.force.com / *.visualforce.com), and the extension's own pages
+# (chrome-extension://<id>). We use bearer tokens, not cookies, so credentials
+# are never sent cross-origin and Access-Control-Allow-Credentials stays unset;
+# the allowlist is defense-in-depth against arbitrary pages scripting the API.
+# The extension id is pinned at deploy via CORS_EXTENSION_ORIGIN. The default is
+# the current dev (unpacked) extension id; the published Web Store id may differ
+# and is swapped in at deploy. CORS has no wildcard-subdomain syntax, so the
+# force.com surfaces are compiled anchored regexes.
+CORS_EXTENSION_ORIGIN = _optional(
+    "CORS_EXTENSION_ORIGIN", "chrome-extension://jkijpemmbfceabieioemplggcgcpbfci"
+)
+CORS_ALLOWED_ORIGINS = [
+    re.compile(r"^https://[a-z0-9.-]+\.lightning\.force\.com$"),
+    re.compile(r"^https://[a-z0-9.-]+\.vf\.force\.com$"),
+    re.compile(r"^https://[a-z0-9.-]+\.visualforce\.com$"),
+    CORS_EXTENSION_ORIGIN,
+]
 
 
 # ── Production posture guard (fail closed) ──
