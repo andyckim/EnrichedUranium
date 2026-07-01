@@ -181,6 +181,9 @@ fly releases rollback             # roll back to previous release
 - [ ] `WEBHOOK_SECRET` is a fresh 32+ char random string, not the dev one
 - [ ] `FLASK_SECRET_KEY` is a fresh 32+ char random string (not the dev
       default) - OAuth login fails silently across workers without a stable one
+- [ ] `QUOPILOT_ENV=production` is set (it is in `fly.toml`) - config.py refuses
+      to boot in prod with an insecure posture (dev-default secret, non-Secure
+      OAuth cookie, or on Fly without this flag)
 - [ ] `SF_TOKEN_ENC_KEY` is set as a Fly secret (a fresh `Fernet.generate_key()`,
       not the dev default) - refresh tokens are stored plaintext without it
 - [ ] The Connected App's callback URL matches `SF_OAUTH_REDIRECT_URI`
