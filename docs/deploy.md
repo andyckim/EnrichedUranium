@@ -37,6 +37,7 @@ fly secrets set \
   SF_OAUTH_CLIENT_SECRET="<connected-app-consumer-secret>" \
   SF_OAUTH_REDIRECT_URI="https://<app-name>.fly.dev/api/auth/callback" \
   FLASK_SECRET_KEY="$(openssl rand -hex 32)" \
+  SF_TOKEN_ENC_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" \
   WEBHOOK_SECRET="$(openssl rand -hex 32)" \
   ANTHROPIC_API_KEY="<sk-ant-...>" \
   JIRA_BASE_URL="https://yourteam.atlassian.net/" \
@@ -61,6 +62,28 @@ once with `openssl rand -hex 32` (already included in the batch above) and never
 rotate it mid-flight or in-progress logins will fail.
 Because `QUOPILOT_ENV=production` is set in `fly.toml`, `config.py` fails fast at
 startup if `FLASK_SECRET_KEY` is missing in production.
+
+### The refresh-token encryption key
+
+`SF_TOKEN_ENC_KEY` Fernet-encrypts each org's Salesforce refresh token before it
+is written to the `org_credentials` collection (`quopilot/salesforce/token_crypto.py`).
+A refresh token is a standing bearer credential for the customer's entire org,
+so it must never sit in Mongo as plaintext.
+Generate the key once and store it as a Fly secret:
+
+```bash
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+fly secrets set SF_TOKEN_ENC_KEY="<generated-key>"
+```
+
+Treat it as a permanent secret: **a lost key makes every stored refresh token
+unreadable**, forcing all orgs to re-authenticate.
+Decryption is strict - a stored token without the `v1:` ciphertext prefix, or a
+wrong key, raises rather than handing an unusable token to Salesforce, so a
+misconfiguration surfaces at the deploy smoke test.
+To rotate, set `SF_TOKEN_ENC_KEY="<new-key>,<old-key>"` (newest first): new
+writes use the new key while old ciphertext still decrypts; drop the old key
+once every org has re-authenticated under the new one.
 
 ### The JWT signing key
 
@@ -158,6 +181,8 @@ fly releases rollback             # roll back to previous release
 - [ ] `WEBHOOK_SECRET` is a fresh 32+ char random string, not the dev one
 - [ ] `FLASK_SECRET_KEY` is a fresh 32+ char random string (not the dev
       default) - OAuth login fails silently across workers without a stable one
+- [ ] `SF_TOKEN_ENC_KEY` is set as a Fly secret (a fresh `Fernet.generate_key()`,
+      not the dev default) - refresh tokens are stored plaintext without it
 - [ ] The Connected App's callback URL matches `SF_OAUTH_REDIRECT_URI`
 - [ ] Sentry (or equivalent) is wired up — currently a TODO in the punch list
 - [ ] CORS allowlist excludes `*` — currently still open in the punch list

@@ -34,6 +34,7 @@ import requests
 from cryptography.fernet import Fernet, InvalidToken
 
 from quopilot import config
+from quopilot.salesforce import token_crypto
 from quopilot.storage.db import get_org_credentials, get_users
 from quopilot.subscription import ensure_trial
 
@@ -277,7 +278,7 @@ def _store_org_credentials(org_id, refresh_token, instance_url, login_url=None):
     now = datetime.now(timezone.utc)
     update = {
         "org_id": org_id,
-        "refresh_token": refresh_token,
+        "refresh_token": token_crypto.encrypt_token(refresh_token),
         "instance_url": instance_url,
         "updated_at": now,
     }
@@ -295,6 +296,8 @@ def load_org_credentials(org_id):
     """Return the stored credentials for an org, or None."""
     creds = get_org_credentials().find_one({"org_id": org_id}, {"_id": 0})
     if creds:
+        if creds.get("refresh_token"):
+            creds["refresh_token"] = token_crypto.decrypt_token(creds["refresh_token"])
         log.debug("Loaded org credentials for org=%s", org_id)
     else:
         log.debug("No org credentials found for org=%s", org_id)

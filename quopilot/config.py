@@ -102,6 +102,15 @@ SF_OAUTH_CLIENT_ID = _optional("SF_OAUTH_CLIENT_ID") or SF_CLIENT_ID
 SF_OAUTH_CLIENT_SECRET = _require("SF_OAUTH_CLIENT_SECRET")
 SF_OAUTH_REDIRECT_URI = _optional("SF_OAUTH_REDIRECT_URI", "http://localhost:5001/api/auth/callback")
 
+# ── Refresh-token encryption at rest ──
+# Fernet key (or comma-separated list, newest first, for rotation) used to
+# encrypt org_credentials.refresh_token. Generate: Fernet.generate_key().
+# Production MUST set this; if unset the token is stored PLAINTEXT with a loud
+# warning (dev/CI convenience only). See docs/deploy.md. When a require-in-prod
+# guard is wanted, elevate to _require under QUOPILOT_ENV == "production" the
+# same way FLASK_SECRET_KEY is handled above.
+SF_TOKEN_ENC_KEY = _optional("SF_TOKEN_ENC_KEY")
+
 # The OAuth state cookie is marked Secure only when the redirect URI is HTTPS
 # (i.e. production). Local dev runs over http://localhost, where a Secure cookie
 # would never be sent back on the callback - so we relax it there automatically.
