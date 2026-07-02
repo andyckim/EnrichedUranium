@@ -257,6 +257,15 @@ Three fire-and-forget Mongo logs feed the admin dashboard and the disagreement-i
 
 `metrics.py` defines the Prometheus counters/histograms (`quopilot_rule_triggers_total`, `quopilot_escalations_total`, `quopilot_explain_duration_seconds`, `quopilot_sync_duration_seconds`); `/metrics` exposes them.
 
+### Jira escalation field scoping (privacy)
+
+A Jira ticket body persists at **Atlassian indefinitely** (outside every Quopilot TTL), so `jira.py:_build_description`'s "Field Values at Time of Error" table ships **only the fired rule's referenced field values** and drops every other scraped field (customer name, addresses, contact email, unrelated custom fields) entirely - not even as a name.
+Rationale: CPQ validation errors fire on the rep's **unsaved, in-progress page edits**, so the triggering values live only in the scraped page data at that moment - they are NOT in the saved SF record and a triager can't recover them by opening the record - yet the rest of the scraped bulk is pure PII with no triage value.
+The fired rule's referenced fields are resolved from cache exactly like the disagreement path: `cache.load_validation_rules(object_type, org_id)` → match by name → `parse_formula` → `extract_fields ∪ extract_prior_value_fields` (`jira.py:_resolve_rule_field_apis`), then reconciled against the scraped `{label, value}` pairs via the cached label→API map (`cache.load_field_metadata`) in the pure `_filter_fields_by_allowlist`.
+`create_jira_ticket` now takes `object_type` (threaded from the `/api/report-error` payload via `server/feedback.py`); `record_id`, `rule`, and the SF `error_message` are always kept.
+**Privacy-safe fallback**: when the rule's fields can't be resolved (no `object_type`, rule/formula not cached, unparseable formula) or none of them were scraped, the table is **omitted entirely** (record_id + rule + error only) and logged - never a fallback to shipping all scraped fields.
+Note the companion extension (`DepletedUranium`) must include `objectType` in the `/api/report-error` body for the table to populate; until it does, the backend fails safe by omitting the table.
+
 ### Rule-change watcher (rules/watcher.py)
 
 ValidationRule is metadata and can't fire Flows/Outbound Messaging, so cache freshness relies on polling: a background thread queries the Tooling API for `LastModifiedDate` changes per org every `RULE_POLL_INTERVAL` seconds (default 300; `0` disables), intersects changed objects with what's cached, and re-syncs only those. **Currently not started** - `start_watcher()` is commented out in `__main__.py`; cache freshness in practice comes from the `/api/webhook/rule-change` endpoint, TTL expiry, and manual sync.
