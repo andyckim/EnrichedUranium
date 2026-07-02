@@ -38,6 +38,8 @@ def report_error():
             payload["recordId"] = sanitize.salesforce_id(payload["recordId"])
         if payload.get("rule"):
             payload["rule"] = sanitize.text(payload["rule"], max_len=255)
+        if payload.get("objectType"):
+            payload["objectType"] = sanitize.object_type(payload["objectType"])
         if payload.get("errorMessage"):
             payload["errorMessage"] = sanitize.text(payload["errorMessage"], max_len=500)
     except ValueError as e:
@@ -59,6 +61,9 @@ def report_error():
             # poison another user's escalations list (read by salesforce_id).
             salesforce_id=_resolve_sf_user_id(),
             org_id=org_id,
+            # object_type scopes the ticket's field table to the fired rule's
+            # referenced fields; when absent, the table is omitted (privacy-safe).
+            object_type=payload.get("objectType"),
             error_message=payload.get("errorMessage"),
         )
         log.info("POST /api/report-error — created Jira ticket %s", result.get("key"))
