@@ -1,18 +1,25 @@
-"""OAuth login flow + session lookup.
+"""OAuth login flow + session lookup + session-token issuance.
 
 Routes:
-    GET /api/auth/login      — redirect to Salesforce's authorize page
-    GET /api/auth/callback   — exchange code → tokens, upsert user, notify popup
-    GET /api/auth/me         — return the current user's profile from MongoDB
+    GET  /api/auth/login     — redirect to Salesforce's authorize page
+    GET  /api/auth/callback  — exchange code → tokens, upsert user, mint session
+                               token, notify popup
+    GET  /api/auth/me        — return the current user's profile from MongoDB
+    POST /api/auth/refresh   — issue a fresh session token from a valid one
 
 Both /auth/callback and /auth/me call _ensure_org_warmup so a freshly
 authenticated org doesn't pay the cold-cache penalty on its first /api/explain.
+
+The callback is the trust anchor: it is the only point where the server has a
+Salesforce-verified identity, so it is where the session token is minted (from
+the verified salesforce_id + organization_id) and handed to the extension over
+the existing postMessage channel. See salesforce/session_token.py.
 """
 
 import json
 import logging
 
-from flask import Blueprint, jsonify, make_response, redirect, request
+from flask import Blueprint, g, jsonify, make_response, redirect, request
 
 from quopilot import config, sanitize
 from quopilot.salesforce.oauth import (
@@ -24,9 +31,10 @@ from quopilot.salesforce.oauth import (
     exchange_code,
     upsert_user,
 )
+from quopilot.salesforce.session_token import mint_session_token, verify_session_token
 from quopilot.subscription import get_org_subscription, subscription_info
 
-from .deps import _ensure_org_warmup
+from .deps import _bearer_token, _ensure_org_warmup
 
 log = logging.getLogger("quopilot.server")
 
@@ -106,18 +114,30 @@ def auth_callback():
         if org_id:
             _ensure_org_warmup(org_id)
         sub = get_org_subscription(org_id) if org_id else None
+
+        # Mint the session token from the SF-verified identity. Old extensions
+        # ignore the extra `token` field; new ones store it and send it as
+        # Authorization: Bearer on every subsequent /api call.
+        token = mint_session_token(user["salesforce_id"], org_id)
+
         user_json = json.dumps({
             "salesforce_id": user["salesforce_id"],
             "display_name": user.get("display_name", ""),
             "email": user.get("email", ""),
             "subscription": subscription_info(sub),
         })
+        token_json = json.dumps(token)
+        # Tighten the postMessage target origin away from "*" so an arbitrary
+        # page in the opener chain can't read the delivered token. It targets
+        # the pinned extension origin (the popup that opened this window).
+        target_origin_json = json.dumps(config.CORS_EXTENSION_ORIGIN)
         resp = make_response(f"""
         <html><body><script>
             window.opener?.postMessage({{
                 type: "sfx-login",
-                user: {user_json}
-            }}, "*");
+                user: {user_json},
+                token: {token_json}
+            }}, {target_origin_json});
             window.close();
         </script><p>Logged in. You can close this window.</p></body></html>
         """)
@@ -133,21 +153,15 @@ def auth_callback():
 
 @bp.route("/me", methods=["GET", "OPTIONS"])
 def auth_me():
-    """Return the current user's profile from MongoDB using the X-Salesforce-Id header."""
+    """Return the current user's profile from MongoDB.
+
+    Identity comes from the before_request auth gate (g.sf_user_id), verified
+    from the session token - not re-read from a client header here.
+    """
     if request.method == "OPTIONS":
         return "", 204
 
-    sf_id = request.headers.get("X-Salesforce-Id")
-    if not sf_id:
-        log.debug("GET /api/auth/me — no X-Salesforce-Id header")
-        return jsonify({"error": "Not authenticated"}), 401
-
-    try:
-        sf_id = sanitize.salesforce_id(sf_id)
-    except ValueError as e:
-        log.warning("GET /api/auth/me — invalid X-Salesforce-Id: %s", e)
-        return jsonify({"error": str(e)}), 400
-
+    sf_id = g.sf_user_id  # set by the auth gate; guaranteed present past the gate
     log.info("GET /api/auth/me — sf_id=%s", sf_id)
 
     from quopilot.storage.db import get_users
@@ -163,3 +177,26 @@ def auth_me():
     if org_id:
         _ensure_org_warmup(org_id)
     return jsonify(user)
+
+
+@bp.route("/refresh", methods=["POST", "OPTIONS"])
+def auth_refresh():
+    """Issue a fresh session token to a caller presenting a currently-valid one.
+
+    Sliding-window renewal: the extension calls this before its token expires so
+    an active session never lapses. An already-expired (or absent/tampered)
+    token cannot be refreshed - that path is a full re-login (the extension's
+    job). This endpoint self-validates the bearer token, so it sits in the
+    before_request allowlist rather than the general gate.
+    """
+    if request.method == "OPTIONS":
+        return "", 204
+
+    claims = verify_session_token(_bearer_token())
+    if claims is None:
+        log.debug("POST /api/auth/refresh — no valid session token")
+        return jsonify({"error": "unauthenticated"}), 401
+
+    token = mint_session_token(claims["sf_user_id"], claims["org_id"])
+    log.info("POST /api/auth/refresh — reissued token for sf_id=%s", claims["sf_user_id"])
+    return jsonify({"token": token})

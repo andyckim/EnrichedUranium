@@ -5,7 +5,7 @@ Operational endpoints (WEBHOOK_SECRET bearer auth):
     POST /api/admin/activate-org       — sales-led subscription provisioning
     POST /api/admin/cache-clear        — flush in-process eval/prior dicts
 
-Dashboard data endpoints (X-Salesforce-Id + is_admin flag auth):
+Dashboard data endpoints (session-token identity via the auth gate + is_admin flag):
     GET  /api/admin/disagreements      — recent SF/quopilot disagreements
     GET  /api/admin/top-rules          — top rules by event count
     GET  /api/admin/top-users          — top reps by event count
@@ -16,11 +16,18 @@ Dashboard data endpoints (X-Salesforce-Id + is_admin flag auth):
 Branch identity is the integer index into flatten_or(ast); the description
 is included for display only. Aggregating by description would conflate /
 split rows due to LLM-rewrite nondeterminism.
+
+These data endpoints are correctly secured (auth gate + is_admin) but are NOT
+reachable from the server-rendered /admin/dashboard page yet: that page still
+drives them with the legacy X-Salesforce-Id header, which no longer
+authenticates. The dashboard's own first-party auth is DEFERRED to a follow-up;
+until then it is internal-only and must be network-restricted (see
+server/admin_dashboard.py and docs/deploy.md).
 """
 
 import logging
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 from quopilot import config, sanitize
 from quopilot.subscription import activate_org
@@ -108,8 +115,7 @@ def admin_disagreements():
     """
     if request.method == "OPTIONS":
         return "", 204
-    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
-    user, err = _require_admin(sf_id)
+    user, err = _require_admin(g.sf_user_id)
     if err:
         return err
 
@@ -144,8 +150,7 @@ def admin_top_rules():
     """Top validation/product rules by event count over the last `days` days."""
     if request.method == "OPTIONS":
         return "", 204
-    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
-    user, err = _require_admin(sf_id)
+    user, err = _require_admin(g.sf_user_id)
     if err:
         return err
     days = int(request.args.get("days", 30))
@@ -159,8 +164,7 @@ def admin_top_users():
     """Top reps by error event count over the last `days` days."""
     if request.method == "OPTIONS":
         return "", 204
-    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
-    user, err = _require_admin(sf_id)
+    user, err = _require_admin(g.sf_user_id)
     if err:
         return err
     days = int(request.args.get("days", 30))
@@ -174,8 +178,7 @@ def admin_rule_timeseries():
     """Daily event counts for a single rule over the last `days` days."""
     if request.method == "OPTIONS":
         return "", 204
-    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
-    user, err = _require_admin(sf_id)
+    user, err = _require_admin(g.sf_user_id)
     if err:
         return err
     rule = request.args.get("rule")
@@ -198,8 +201,7 @@ def admin_top_branches():
     """
     if request.method == "OPTIONS":
         return "", 204
-    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
-    user, err = _require_admin(sf_id)
+    user, err = _require_admin(g.sf_user_id)
     if err:
         return err
     days = int(request.args.get("days", 30))
@@ -213,8 +215,7 @@ def admin_branch_timeseries():
     """Daily event counts for a single (rule, branch_index) pair."""
     if request.method == "OPTIONS":
         return "", 204
-    sf_id = request.headers.get("X-Salesforce-Id") or request.args.get("sf_id")
-    user, err = _require_admin(sf_id)
+    user, err = _require_admin(g.sf_user_id)
     if err:
         return err
     rule = request.args.get("rule")

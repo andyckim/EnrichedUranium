@@ -1,9 +1,17 @@
 """Server-rendered org-insights dashboard.
 
 Single-string template, no Jinja, no static folder — the dashboard ships as
-a self-contained unit. Auth-gates via ?sf_id=… ; the embedded JS re-uses that
-sf_id as X-Salesforce-Id when calling /api/admin/* JSON endpoints, so each
-fetch independently re-validates admin.
+a self-contained unit.
+
+AUTH IS DEFERRED (token-only cutover). This page's own auth (the ?sf_id= gate)
+and its embedded JS still use the legacy X-Salesforce-Id header to call the
+/api/admin/* JSON endpoints. Under token-only auth those endpoints now require a
+session token + is_admin (via the before_request gate), so the header-based
+fetches here will 401 - the dashboard is NOT functional until a focused
+first-party admin-login follow-up lands. Until then this page is INTERNAL-ONLY
+and MUST be network/edge-restricted (see docs/deploy.md). Left in place, not
+deleted, so the follow-up has a starting point; do not invest in making the
+header path work.
 """
 
 from flask import Blueprint, Response, request

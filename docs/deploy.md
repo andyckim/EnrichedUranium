@@ -191,3 +191,9 @@ fly releases rollback             # roll back to previous release
 - [ ] CORS allowlist excludes `*` — currently still open in the punch list
 - [ ] The Chrome extension is pointed at `https://<app-name>.fly.dev`, not
       `http://localhost:5001`
+- [ ] `/admin/dashboard` and `/api/admin/*` are network/edge-restricted
+      (internal-only) for this release. Auth is now token-only, so the
+      server-rendered dashboard's legacy header-based calls no longer
+      authenticate; its first-party admin login is deferred to a follow-up.
+      Until then, keep these routes off the public internet (Fly private
+      networking / an allowlisted edge / VPN).

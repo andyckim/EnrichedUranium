@@ -9,7 +9,15 @@ import unittest
 from unittest.mock import patch
 
 from quopilot import config
+from quopilot.salesforce.session_token import mint_session_token
 from quopilot.server import create_app
+
+# A valid bearer token so requests clear the before_request auth gate (which now
+# runs BEFORE the feature-flag check). The token path needs no Mongo lookup, so
+# this is enough to reach the handler and exercise the flag behavior. org_id is
+# None so the FlagIndependence tests' subscription check short-circuits to 403
+# without touching Mongo (still NotEqual the 404 they assert against).
+_AUTH = {"Authorization": "Bearer " + mint_session_token("005TEST", None)}
 
 
 class _GatedEndpointBase(unittest.TestCase):
@@ -31,13 +39,14 @@ class ProductRulesGateTests(_GatedEndpointBase):
             r = self.client.post(
                 "/api/explain-product-error",
                 json={"errorMessage": "doesn't matter"},
+                headers=_AUTH,
             )
         self.assertEqual(r.status_code, 404)
         self.assertEqual(r.get_json(), {"error": "feature_disabled"})
 
     def test_sync_product_rules_returns_404_when_disabled(self):
         with patch.object(config, "PRODUCT_RULES_ENABLED", False):
-            r = self.client.post("/api/sync-product-rules")
+            r = self.client.post("/api/sync-product-rules", headers=_AUTH)
         self.assertEqual(r.status_code, 404)
         self.assertEqual(r.get_json(), {"error": "feature_disabled"})
 
@@ -50,13 +59,14 @@ class PricingRulesGateTests(_GatedEndpointBase):
             r = self.client.post(
                 "/api/explain-pricing",
                 json={"recordId": "001000000000001AAA"},
+                headers=_AUTH,
             )
         self.assertEqual(r.status_code, 404)
         self.assertEqual(r.get_json(), {"error": "feature_disabled"})
 
     def test_sync_pricing_rules_returns_404_when_disabled(self):
         with patch.object(config, "PRICING_RULES_ENABLED", False):
-            r = self.client.post("/api/sync-pricing-rules")
+            r = self.client.post("/api/sync-pricing-rules", headers=_AUTH)
         self.assertEqual(r.status_code, 404)
         self.assertEqual(r.get_json(), {"error": "feature_disabled"})
 
@@ -71,6 +81,7 @@ class FlagIndependenceTests(_GatedEndpointBase):
             r = self.client.post(
                 "/api/explain-pricing",
                 json={"recordId": "001000000000001AAA"},
+                headers=_AUTH,
             )
         # Whatever the downstream response is (likely 500 from a missing org
         # context in this minimal test), it's NOT a 404 feature_disabled.
@@ -85,6 +96,7 @@ class FlagIndependenceTests(_GatedEndpointBase):
             r = self.client.post(
                 "/api/explain-product-error",
                 json={"errorMessage": "x"},
+                headers=_AUTH,
             )
         self.assertNotEqual(
             (r.status_code, r.get_json()),

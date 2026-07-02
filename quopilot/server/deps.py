@@ -1,13 +1,14 @@
 """Cross-cutting request helpers shared by every blueprint.
 
-`_resolve_org_id` is THE single place that maps an X-Salesforce-Id header to
-the caller's organization_id — every cache call and SF API call downstream
-needs that org_id, so funnel it through here. `_check_subscription` is the
-subscription gate, returning the early-out (response, status) tuple endpoints
-use. Warmup state (_warmup_lock, _warmup_in_progress, _do_warmup_sync,
-_ensure_org_warmup) lives here because both the OAuth callback and /api/auth/me
-trigger it and they must see the same lock — duplicating it across blueprints
-would let two cold orgs race into parallel Tooling-API floods.
+`_resolve_org_id` returns the caller's organization_id as resolved by the
+before_request auth gate (from the verified session token) — every cache call
+and SF API call downstream needs that org_id, so funnel it through here.
+`_check_subscription` is the subscription gate, returning the early-out
+(response, status) tuple endpoints use. Warmup state (_warmup_lock,
+_warmup_in_progress, _do_warmup_sync, _ensure_org_warmup) lives here because
+both the OAuth callback and /api/auth/me trigger it and they must see the same
+lock — duplicating it across blueprints would let two cold orgs race into
+parallel Tooling-API floods.
 """
 
 import logging
@@ -15,7 +16,7 @@ import threading
 
 from flask import jsonify, request
 
-from quopilot import config, sanitize
+from quopilot import config
 from quopilot.rules.validation import sync_field_metadata, sync_validation_rules
 from quopilot.storage import cache
 from quopilot.subscription import get_org_subscription, is_active, subscription_info
@@ -23,40 +24,32 @@ from quopilot.subscription import get_org_subscription, is_active, subscription_
 log = logging.getLogger("quopilot.server")
 
 
+def _bearer_token():
+    """Return the token from an 'Authorization: Bearer <token>' header, or None."""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        return auth[len("Bearer "):].strip() or None
+    return None
+
+
 def _resolve_org_id():
-    """Look up the caller's organization_id from the X-Salesforce-Id header."""
-    sf_id = request.headers.get("X-Salesforce-Id")
-    if not sf_id:
-        log.debug("No X-Salesforce-Id header — using global namespace")
-        return None
-    try:
-        sf_id = sanitize.salesforce_id(sf_id)
-    except ValueError:
-        log.warning("Invalid X-Salesforce-Id header format — using global namespace")
-        return None
-    from quopilot.storage.db import get_users
-    user = get_users().find_one({"salesforce_id": sf_id}, {"organization_id": 1})
-    org_id = user.get("organization_id") if user else None
-    if org_id:
-        log.debug("Resolved org_id=%s from sf_id=%s", org_id, sf_id)
-    else:
-        log.warning("Could not resolve org_id for sf_id=%s (user not found)", sf_id)
-    return org_id
+    """Return the caller's organization_id as resolved by the before_request
+    auth gate (server/__init__.py:_authenticate).
+
+    Identity comes from a verified session token - not re-read from the request
+    here, so a client can't name an org it didn't authenticate as. g.org_id may be None
+    (the valid _global namespace). getattr guards the rare path where a handler
+    runs outside the gate (e.g. a test that doesn't set g)."""
+    from flask import g
+    return getattr(g, "org_id", None)
 
 
 def _resolve_sf_user_id():
-    """Return the sanitized X-Salesforce-Id header, or None if absent/invalid.
-
-    Used to attribute error events to a specific rep for the admin dashboard.
-    Distinct from _resolve_org_id which does an extra Mongo lookup for the org.
-    """
-    sf_id = request.headers.get("X-Salesforce-Id")
-    if not sf_id:
-        return None
-    try:
-        return sanitize.salesforce_id(sf_id)
-    except ValueError:
-        return None
+    """Return the caller's Salesforce user id as resolved by the before_request
+    auth gate. Used to attribute error events / feedback to a specific rep.
+    None only when a handler runs outside the gate (see _resolve_org_id)."""
+    from flask import g
+    return getattr(g, "sf_user_id", None)
 
 
 def _check_subscription(org_id):

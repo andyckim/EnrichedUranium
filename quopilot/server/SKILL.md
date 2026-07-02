@@ -23,27 +23,40 @@ The CPQ Quote Line Editor runs in a `*.vf.force.com` Visualforce iframe — a **
 
 `_allow_private_network_access` sets that header. **Flask runs `after_request` handlers in reverse-registration order**, and `flask_cors`'s own handler writes the same header with `false` by default. So our handler must be registered **before** `CORS(app)` so it runs **last** and overwrites flask_cors's value. Reordering these two lines silently breaks the extension in the CPQ iframe. (Ref: developer.chrome.com/blog/private-network-access-preflight.)
 
-CORS itself is scoped to `/api/*`, `origins: "*"`, methods `GET/POST/OPTIONS`, allow-headers `Content-Type, Authorization, X-Salesforce-Id`.
+CORS itself is scoped to `/api/*`, a **config-driven origin allowlist** (`config.CORS_ALLOWED_ORIGINS`: anchored `*.lightning.force.com` / `*.vf.force.com` / `*.visualforce.com` regexes + the pinned `chrome-extension://<id>` — **no `"*"`**), methods `GET/POST/OPTIONS`, allow-headers `Content-Type, Authorization`. Auth is bearer tokens (not cookies), so `supports_credentials` stays `False`.
+
+## Request authentication (the before_request gate)
+
+Every `/api/*` request authenticates with a **server-verified HS256 JWT session token** in `Authorization: Bearer <token>` — never the (spoofable) `X-Salesforce-Id` header. A `before_request` gate, `_authenticate` in `__init__.py`, verifies the bearer (`salesforce/session_token.verify_session_token`) and stashes the verified identity on `g.sf_user_id` / `g.org_id`; downstream helpers read `g`, so no endpoint can be spoofed by a client naming a different user than it authenticated as.
+
+**Token-only** (this is the first prod release — no legacy clients): a request with no valid bearer gets **401**; there is no header fallback, no `DUAL_ACCEPT`, and no transitional `/api/auth/token` endpoint. The token is minted only at `/api/auth/callback` (the trust anchor — the one place with an SF-verified identity) and reissued (sliding window) at `/api/auth/refresh`.
+
+The gate skips: `OPTIONS` preflight, any non-`/api/` path, and an explicit bootstrap allowlist — `/api/auth/{login,callback,refresh}` (self-validating or pre-identity) plus the three `WEBHOOK_SECRET` routes and `/metrics` (their own gate / edge-restricted).
 
 ## Cross-cutting request helpers (`deps.py`)
 
 Every blueprint imports these instead of re-deriving them — funnel new shared request logic here.
 
-- **`_resolve_org_id()`** — THE single place mapping the `X-Salesforce-Id` header → the caller's `organization_id` (sanitize the header, then a Mongo `users` lookup). Returns `None` when the header is absent/invalid/unknown → the `_global` cache namespace. Pass the result into **every** downstream cache and Salesforce call.
-- **`_resolve_sf_user_id()`** — the sanitized `X-Salesforce-Id` itself (no Mongo lookup), used to attribute error events / feedback to a rep. Distinct from `_resolve_org_id` (which costs an extra Mongo round-trip for the org).
+- **`_resolve_org_id()`** — returns `g.org_id`, the `organization_id` from the verified session token (set by the auth gate). May be `None` (the valid `_global` namespace). Pass the result into **every** downstream cache and Salesforce call. (No Mongo lookup anymore — the org travels in the token's `org` claim.)
+- **`_resolve_sf_user_id()`** — returns `g.sf_user_id`, the verified SF user id from the token, used to attribute error events / feedback / escalations to a rep.
 - **`_check_subscription(org_id)`** — the subscription gate. Returns a `(response, 403)` early-out tuple (`subscription_inactive`) when the org's subscription isn't active, else `None`. Used by the explain endpoints.
 - **Warmup**: `_ensure_org_warmup(org_id)` spawns a background `_do_warmup_sync` (validation rules + field metadata for any cold `SYNC_OBJECT_TYPES`) the first time an org is seen with a cold cache. Deduped per-org via `_warmup_in_progress` (a `set` guarded by `_warmup_lock`) so a burst of concurrent `/api/auth/me` hits doesn't fan out into N parallel Tooling-API floods. The precheck uses the L1 cache and short-circuits when everything's warm. **The lock/set live in `deps.py` (not a blueprint) precisely because both `auth/callback` and `auth/me` trigger warmup and must share the same lock.** Note: it only re-syncs object types whose **validation-rule** cache is empty — adding a *new* cache facet (e.g. `field_types`) without that gate means already-warm orgs won't pick it up until a manual `/api/sync-validation-rules`.
 
-## Auth models (four, by endpoint class)
+## Auth models (by endpoint class)
+
+The session-token gate (above) is the baseline for every `/api/*` route that isn't allowlisted; these are the *additional* per-class checks layered on top of it.
 
 | Model | How | Used by |
 |---|---|---|
-| **Org + subscription** | `X-Salesforce-Id` → `_resolve_org_id` → `_check_subscription` | explain endpoints |
-| **Shared secret** | `Authorization: Bearer <WEBHOOK_SECRET>` | `/api/webhook/rule-change`, `/api/admin/activate-org`, `/api/admin/cache-clear` |
-| **Admin flag** | `_require_admin(sf_id)` → Mongo user `is_admin: true` (+ has org). `sf_id` from `X-Salesforce-Id` header **or** `?sf_id=` query | `/api/admin/*` dashboard data, `/admin/dashboard` |
-| **Public / none** | — | sync endpoints, `/api/escalations`, `/metrics`, OAuth routes |
+| **Session token** (baseline) | `Authorization: Bearer <JWT>` → gate → `g.sf_user_id`/`g.org_id` | every `/api/*` except the bootstrap allowlist |
+| **+ Subscription** | `_resolve_org_id` (= `g.org_id`) → `_check_subscription` | explain endpoints |
+| **+ Admin flag** | `_require_admin(_resolve_sf_user_id())` → Mongo user `is_admin: true` (+ has org) | `/api/admin/*` dashboard data |
+| **Shared secret** (bypasses the gate — allowlisted) | `Authorization: Bearer <WEBHOOK_SECRET>` | `/api/webhook/rule-change`, `/api/admin/activate-org`, `/api/admin/cache-clear` |
+| **Pre-identity** (allowlisted) | — (OAuth code / self-validating token) | `/api/auth/{login,callback,refresh}`, `/metrics` |
 
-`_admin_guard._require_admin` returns `(user, None)` on success or `(None, (response, status))` on failure (401 unauthenticated / 403 admin_only / 400 no_org) — same early-out shape as `_check_subscription`. Admin is a manual `is_admin` flag on the user doc today; deriving it from the SF "System Administrator" profile at OAuth time is the planned upgrade.
+`_admin_guard._require_admin` returns `(user, None)` on success or `(None, (response, status))` on failure (401 unauthenticated / 403 admin_only / 400 no_org) — same early-out shape as `_check_subscription`. It now takes the gate-verified `g.sf_user_id` (not a client-supplied `?sf_id`). Admin is a manual `is_admin` flag on the user doc today; deriving it from the SF "System Administrator" profile at OAuth time is the planned upgrade.
+
+**Admin dashboard auth is DEFERRED.** The `/api/admin/*` data endpoints are correctly secured (gate + `is_admin`), but the server-rendered `/admin/dashboard` page (not under `/api/`, so not gated) still drives them with the legacy `X-Salesforce-Id` header — which no longer authenticates — so the dashboard is **non-functional** until a first-party admin-login follow-up. Until then it is **internal-only and must be network/edge-restricted** (see `docs/deploy.md`).
 
 ## Blueprints
 
@@ -54,16 +67,17 @@ Every blueprint imports these instead of re-deriving them — funnel new shared 
 `/sync-validation-rules` (also refreshes field_metadata + field_types; optional `?objectType=`), `/sync-product-rules`, `/sync-pricing-rules`. **Public by design** (no subscription gate): an admin force-resyncs from curl/CLI, and lazy warmup covers the common case. Product/pricing are feature-flagged (404). Each resolves org and delegates to the matching `sync_*` function.
 
 ### `feedback.py` — `/api`
-- `/report-error` → `jira.create_jira_ticket` (escalate an unfixable error).
+- `/report-error` → `jira.create_jira_ticket` (escalate an unfixable error). The escalation is attributed to the **verified** `_resolve_sf_user_id()` (`g.sf_user_id`), never a client-supplied body `salesforce_id` — otherwise an authenticated caller could poison another user's escalations list (which is read by `salesforce_id`).
 - `/save-completed` → `validation.report_save_completed` (the **false-positive** detector: correlates a clean save against the last health-check prediction; see the rules skill). Returns `{logged: bool, ...}`.
 - `/feedback` → `storage/feedback.record_feedback` (thumbs on a branch). Validates `verdict ∈ VALID_VERDICTS`, `source ∈ VALID_SOURCES`, `branch_index` is `int`. **Branch identity is `(rule, branch_index)`** — same contract as error_events; never key on description. Returns `{recorded: False, reason: "no_org"}` with **200** (not an error) when no org resolves, to keep the extension UI silent on a secondary action.
-- `/escalations` (GET) → `jira.get_user_escalations` by `?salesforce_id=`.
+- `/escalations` (GET) → `jira.get_user_escalations` for the verified `g.sf_user_id` only. The old `?salesforce_id=` query param is inert (IDOR closed cryptographically — you can't mint a token for another user).
 
 ### `auth.py` — `/api/auth`
 OAuth 2.0 PKCE end-user login; delegates to `salesforce/oauth.py`.
 - `/login` → `create_authorize_url(env=…)` and redirect. `?env=production` (default) or `?env=sandbox`. **The env choice round-trips through OAuth `state`** so the callback exchanges against the *same* Salesforce endpoint that issued the code (a sandbox refresh token can only be exchanged at test.salesforce.com — wrong endpoint → silent `invalid_grant`). Invalid env → 400.
 - `/callback` → `exchange_code` → `upsert_user` (which calls `ensure_trial`), then `_ensure_org_warmup`, then returns an HTML page that `postMessage`s `{type:"sfx-login", user:{…}}` to `window.opener` and closes the popup. No JSON — this renders in the OAuth popup window.
-- `/me` (GET) → user profile from Mongo by `X-Salesforce-Id` (+ `subscription_info`), and also triggers `_ensure_org_warmup` (covers reload/restart when the org is warm in Mongo but cold in cache). 401 if no header, 404 if user unknown.
+- `/me` (GET) → user profile from Mongo by the gate-verified `g.sf_user_id` (+ `subscription_info`), and also triggers `_ensure_org_warmup` (covers reload/restart when the org is warm in Mongo but cold in cache). The gate 401s an unauthenticated caller before the handler runs; 404 if the user is unknown.
+- `/refresh` (POST) → reissues a fresh session token to a caller presenting a still-valid one (sliding-window renewal). Self-validates the bearer, so it's allowlisted from the gate; an expired/absent/tampered token → 401 (a full re-login is then the extension's job).
 
 Both `/callback` and `/me` call warmup so a freshly authenticated (or reloaded) org doesn't pay the cold-cache penalty on its first `/api/explain`.
 
@@ -74,7 +88,7 @@ Both `/callback` and `/me` call warmup so a freshly authenticated (or reloaded) 
 Two operational actions (WEBHOOK_SECRET bearer): `/activate-org` (sales-led `subscription.activate_org`), `/cache-clear` (flush the in-process `_eval_cache` + `_prior_cache` from `rules/validation.py`; diagnostic — does **not** touch Redis/Mongo facets). Six dashboard-data endpoints (admin-flag auth) reading `storage/events` + `storage/disagreements` aggregations: `/disagreements`, `/top-rules`, `/top-users`, `/rule-timeseries`, `/top-branches`, `/branch-timeseries`. All take `?days=` (default 30) and the timeseries/branch ones take `?rule=`/`?branch=`. **Aggregations group strictly by integer `branch_index`**, never description.
 
 ### `admin_dashboard.py` — `/admin/dashboard`
-A server-rendered HTML dashboard (Chart.js via CDN). **Single-string template, no Jinja, no static folder** — ships self-contained. Auth-gates via `?sf_id=`; the page placeholders (`__SF_ID__`, `__ORG_ID__`, `__DISPLAY_NAME__`) are string-replaced, and the embedded JS re-uses `sf_id` as the `X-Salesforce-Id` header when calling the `/api/admin/*` JSON endpoints, so **every fetch independently re-validates admin** (the HTML gate alone isn't trusted).
+A server-rendered HTML dashboard (Chart.js via CDN). **Single-string template, no Jinja, no static folder** — ships self-contained. **Auth DEFERRED / not functional under token-only:** the page still gates via `?sf_id=` and its embedded JS still sends `X-Salesforce-Id` when calling the `/api/admin/*` JSON endpoints, but those endpoints now require a session token, so those fetches 401. Left in place as the starting point for a first-party admin-login follow-up; until then the route is **internal-only and must be network/edge-restricted** (see `docs/deploy.md`). Don't invest in the header path.
 
 ### `system.py` — (no prefix)
 `/metrics`: Prometheus scrape (`prometheus_client.generate_latest`). Counters/histograms are defined in `quopilot/metrics.py` and incremented in the rules/sync code, not here.
@@ -83,31 +97,32 @@ A server-rendered HTML dashboard (Chart.js via CDN). **Single-string template, n
 
 | Method | Route | Blueprint | Auth | Delegates to |
 |---|---|---|---|---|
-| POST | `/api/explain` | explain | org+sub | `validation.process_payload` |
-| POST | `/api/quote-health` | explain | org+sub, flag→404 | `validation.process_health_payload` |
-| POST | `/api/explain-product-error` | explain | org+sub, flag→404 | `product.process_product_error` |
-| POST | `/api/explain-pricing` | explain | org+sub, flag→404 | `pricing.process_pricing_payload` |
-| POST | `/api/sync-validation-rules` | sync | public | `validation.sync_validation_rules` + `sync_field_metadata` |
-| POST | `/api/sync-product-rules` | sync | public, flag→404 | `product.sync_product_rules` |
-| POST | `/api/sync-pricing-rules` | sync | public, flag→404 | `pricing.sync_pricing_rules` |
-| POST | `/api/report-error` | feedback | public | `jira.create_jira_ticket` |
-| POST | `/api/save-completed` | feedback | public | `validation.report_save_completed` |
-| POST | `/api/feedback` | feedback | org (soft) | `storage/feedback.record_feedback` |
-| GET | `/api/escalations` | feedback | public | `jira.get_user_escalations` |
-| GET | `/api/auth/login` | auth | public | `oauth.create_authorize_url` |
-| GET | `/api/auth/callback` | auth | OAuth code | `oauth.exchange_code` + `upsert_user` |
-| GET | `/api/auth/me` | auth | X-Salesforce-Id | Mongo `users` |
+| POST | `/api/explain` | explain | token+sub | `validation.process_payload` |
+| POST | `/api/quote-health` | explain | token+sub, flag→404 | `validation.process_health_payload` |
+| POST | `/api/explain-product-error` | explain | token+sub, flag→404 | `product.process_product_error` |
+| POST | `/api/explain-pricing` | explain | token+sub, flag→404 | `pricing.process_pricing_payload` |
+| POST | `/api/sync-validation-rules` | sync | token | `validation.sync_validation_rules` + `sync_field_metadata` |
+| POST | `/api/sync-product-rules` | sync | token, flag→404 | `product.sync_product_rules` |
+| POST | `/api/sync-pricing-rules` | sync | token, flag→404 | `pricing.sync_pricing_rules` |
+| POST | `/api/report-error` | feedback | token | `jira.create_jira_ticket` |
+| POST | `/api/save-completed` | feedback | token | `validation.report_save_completed` |
+| POST | `/api/feedback` | feedback | token (soft org) | `storage/feedback.record_feedback` |
+| GET | `/api/escalations` | feedback | token | `jira.get_user_escalations` |
+| GET | `/api/auth/login` | auth | none (allowlist) | `oauth.create_authorize_url` |
+| GET | `/api/auth/callback` | auth | OAuth code (allowlist) | `oauth.exchange_code` + `upsert_user` |
+| POST | `/api/auth/refresh` | auth | self-validating (allowlist) | `mint_session_token` |
+| GET | `/api/auth/me` | auth | token | Mongo `users` |
 | POST | `/api/webhook/rule-change` | webhooks | WEBHOOK_SECRET | `sync_*` (background) |
 | POST | `/api/admin/activate-org` | admin | WEBHOOK_SECRET | `subscription.activate_org` |
 | POST | `/api/admin/cache-clear` | admin | WEBHOOK_SECRET | clears `_eval_cache`/`_prior_cache` |
-| GET | `/api/admin/disagreements` | admin | is_admin | `storage/db.get_disagreements` |
-| GET | `/api/admin/top-rules` | admin | is_admin | `storage/events.top_rules` |
-| GET | `/api/admin/top-users` | admin | is_admin | `storage/events.top_users` |
-| GET | `/api/admin/rule-timeseries` | admin | is_admin | `storage/events.rule_timeseries` |
-| GET | `/api/admin/top-branches` | admin | is_admin | `storage/events.top_branches` |
-| GET | `/api/admin/branch-timeseries` | admin | is_admin | `storage/events.branch_timeseries` |
-| GET | `/admin/dashboard` | admin_dashboard | is_admin (`?sf_id=`) | server-rendered HTML |
-| GET | `/metrics` | system | public | `prometheus_client` |
+| GET | `/api/admin/disagreements` | admin | token+is_admin | `storage/db.get_disagreements` |
+| GET | `/api/admin/top-rules` | admin | token+is_admin | `storage/events.top_rules` |
+| GET | `/api/admin/top-users` | admin | token+is_admin | `storage/events.top_users` |
+| GET | `/api/admin/rule-timeseries` | admin | token+is_admin | `storage/events.rule_timeseries` |
+| GET | `/api/admin/top-branches` | admin | token+is_admin | `storage/events.top_branches` |
+| GET | `/api/admin/branch-timeseries` | admin | token+is_admin | `storage/events.branch_timeseries` |
+| GET | `/admin/dashboard` | admin_dashboard | DEFERRED (internal-only) | server-rendered HTML |
+| GET | `/metrics` | system | none (edge-restricted) | `prometheus_client` |
 
 ## Conventions & gotchas
 
@@ -117,7 +132,7 @@ A server-rendered HTML dashboard (Chart.js via CDN). **Single-string template, n
 - **`org_id=None` is valid**, not an error — it's `_global`. Don't special-case it as a failure; pass it through. `/api/feedback` is the exception that *needs* an org and degrades to a silent 200.
 - **Blueprints delegate; they don't compute.** Pricing/validation/jira/feedback logic lives in their modules. Keep error events and feedback writes fire-and-forget on the callee side (the handler returns without blocking on them).
 - **OAuth endpoint pinning is a real invariant.** The login URL is captured at `create_authorize_url` (in `_pending_verifiers[state]`), reused for the token exchange, and persisted on the org's credentials doc so later refresh-token exchanges hit the same endpoint. Don't "simplify" by hardcoding `login.salesforce.com` — sandbox orgs will break.
-- **The admin dashboard's HTML gate is not the security boundary** — the JSON endpoints it calls each re-check `is_admin`. Keep it that way; don't move auth-only-once into the HTML.
+- **The admin dashboard auth is deferred and the page is non-functional under token-only** — the `/api/admin/*` JSON endpoints are the security boundary (token gate + `is_admin`), and the `/admin/dashboard` page's legacy header-based fetches no longer authenticate against them. Keep the endpoints gated; the dashboard's first-party login is a follow-up, and the route must be network-restricted meanwhile.
 - **Don't reorder the PNA handler vs `CORS(app)`** (see above).
 - **`__main__.py` does the `ensure_*_indexes()` calls and `start_watcher()` is commented out** — the server package itself doesn't manage process lifecycle or the watcher.
 
@@ -125,7 +140,10 @@ A server-rendered HTML dashboard (Chart.js via CDN). **Single-string template, n
 
 - `tests/test_oauth_login_env.py` — the sandbox/prod login-URL round-trip and state pinning.
 - `tests/test_feature_flags.py` — the 404-when-disabled gating.
-- No Flask test client harness for the full request path today; auth/org-resolution and most handlers are exercised manually against a running server + the DepletedUranium extension. Response-shape changes usually need a matching renderer change in `../DepletedUranium/src/content/overlay-renderer.js` — grep both repos.
+- `tests/test_request_auth.py` — the before_request gate (Flask test client): no token / expired / tampered → 401, valid bearer reaches the handler with the token identity, a legacy `X-Salesforce-Id` header alone → 401, OPTIONS + allowlist bypass.
+- `tests/test_oauth_callback_token.py` — the callback mints a verifiable session token (pinned target origin) and `/api/auth/refresh` reissues / 401s.
+- `tests/test_escalations_authz.py` — the `/api/escalations` IDOR regression (token identity wins over `?salesforce_id`).
+- Most other handlers are still exercised manually against a running server + the DepletedUranium extension. Response-shape changes usually need a matching renderer change in `../DepletedUranium/src/content/overlay-renderer.js` — grep both repos.
 
 ## See also
 
