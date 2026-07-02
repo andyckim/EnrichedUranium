@@ -8,11 +8,13 @@ valid for ~2 hours; we refresh 5 minutes early to avoid mid-request expiry.
 import logging
 import sys
 import time
+from datetime import datetime, timezone
 
 import jwt
 import requests
 
 from quopilot import config
+from quopilot.storage.db import get_org_credentials
 
 log = logging.getLogger("quopilot.salesforce.auth")
 
@@ -147,6 +149,7 @@ def get_org_auth(org_id):
         creds["refresh_token"],
         creds["instance_url"],
         login_url=creds.get("login_url"),
+        org_id=org_id,
     )
 
     _org_tokens[org_id] = {
@@ -159,7 +162,7 @@ def get_org_auth(org_id):
     return access_token, instance_url
 
 
-def _exchange_refresh_token(refresh_token, instance_url, login_url=None):
+def _exchange_refresh_token(refresh_token, instance_url, login_url=None, org_id=None):
     """Exchange a refresh token for a fresh access token.
 
     login_url is the Salesforce endpoint that originally issued the refresh
@@ -167,6 +170,9 @@ def _exchange_refresh_token(refresh_token, instance_url, login_url=None):
     sandbox-issued token can ONLY be exchanged against test.salesforce.com,
     and vice versa. Falls back to config.SF_LOGIN_URL for legacy org docs
     stored before this field was tracked.
+
+    On success, stamps `last_used_at` on the org's credentials doc (best-effort;
+    see _record_credential_use) to drive the inactivity-based retention TTL.
     """
     login_url = login_url or config.SF_LOGIN_URL
     token_url = f"{login_url}/services/oauth2/token"
@@ -188,4 +194,23 @@ def _exchange_refresh_token(refresh_token, instance_url, login_url=None):
             f"Refresh token exchange failed ({resp.status_code}): {resp.text}"
         )
     data = resp.json()
+    if org_id:
+        _record_credential_use(org_id)
     return data["access_token"], data.get("instance_url", instance_url)
+
+
+def _record_credential_use(org_id):
+    """Best-effort stamp of last activity on an org's stored credentials.
+
+    Written on every successful refresh-token exchange so the (deferred)
+    inactivity TTL on org_credentials measures *last use*, not last auth.
+    Best-effort BY DESIGN: a Mongo failure here must NEVER fail the live token
+    exchange the caller depends on — we log at WARNING and move on.
+    """
+    try:
+        get_org_credentials().update_one(
+            {"org_id": org_id},
+            {"$set": {"last_used_at": datetime.now(timezone.utc)}},
+        )
+    except Exception as e:  # noqa: BLE001 - never let a Mongo blip fail auth
+        log.warning("Failed to stamp last_used_at for org=%s: %s", org_id, e)

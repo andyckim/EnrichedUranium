@@ -14,6 +14,21 @@ from quopilot.storage.db import get_escalations
 log = logging.getLogger("quopilot.jira")
 
 
+def ensure_escalation_indexes():
+    """Create indexes for the escalations collection. Idempotent — Mongo's
+    create_index is a no-op if the index already exists with matching spec.
+
+    TTL on `created_at` bounds retention (config.ESCALATION_RETENTION_SECONDS,
+    180 days by default). The Mongo row is only a pointer to the Jira ticket,
+    which persists at Atlassian regardless, so expiring it just trims the
+    extension's "my escalations" list. The composite index backs the read path
+    (get_user_escalations filters on salesforce_id, sorts created_at desc)."""
+    coll = get_escalations()
+    coll.create_index("created_at", expireAfterSeconds=config.ESCALATION_RETENTION_SECONDS)
+    coll.create_index([("salesforce_id", 1), ("created_at", -1)])
+    log.debug("Ensured escalations indexes (TTL %ds)", config.ESCALATION_RETENTION_SECONDS)
+
+
 def _build_description(record_id, rule, all_fields, error_message=None):
     """Build an Atlassian Document Format description."""
     table_rows = []
