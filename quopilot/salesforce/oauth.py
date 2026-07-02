@@ -266,6 +266,20 @@ def upsert_user(identity):
     return user
 
 
+def ensure_users_indexes():
+    """Create indexes for the users collection. Idempotent — Mongo's
+    create_index is a no-op if the index already exists with matching spec.
+
+    The unique index on `salesforce_id` backs the upsert_user lookup. The TTL on
+    `last_login` bounds PII retention by inactivity (config.USER_RETENTION_SECONDS,
+    24 months by default); a purged inactive user is transparently re-created by
+    the next upsert_user on their next login."""
+    users = get_users()
+    users.create_index("salesforce_id", unique=True)
+    users.create_index("last_login", expireAfterSeconds=config.USER_RETENTION_SECONDS)
+    log.debug("Ensured users indexes (TTL %ds)", config.USER_RETENTION_SECONDS)
+
+
 def _store_org_credentials(org_id, refresh_token, instance_url, login_url=None):
     """Upsert per-org OAuth credentials (one refresh token per Salesforce org).
 
@@ -281,6 +295,11 @@ def _store_org_credentials(org_id, refresh_token, instance_url, login_url=None):
         "refresh_token": token_crypto.encrypt_token(refresh_token),
         "instance_url": instance_url,
         "updated_at": now,
+        # Backfill last_used_at = updated_at so every stored row has a value for
+        # the (deferred) inactivity TTL. Re-auth counts as activity, so setting
+        # it on store is correct; subsequent refresh-token exchanges advance it
+        # (salesforce/auth.py:_exchange_refresh_token).
+        "last_used_at": now,
     }
     if login_url:
         update["login_url"] = login_url
@@ -307,4 +326,12 @@ def load_org_credentials(org_id):
 def ensure_org_credentials_indexes():
     """Create indexes for org credentials collection."""
     get_org_credentials().create_index("org_id", unique=True)
+    # DEFERRED (retention step 2, intentional — not an oversight): a TTL index on
+    # `last_used_at` (config.ORG_CREDENTIALS_RETENTION_SECONDS, 180 days of
+    # inactivity) is NOT added here yet. These rows hold LIVE encrypted refresh
+    # tokens; enabling the TTL before we've confirmed `last_used_at` is being
+    # written on every refresh-token exchange in production would purge the
+    # tokens of actively-used orgs and silently break their API access. Step 1
+    # (this PR) lands the `last_used_at` write + store-time backfill; add the TTL
+    # index only after prod telemetry confirms last_used_at coverage.
     log.debug("Ensured org_credentials indexes")

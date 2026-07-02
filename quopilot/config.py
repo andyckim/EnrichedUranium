@@ -51,6 +51,27 @@ JIRA_ISSUE_TYPE = _optional("JIRA_ISSUE_TYPE", "Bug")
 MONGO_URI = _optional("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB_NAME = _optional("MONGO_DB_NAME", "quopilot")
 
+# ── Data retention (Mongo TTL windows, seconds) ──
+# Retention limits for the three previously-unbounded collections. Each is a
+# Mongo TTL `expireAfterSeconds` value, config-driven so the defaults are
+# testable and tunable per deploy. See docs/deploy.md.
+#   - escalations: TTL on `created_at` (the Mongo row is a pointer to the Jira
+#     ticket, which persists at Atlassian regardless).
+#   - users: inactivity TTL on `last_login`; a purged inactive user is
+#     transparently re-created by the next login.
+#   - org_credentials: inactivity TTL on `last_used_at`. The window exists here
+#     now, but the TTL INDEX is deliberately deferred to a follow-up (these rows
+#     hold live refresh tokens; see ensure_org_credentials_indexes).
+ESCALATION_RETENTION_SECONDS = int(
+    _optional("ESCALATION_RETENTION_SECONDS", str(180 * 24 * 60 * 60))  # 180 days
+)
+USER_RETENTION_SECONDS = int(
+    _optional("USER_RETENTION_SECONDS", str(730 * 24 * 60 * 60))  # 24 months inactivity
+)
+ORG_CREDENTIALS_RETENTION_SECONDS = int(
+    _optional("ORG_CREDENTIALS_RETENTION_SECONDS", str(180 * 24 * 60 * 60))  # 180 days inactivity
+)
+
 # ── Cache ──
 CACHE_BACKEND = _optional("CACHE_BACKEND", "memory")
 CACHE_TTL = _optional("CACHE_TTL", "3600")

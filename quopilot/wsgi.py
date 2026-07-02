@@ -45,7 +45,11 @@ _materialize_private_key()
 
 # Index setup runs AFTER key materialization in case any index work needs
 # Salesforce auth (it doesn't today, but defensive ordering is free).
-from quopilot.salesforce.oauth import ensure_org_credentials_indexes  # noqa: E402
+from quopilot.jira import ensure_escalation_indexes  # noqa: E402
+from quopilot.salesforce.oauth import (  # noqa: E402
+    ensure_org_credentials_indexes,
+    ensure_users_indexes,
+)
 from quopilot.server import create_app  # noqa: E402
 from quopilot.storage.cache import (  # noqa: E402
     ensure_llm_explanation_indexes,
@@ -69,6 +73,8 @@ ensure_product_indexes()
 ensure_validation_indexes()
 ensure_pricing_indexes()
 ensure_org_credentials_indexes()
+ensure_escalation_indexes()
+ensure_users_indexes()
 ensure_error_event_indexes()
 ensure_llm_explanation_indexes()
 ensure_explanation_feedback_indexes()

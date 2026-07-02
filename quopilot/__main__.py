@@ -14,7 +14,11 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-from quopilot.salesforce.oauth import ensure_org_credentials_indexes
+from quopilot.jira import ensure_escalation_indexes
+from quopilot.salesforce.oauth import (
+    ensure_org_credentials_indexes,
+    ensure_users_indexes,
+)
 from quopilot.server import create_app
 from quopilot.storage.cache import (
     ensure_llm_explanation_indexes,
@@ -32,6 +36,8 @@ ensure_product_indexes()
 ensure_validation_indexes()
 ensure_pricing_indexes()
 ensure_org_credentials_indexes()
+ensure_escalation_indexes()
+ensure_users_indexes()
 ensure_error_event_indexes()
 ensure_llm_explanation_indexes()
 ensure_explanation_feedback_indexes()
