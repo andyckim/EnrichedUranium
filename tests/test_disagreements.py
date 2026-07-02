@@ -144,8 +144,13 @@ class ReportSaveCompletedTests(unittest.TestCase):
         self.assertIsNone(second)
 
 
-class RecordRedactionTests(unittest.TestCase):
-    """Privacy guardrail: don't log underscore metadata or absurdly long strings."""
+class RecordRedactionOffModeTests(unittest.TestCase):
+    """DISAGREEMENT_FIELD_REDACTION="off": legacy truncate-only, no masking."""
+
+    def setUp(self):
+        p = patch('quopilot.config.DISAGREEMENT_FIELD_REDACTION', 'off')
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_strips_underscore_prefixed_keys(self):
         out = _redact_record({
@@ -164,18 +169,93 @@ class RecordRedactionTests(unittest.TestCase):
         self.assertEqual(out, {'Name': 'Q-001'})
 
     def test_truncates_long_strings(self):
-        long_str = 'x' * 500
-        out = _redact_record({'Notes': long_str})
+        out = _redact_record({'Notes': 'x' * 500})
         self.assertTrue(out['Notes'].endswith('…'))
         self.assertEqual(len(out['Notes']), 201)  # 200 + ellipsis
 
-    def test_short_strings_unchanged(self):
-        out = _redact_record({'Name': 'short'})
-        self.assertEqual(out['Name'], 'short')
+    def test_values_kept_unmasked(self):
+        out = _redact_record({'IsActive': True, 'Discount': 0.15, 'Count': None,
+                              'Name': 'short'})
+        self.assertEqual(out, {'IsActive': True, 'Discount': 0.15, 'Count': None,
+                               'Name': 'short'})
 
-    def test_non_string_values_unchanged(self):
-        out = _redact_record({'IsActive': True, 'Discount': 0.15, 'Count': None})
-        self.assertEqual(out, {'IsActive': True, 'Discount': 0.15, 'Count': None})
+
+class RecordRedactionRuleFieldsModeTests(unittest.TestCase):
+    """DISAGREEMENT_FIELD_REDACTION="rule-fields": keep allowlisted values,
+    mask the rest to name+shape; metadata still stripped, kept strings truncated."""
+
+    def setUp(self):
+        p = patch('quopilot.config.DISAGREEMENT_FIELD_REDACTION', 'rule-fields')
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_allowlisted_fields_keep_values(self):
+        out = _redact_record(
+            {'SBQQ__CustomerDiscount__c': 45, 'SBQQ__BillingCity__c': 'San Diego'},
+            allowlist_fields={'SBQQ__CustomerDiscount__c'},
+        )
+        self.assertEqual(out['SBQQ__CustomerDiscount__c'], 45)
+
+    def test_non_allowlisted_fields_become_shape_tokens(self):
+        out = _redact_record(
+            {'SBQQ__CustomerDiscount__c': 45, 'SBQQ__BillingCity__c': 'San Diego'},
+            allowlist_fields={'SBQQ__CustomerDiscount__c'},
+        )
+        self.assertEqual(out['SBQQ__BillingCity__c'], '<redacted:type=str,len=9>')
+
+    def test_keys_retained_for_masked_fields(self):
+        out = _redact_record(
+            {'SBQQ__CustomerDiscount__c': 45, 'SBQQ__BillingCity__c': 'San Diego'},
+            allowlist_fields={'SBQQ__CustomerDiscount__c'},
+        )
+        self.assertEqual(set(out.keys()),
+                         {'SBQQ__CustomerDiscount__c', 'SBQQ__BillingCity__c'})
+
+    def test_metadata_and_attributes_still_dropped(self):
+        out = _redact_record(
+            {
+                'SBQQ__CustomerDiscount__c': 45,
+                '_prior': {'SBQQ__Primary__c': True},
+                '_field_types': {'a': 'string'},
+                'attributes': {'type': 'SBQQ__Quote__c'},
+            },
+            allowlist_fields={'SBQQ__CustomerDiscount__c'},
+        )
+        self.assertEqual(out, {'SBQQ__CustomerDiscount__c': 45})
+
+    def test_allowlisted_long_string_still_truncated(self):
+        out = _redact_record(
+            {'Notes': 'x' * 500},
+            allowlist_fields={'Notes'},
+        )
+        self.assertTrue(out['Notes'].endswith('…'))
+        self.assertEqual(len(out['Notes']), 201)
+
+    def test_no_allowlist_masks_everything(self):
+        # rule-fields default with no caller-supplied allowlist → redact-on.
+        out = _redact_record({'SBQQ__BillingCity__c': 'San Diego', 'Discount': 45})
+        self.assertEqual(out['SBQQ__BillingCity__c'], '<redacted:type=str,len=9>')
+        self.assertEqual(out['Discount'], '<redacted:type=int>')
+
+
+class RecordRedactionStaticAllowlistModeTests(unittest.TestCase):
+    """DISAGREEMENT_FIELD_REDACTION set to a comma-separated static API-name list."""
+
+    def setUp(self):
+        p = patch('quopilot.config.DISAGREEMENT_FIELD_REDACTION',
+                  'SBQQ__CustomerDiscount__c, SBQQ__Status__c')
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_static_listed_fields_kept_others_masked(self):
+        out = _redact_record({
+            'SBQQ__CustomerDiscount__c': 45,
+            'SBQQ__Status__c': 'Draft',
+            'SBQQ__BillingCity__c': 'San Diego',
+        })
+        self.assertEqual(out['SBQQ__CustomerDiscount__c'], 45)
+        self.assertEqual(out['SBQQ__Status__c'], 'Draft')
+        self.assertEqual(out['SBQQ__BillingCity__c'], '<redacted:type=str,len=9>')
 
 
 class ErrorSummaryTests(unittest.TestCase):
@@ -224,6 +304,41 @@ class RecordDisagreementValidationTests(unittest.TestCase):
         self.assertEqual(doc['org_id'], 'org1')
         self.assertEqual(doc['rule_names'], ['RuleA'])
         self.assertEqual(doc['sf_error_messages'], ['some error'])
+
+
+class RecordDisagreementCallSiteRedactionTests(unittest.TestCase):
+    """record_disagreement threads allowlist_fields into the redactor so the
+    persisted doc's record_state masks non-allowlisted fields."""
+
+    def test_allowlist_fields_masks_non_allowlisted_in_persisted_doc(self):
+        with patch('quopilot.config.DISAGREEMENT_FIELD_REDACTION', 'rule-fields'), \
+                patch('quopilot.storage.disagreements._writer.submit') as mock:
+            record_disagreement(
+                kind='false_negative', org_id='org1',
+                object_type='SBQQ__Quote__c', record_id='a0q123',
+                rule_names=['RuleA'],
+                record_state={
+                    'SBQQ__CustomerDiscount__c': 45,
+                    'SBQQ__BillingCity__c': 'San Diego',
+                    '_prior': {'x': 1},
+                },
+                allowlist_fields={'SBQQ__CustomerDiscount__c'},
+            )
+        mock.assert_called_once()
+        doc = mock.call_args.args[1]  # (_write_disagreement, doc)
+        state = doc['record_state']
+        self.assertEqual(state['SBQQ__CustomerDiscount__c'], 45)
+        self.assertEqual(state['SBQQ__BillingCity__c'], '<redacted:type=str,len=9>')
+        self.assertNotIn('_prior', state)
+
+
+class ConfigKnobTests(unittest.TestCase):
+    """The docstring-promised knob now actually exists with the right default."""
+
+    def test_redaction_knob_exists_and_defaults_to_rule_fields(self):
+        from quopilot import config
+        self.assertTrue(hasattr(config, 'DISAGREEMENT_FIELD_REDACTION'))
+        self.assertEqual(config.DISAGREEMENT_FIELD_REDACTION, 'rule-fields')
 
 
 if __name__ == '__main__':
