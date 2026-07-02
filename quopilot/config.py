@@ -111,6 +111,20 @@ SYNC_OBJECT_TYPES = [t.strip() for t in _raw_object_types.split(",") if t.strip(
 # ── Anthropic (LLM fallback for formula explanations) ──
 ANTHROPIC_API_KEY = _optional("ANTHROPIC_API_KEY")
 
+# ── Disagreement record redaction (privacy) ──
+# Controls how storage/disagreements.py minimizes the persisted record_state.
+# Three modes:
+#   "rule-fields" (default, redact-on): dynamic allowlist — keep only the values
+#       of the fields the involved rule(s) reference (supplied by the caller);
+#       every other field is retained by name but its value collapses to a shape
+#       token. Privacy-by-default: SF errors fire on the user's UNSAVED page
+#       edits, so the rule-referenced values are the diagnostic signal and are
+#       irrecoverable from the saved SF record — keep them; the unrelated
+#       scraped fields (customer/billing/shipping) are the sensitive bulk — mask.
+#   "<comma,separated,API,names>": static allowlist — keep exactly those values.
+#   "off": legacy truncate-only (no masking), for local debugging.
+DISAGREEMENT_FIELD_REDACTION = _optional("DISAGREEMENT_FIELD_REDACTION", "rule-fields")
+
 # ── Feature flags ──
 # Default `true` keeps dev / CI behavior unchanged. Production .env should set
 # the surfaces that aren't ready for customers to `false`; gated endpoints

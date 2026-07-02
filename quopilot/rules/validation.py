@@ -500,7 +500,13 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
     Also persists a `false_negative` row to the disagreements collection so
     the bug can be triaged later without re-grepping the server log.
     """
-    from quopilot.rules.formula import _to_num, flatten_or, parse_formula
+    from quopilot.rules.formula import (
+        _to_num,
+        extract_fields,
+        extract_prior_value_fields,
+        flatten_or,
+        parse_formula,
+    )
     from quopilot.rules.formula import evaluate as _eval
     log.warning("DIAGNOSTIC: SF reported error but evaluator found no triggered rules.")
     log.warning("  payload errorMessages (what extension scraped from SF):")
@@ -558,6 +564,22 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
         dedup_key = f"FN:{org_id or '_global'}:{object_type}:{record_id}:" \
                     f"{_record_fingerprint(record)}:{hash(first_msg)}"
 
+    # Referenced-field union of the candidate rules — the values the FN
+    # diagnostic actually reads (esp. the discount). Everything else in the
+    # record is unrelated scraped customer data and gets masked to name+shape
+    # in disagreements._redact_record ("rule-fields" mode).
+    allowlist_fields = set()
+    for rule in rules:
+        formula = rule.get('formula')
+        if not formula:
+            continue
+        try:
+            node = parse_formula(formula)
+        except Exception:
+            continue
+        allowlist_fields |= extract_fields(node)
+        allowlist_fields |= extract_prior_value_fields(node)
+
     record_disagreement(
         kind='false_negative',
         org_id=org_id,
@@ -570,6 +592,7 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
         salesforce_user_id=salesforce_user_id,
         dedup_key=dedup_key,
         branch_eval_trace=trace,
+        allowlist_fields=allowlist_fields,
     )
 
 
@@ -622,6 +645,13 @@ def report_save_completed(*, org_id, object_type, record_id,
     dedup_key = f"FP:{org_id or '_global'}:{object_type}:{record_id}:" \
                 f"{entry['record_fingerprint']}"
 
+    # The FP record_state is the health-check record; the involved rules are
+    # known only by name here, so resolve the referenced-field union for the
+    # object from the sync-time indexes (a superset of the involved rules'
+    # fields — still keeps the diagnostic values, masks unrelated customer data).
+    allowlist_fields = set(cache.load_formula_field_index(object_type, org_id)) \
+        | set(cache.load_prior_field_index(object_type, org_id))
+
     record_disagreement(
         kind='false_positive',
         org_id=org_id,
@@ -633,6 +663,7 @@ def report_save_completed(*, org_id, object_type, record_id,
         record_state=record_state or {},
         salesforce_user_id=salesforce_user_id or entry.get('salesforce_user_id'),
         dedup_key=dedup_key,
+        allowlist_fields=allowlist_fields,
     )
     log.info("Recorded false_positive disagreement: org=%s record=%s predicted_rules=%s",
              org_id, record_id, rule_names)

@@ -28,16 +28,30 @@ and swallowed so the request path never blocks on disagreement persistence.
 
 TTL: 30 days. Disagreements are debugging artifacts, not long-term records.
 
-Privacy: V1 stores the redacted record state ('_redact_record' strips
-underscore-prefixed metadata and truncates string values to 200 chars). Add
-field-name allowlist/blocklist via config.DISAGREEMENT_FIELD_REDACTION if
-your customer has PII concerns.
+Privacy: the persisted record_state is redacted by '_redact_record', which
+always drops underscore-prefixed request-scope metadata and the `attributes`
+block, then applies the mode from config.DISAGREEMENT_FIELD_REDACTION (via the
+shared quopilot.privacy.mask_record helper):
+
+  "rule-fields" (default, redact-on): keep only the values of the fields the
+      involved rule(s) reference — the caller passes that set as
+      `allowlist_fields`; every other field is retained by name but its value
+      collapses to a shape token. SF errors fire on the user's UNSAVED page
+      edits, so the rule-referenced values are the diagnostic signal (and are
+      irrecoverable from the saved SF record); the unrelated scraped fields are
+      the sensitive bulk and get masked.
+  "<comma,separated,API,names>": static allowlist — keep exactly those values.
+  "off": legacy truncate-only (no masking), for local debugging.
+
+Kept string values are still truncated to 200 chars.
 """
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+from quopilot import config
+from quopilot.privacy import mask_record
 from quopilot.storage.db import get_disagreements
 
 log = logging.getLogger("quopilot.storage.disagreements")
@@ -95,7 +109,7 @@ def record_disagreement(*, kind, org_id, object_type, record_id,
                         sf_error_messages=None, quopilot_errors=None,
                         rule_names=None, record_state=None,
                         salesforce_user_id=None, dedup_key=None,
-                        branch_eval_trace=None):
+                        branch_eval_trace=None, allowlist_fields=None):
     """Fire-and-forget insert into disagreements.
 
     No-ops without an org_id — same rule as error_events. Without tenant
@@ -114,6 +128,9 @@ def record_disagreement(*, kind, org_id, object_type, record_id,
         dedup_key: optional hash; same key within TTL writes once
         branch_eval_trace: optional per-branch eval results, e.g.
             [{'rule': 'X', 'branch_index': 5, 'evaluator_result': False}, ...]
+        allowlist_fields: optional set of API names whose values are kept when
+            config.DISAGREEMENT_FIELD_REDACTION is "rule-fields" (the involved
+            rules' referenced-field union). None → fall back to the config mode.
     """
     if not org_id:
         return
@@ -129,7 +146,7 @@ def record_disagreement(*, kind, org_id, object_type, record_id,
         "sf_error_messages": list(sf_error_messages or []),
         "quopilot_errors": _summarize_errors(quopilot_errors or []),
         "rule_names": sorted(set(rule_names or [])),
-        "record_state": _redact_record(record_state or {}),
+        "record_state": _redact_record(record_state or {}, allowlist_fields),
         "salesforce_user_id": salesforce_user_id,
         "branch_eval_trace": branch_eval_trace or [],
         "timestamp": datetime.now(timezone.utc),
@@ -167,19 +184,34 @@ def _summarize_errors(errors):
     return summary
 
 
-def _redact_record(record):
-    """Strip underscore-prefixed metadata keys (_prior, _hydrated_fields,
-    _field_types) and truncate string values. The metadata keys are
-    request-scoped state, not persistent record content, so they pollute
-    the log without aiding triage."""
-    out = {}
-    for k, v in record.items():
-        if isinstance(k, str) and k.startswith("_"):
-            continue
-        if k == "attributes":
-            continue
-        if isinstance(v, str):
-            out[k] = v if len(v) <= 200 else v[:200] + "…"
-        else:
-            out[k] = v
-    return out
+def _redact_record(record, allowlist_fields=None):
+    """Minimize the record for storage.
+
+    Always drops underscore-prefixed request-scope metadata (_prior,
+    _hydrated_fields, _field_types) and the `attributes` block — these are
+    request-scoped state, not persistent record content, so they pollute the
+    log without aiding triage. Then applies the redaction mode from
+    config.DISAGREEMENT_FIELD_REDACTION (via the shared privacy.mask_record):
+
+      "rule-fields" (default): keep only the values of `allowlist_fields` (the
+          fields the involved rule(s) reference); every other field is retained
+          by name but its value collapses to a shape token. With no
+          allowlist_fields, all values are masked (redact-on default).
+      "<comma,separated,API,names>": static allowlist — keep exactly those.
+      "off": legacy truncate-only (no masking); local debugging.
+
+    Kept string values are still truncated to 200 chars by mask_record.
+    """
+    cleaned = {
+        k: v for k, v in record.items()
+        if not (isinstance(k, str) and k.startswith("_")) and k != "attributes"
+    }
+
+    mode = (config.DISAGREEMENT_FIELD_REDACTION or "").strip()
+    if mode == "off":
+        return mask_record(cleaned)
+    if mode == "rule-fields":
+        return mask_record(cleaned, allowlist=set(allowlist_fields or ()))
+    # Otherwise: an explicit comma-separated static allowlist of API names.
+    static = {f.strip() for f in mode.split(",") if f.strip()}
+    return mask_record(cleaned, allowlist=static)
