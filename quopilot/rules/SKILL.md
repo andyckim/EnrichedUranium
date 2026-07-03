@@ -61,8 +61,10 @@ process_payload(payload, org_id, salesforce_user_id)
   ├─ explain_validation_errors           (human-readable string; explain_duration metric)
   ├─ per-error: rule_triggers metric + record_error_event  (admin dashboard)
   └─ unmatched fallback                  (SF text but no rule matched → unmatched:true error)
-returns {'explanation': str, 'errors': [...]}
+returns {'evaluation_status': 'ok', 'explanation': str, 'errors': [...]}
 ```
+
+Before `_prepare_evaluation_context` runs, `process_payload` applies the **fail-loud "could not evaluate" gate** (see below): a falsy `org_id`, or an empty org namespace, short-circuits to a `degraded` marker instead of a silent empty `errors`.
 
 ### EvalContext (`@dataclass`)
 
@@ -148,13 +150,32 @@ Returns `(errors, rules)`; `rules is None` on a cache hit (we didn't load a rule
 
 Narrows the error set to those whose `error_message` is in the SF-reported `errorMessages`. **Key invariant:** if the filter would empty everything, it returns the *full* set with a WARNING instead — text drift between SF's live response and our cached message is recoverable, but dropping the user into "couldn't identify your error" is not. Runs *after* cascade merge so an SF text that matches only a cascade rule narrows to that cascade.
 
+## Fail-loud "could not evaluate" contract (`evaluation_status`)
+
+A request must **never** silently return "no validation errors" when the backend couldn't actually evaluate the quote. The confirmed production false negative was a cache-namespace mismatch: an empty org namespace (cold org, `_global`-orphaned seed, or a Redis-outage worker degraded to an empty in-memory cache) made `_get_cached_rules` / `_get_cached_label_map` return empty, and the pipeline returned a silent `errors: []` = "all clear". Both eval endpoints now carry an `evaluation_status`:
+
+- `"ok"` — rules + field metadata loaded and were evaluated; an empty error/`failing` list is a genuine clean pass. The `ok`-path shape (`explanation`/`errors`; `status`/`failing`/`at_risk`) is otherwise unchanged.
+- `"degraded"` — could-not-evaluate. Adds a machine-readable `degraded_reason` + `object_type`, `explanation`/`errors: []` (or `status: 'unknown'`, `failing: []`, `at_risk: []` for health). Marker-only — **never** customer field values or secrets. The companion extension renders a "couldn't fully check - retry/reconnect" notice off this marker (renderer change is a follow-up PR).
+
+Two guards produce `degraded`, both in `process_payload`/`process_health_payload` (mirrored in `product.process_product_error` / `pricing.process_pricing_payload`, which return `degraded`+`no_org` only):
+
+1. **Falsy `org_id` → `no_org`.** Request-time eval refuses a `_global` read; unreachable once the auth gate rejects null-org tokens (`server/__init__.py`), kept as defense-in-depth.
+2. **Empty namespace → `_degraded_reason(rules, label_map)`.** The **field-metadata label map is the load-success proxy** (a successful Describe always returns fields):
+   - label map empty **and** rules empty → `no_rules_synced`
+   - label map empty, rules present → `unresolved_fields`
+   - label map present → `ok` even with **zero rules** (a genuinely-0-rules object is a true clean pass, not degraded)
+
+   Limitation: rules-empty-but-metadata-present can't distinguish "genuinely 0 rules" from "rule sync failed while metadata succeeded"; we err toward `ok` (a load demonstrably succeeded). We deliberately do NOT scan formula fields for `None` (legitimately-null fields would false-alarm). PR2's synchronous, failure-propagating sync makes this crisp.
+
+The degraded path also emits the internal FN diagnostic (`_emit_degraded_diagnostic` → `_log_evaluator_disagreement_diagnostic`), so an empty namespace surfaces as an observable disagreement instead of a silent pass — see below.
+
 ## Disagreement machinery (correctness feedback loops)
 
 The product's value is matching SF exactly, so both divergence directions are logged to `storage/disagreements` (append-only, fire-and-forget, 30-day TTL) and later drained by `tools/triage`.
 
 ### False negative — SF errored, we found nothing
 
-When `error_messages and not errors and rules`, `_log_evaluator_disagreement_diagnostic` fires. It dumps per-branch eval results for the top candidate rules to the log **and** persists a `false_negative` row including a `branch_eval_trace` (so triage can replay the exact disagreement without re-running eval). Deduped per `(org, object, record, record_fingerprint, first_message)` so one bad combo doesn't spam the collection. This is the dangerous direction — a silent miss means the rep hits a save-time surprise we should have caught.
+When `error_messages and not errors and rules`, `_log_evaluator_disagreement_diagnostic` fires. It also fires on the **degraded / could-not-evaluate path** (empty namespace, via `_emit_degraded_diagnostic`), where `error_messages` may be empty — broadened so an empty-namespace false negative is observable, not silent. It dumps per-branch eval results for the top candidate rules to the log **and** persists a `false_negative` row including a `branch_eval_trace` (so triage can replay the exact disagreement without re-running eval). Deduped per `(org, object, record, record_fingerprint, suffix)`, where `suffix = hash(first_message)` when SF supplied a message, else the literal `"no-sf-msg"` — so a could-not-evaluate org (health check / empty namespace, no SF message) doesn't write a fresh FN row on every request. This is the dangerous direction — a silent miss means the rep hits a save-time surprise we should have caught.
 
 ### False positive — we predicted failure, the save succeeded
 
@@ -163,7 +184,7 @@ When `error_messages and not errors and rules`, `_log_evaluator_disagreement_dia
 ## Health check specifics (process_health_payload)
 
 - Builds the same `EvalContext`, but **bypasses** `_load_or_evaluate_errors`: there's no SF `errorMessages`, so the message-index/full-scan split collapses to a full scan anyway, and it already holds `rules` for the at-risk pass. It does its own eval-cache check + `get_validation_error_details` call to avoid loading rules twice.
-- Returns `{status: 'green'|'red', failing: [...], at_risk: [...]}`. `status` is `'red'` iff `failing`. (`'yellow'` appears in the docstring but the code only emits green/red.)
+- Returns `{evaluation_status: 'ok', status: 'green'|'red', failing: [...], at_risk: [...]}`. `status` is `'red'` iff `failing`. (`'yellow'` appears in the docstring but the code only emits green/red.) On the fail-loud degraded path it returns `evaluation_status: 'degraded'` with `status: 'unknown'` (not the misleading `'green'`) plus `degraded_reason`/`object_type` — see *Fail-loud "could not evaluate" contract*.
 - Cascade errors are appended **after** `_mark_unfixable_errors` so they keep their own `cause` tag instead of inheriting the user-record's hydration metadata.
 - `at_risk` (from `get_at_risk_details`) is deliberately excluded from FP detection — being one edit away isn't a claim the save will fail.
 
@@ -179,11 +200,11 @@ When `error_messages and not errors and rules`, `_log_evaluator_disagreement_dia
 - **Don't blanket-coerce text-typed `None` to `""` at ingress.** It looks harmless but breaks RPAD/LPAD/REVERSE-style formulas that depend on null propagation through the function chain (e.g. the Bill To City branch of `Comprehensive_Quote_Stress_Test`). The text-no-null divergence is handled narrowly in the evaluator's type-aware NULLVALUE branch instead, using `record['_field_types']`.
 - **Cascade errors must stay out of the eval cache.** They're appended after `_set_cached_eval`. If you move the cache write later, you'll cache sibling-state-dependent errors keyed by a fingerprint that doesn't include sibling state.
 - **Underscore-prefixed record keys are request-scope only** (`_prior`, `_hydrated_fields`, `_field_types`, `_globals`). They must never round-trip back to Salesforce. New metadata keys that shouldn't change cache identity must be added to `_record_fingerprint`'s skip set.
-- **`org_id=None` is valid**, not an error — it's the `_global` namespace (single-org / pre-auth). Pass it straight through to every cache and SF call.
+- **`org_id=None` is valid**, not an error — it's the `_global` namespace (single-org / pre-auth). Pass it straight through to every cache and SF call. **Exception (fail-loud, PR1):** at *request/eval* time a falsy `org_id` is forbidden — `process_payload`/`process_health_payload` (and the product/pricing entry points) short-circuit to a `degraded` + `no_org` marker rather than read `_global`. `org_id=None` stays valid only for the global-JWT single-org seed path (`get_org_auth(None)`), never for a `/api/explain`|`quote-health` request.
 - **Response-shape changes usually need a renderer change** in the companion extension (`../DepletedUranium/src/content/overlay-renderer.js`). New error fields, `cause`/`source` tags, or `unfixable`/`hidden_fields` shapes are silently dropped if the overlay renderer doesn't handle them — grep both repos.
 
 ## Where to test
 
-- Unit: `tests/test_formula.py` (evaluator quirks), `tests/test_disagreements.py` (FN/FP logging). Run `.venv/bin/python -m unittest tests.test_formula -v`.
+- Unit: `tests/test_formula.py` (evaluator quirks), `tests/test_disagreements.py` (FN/FP logging), `tests/test_failloud_degraded.py` (the `evaluation_status` fail-loud contract: no-org 401 gate, degraded-on-empty-namespace + FN emit, `no_org`/`no_rules_synced`/`unresolved_fields` reasons, and the genuine-zero-rules-stays-`ok` no-false-alarm case). Run `.venv/bin/python -m unittest tests.test_formula -v`.
 - Real SF divergence (what unit tests can't cover): `tools/sweep` (formula conformance vs SF formula fields) and `tools/replay` (per-rule convergence against real saves). See the project `CLAUDE.md` → *End-to-end & conformance testing*.
 - Manual end-to-end (the live extension ↔ backend ↔ SF round trip) is the only thing that exercises the full scrape→explain→render loop; it is not automated.
