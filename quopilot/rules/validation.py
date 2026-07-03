@@ -559,10 +559,14 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
     # shouldn't write the same FN row over and over within the 30-day TTL.
     # Skipping duplicates is benign — first occurrence already has the trace.
     dedup_key = None
-    if record_id and error_messages:
-        first_msg = next(iter(error_messages))
+    if record_id:
+        # When SF supplied an error message, key on it; on the degraded /
+        # proactive path (empty error_messages, e.g. quote-health or an empty
+        # namespace) key on the record fingerprint alone so a could-not-evaluate
+        # org doesn't write a fresh FN row on every single request.
+        suffix = hash(next(iter(error_messages))) if error_messages else "no-sf-msg"
         dedup_key = f"FN:{org_id or '_global'}:{object_type}:{record_id}:" \
-                    f"{_record_fingerprint(record)}:{hash(first_msg)}"
+                    f"{_record_fingerprint(record)}:{suffix}"
 
     # Referenced-field union of the candidate rules — the values the FN
     # diagnostic actually reads (esp. the discount). Everything else in the
@@ -670,6 +674,109 @@ def report_save_completed(*, org_id, object_type, record_id,
     return {'rule_names': rule_names, 'predicted_count': len(entry['failing'])}
 
 
+# ── Fail-loud "could not evaluate" contract ──
+#
+# A request must NEVER silently return "no validation errors" when the backend
+# could not actually evaluate the quote. Every /api/explain and /api/quote-health
+# response carries an `evaluation_status`:
+#   "ok"       — the object's rules + field metadata loaded and were evaluated;
+#                the empty error list (if any) is a genuine "all clear".
+#   "degraded" — we could NOT load what we needed (empty namespace / no real org),
+#                so the empty error list is "couldn't check", NOT "all clear".
+#                Accompanied by a machine-readable `degraded_reason` and the
+#                `object_type`. The companion extension renders a "couldn't fully
+#                check this quote - retry/reconnect" notice off this marker
+#                (renderer change is a follow-up PR; this PR defines the contract).
+# The marker carries ONLY a reason code + object type — never customer field
+# values or secrets.
+EVALUATION_OK = "ok"
+EVALUATION_DEGRADED = "degraded"
+
+# degraded_reason codes:
+DEGRADED_NO_ORG = "no_org"                        # request carried no real org namespace
+DEGRADED_NO_RULES = "no_rules_synced"             # namespace empty: no rules AND no field metadata
+DEGRADED_UNRESOLVED_FIELDS = "unresolved_fields"  # field metadata missing: formula fields can't resolve
+
+_DEGRADED_EXPLANATION = (
+    "Couldn't fully check this quote - its validation rules or field metadata "
+    "weren't available. Try again in a moment or reconnect."
+)
+
+
+def _degraded_reason(rules, label_map):
+    """Decide whether an empty result means "could not evaluate" (degraded) or a
+    genuine clean pass (ok), for the object we were asked about.
+
+    Heuristic (PR1): the field-metadata label map is our proxy for "we
+    successfully reached this org's cache namespace." A successful Describe sync
+    always returns fields, so an EMPTY label map means the namespace never
+    loaded — the confirmed cache-namespace-mismatch false negative — not that the
+    object genuinely has no fields. Given that:
+
+      - label map empty AND rules empty  -> nothing loaded          -> no_rules_synced
+      - label map empty, rules present   -> fields can't be mirrored -> unresolved_fields
+      - label map present                -> namespace demonstrably loaded; an
+                                            empty rule set here is a genuine
+                                            "0 rules on this object"    -> ok
+
+    Limitation: when ONLY the rule set is empty but the label map loaded, we
+    cannot cheaply tell "synced, genuinely 0 rules" from "rule sync failed while
+    metadata sync succeeded"; we err toward `ok` (a load demonstrably
+    succeeded), which keeps a genuinely-0-rules object out of the degraded
+    bucket. PR2's synchronous, failure-propagating sync makes this crisp.
+
+    Returns a degraded_reason code, or None when the result is trustworthy.
+    """
+    if not label_map:
+        return DEGRADED_NO_RULES if not rules else DEGRADED_UNRESOLVED_FIELDS
+    return None
+
+
+def _degraded_explain_result(object_type, reason):
+    """The /api/explain degraded body: existing errors/explanation shape plus the
+    fail-loud markers, so a could-not-evaluate never masquerades as all-clear."""
+    return {
+        'evaluation_status': EVALUATION_DEGRADED,
+        'degraded_reason': reason,
+        'object_type': object_type,
+        'explanation': _DEGRADED_EXPLANATION,
+        'errors': [],
+    }
+
+
+def _degraded_health_result(object_type, reason):
+    """The /api/quote-health degraded body. `status` is 'unknown' (not the
+    misleading 'green') so a stale renderer can't read a could-not-evaluate as
+    all-clear; the follow-up renderer keys off `evaluation_status`."""
+    return {
+        'evaluation_status': EVALUATION_DEGRADED,
+        'degraded_reason': reason,
+        'object_type': object_type,
+        'status': 'unknown',
+        'failing': [],
+        'at_risk': [],
+    }
+
+
+def _emit_degraded_diagnostic(ctx, rules, error_messages, org_id, salesforce_user_id, reason):
+    """Record the internal false-negative diagnostic for a could-not-evaluate
+    request, so an empty namespace surfaces as an observable disagreement instead
+    of a silent clean pass. Reuses the existing FN diagnostic (same
+    rule-referenced-field redaction); safe with empty `rules`/`error_messages`.
+    Never raises — the degraded response must return regardless."""
+    try:
+        _log_evaluator_disagreement_diagnostic(
+            ctx.record, rules, error_messages, ctx.is_new,
+            org_id=org_id,
+            object_type=ctx.object_type,
+            record_id=ctx.record_id,
+            salesforce_user_id=salesforce_user_id,
+        )
+    except Exception:
+        log.warning("Degraded-path diagnostic emit failed (reason=%s, org=%s)",
+                    reason, org_id, exc_info=True)
+
+
 def process_payload(payload, org_id=None, salesforce_user_id=None):
     """Take a content.js validation-error payload, convert it to a Salesforce
     record, and return the validation error explanation. Reads validation rules
@@ -695,8 +802,30 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
              object_type, payload.get("recordId"),
              len(payload.get("allFields", [])), org_id or "global")
 
-    ctx = _prepare_evaluation_context(payload, org_id)
     error_messages = {m.strip() for m in payload.get("errorMessages", []) if m and m.strip()}
+
+    # Fail loud, never silent: request-time evaluation requires a real org
+    # namespace. A falsy org_id would fall through to a `_global` read (the
+    # confirmed false negative). Unreachable once the auth gate rejects no-org
+    # tokens, but kept as defense-in-depth so no path can produce a silent clean
+    # pass by reading the wrong namespace.
+    if not org_id:
+        log.warning("Degraded /api/explain: no org namespace for %s — refusing _global read", object_type)
+        return _degraded_explain_result(object_type, DEGRADED_NO_ORG)
+
+    ctx = _prepare_evaluation_context(payload, org_id)
+
+    # Fail loud when we could not actually load this org's rules / field
+    # metadata: an empty load means the empty error list is "couldn't check",
+    # not "all clear". Emit the FN diagnostic and return a degraded marker
+    # instead of masquerading as no-errors.
+    rules = _get_cached_rules(object_type, org_id=org_id)
+    degraded = _degraded_reason(rules, ctx.label_map)
+    if degraded:
+        _emit_degraded_diagnostic(ctx, rules, error_messages, org_id, salesforce_user_id, degraded)
+        log.warning("Degraded /api/explain: could not evaluate %s (reason=%s, org=%s)",
+                    object_type, degraded, org_id)
+        return _degraded_explain_result(object_type, degraded)
 
     errors, rules = _load_or_evaluate_errors(ctx, error_messages, org_id)
     rule_count = len(rules) if rules is not None else len(errors)
@@ -775,6 +904,7 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
              len(errors), ctx.object_type, ctx.record_id)
 
     return {
+        'evaluation_status': EVALUATION_OK,
         'explanation': explanation,
         'errors': errors,
     }
@@ -796,13 +926,29 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
     """
     object_type = payload.get("objectType")
     if not object_type:
-        return {"status": "green", "failing": [], "at_risk": []}
+        return {"status": "green", "failing": [], "at_risk": [],
+                "evaluation_status": EVALUATION_OK}
 
     log.info("Health check: objectType=%s recordId=%s (org=%s)",
              object_type, payload.get("recordId"), org_id or "global")
 
+    # Fail loud, never silent (see process_payload). A falsy org_id would read
+    # the `_global` namespace and return a false 'green'.
+    if not org_id:
+        log.warning("Degraded /api/quote-health: no org namespace for %s — refusing _global read", object_type)
+        return _degraded_health_result(object_type, DEGRADED_NO_ORG)
+
     rules = _get_cached_rules(object_type, org_id=org_id)
     ctx = _prepare_evaluation_context(payload, org_id)
+
+    # An empty namespace makes health return a false 'green' (all-clear) — the
+    # health-check twin of the /api/explain false negative. Fail loud instead.
+    degraded = _degraded_reason(rules, ctx.label_map)
+    if degraded:
+        _emit_degraded_diagnostic(ctx, rules, set(), org_id, salesforce_user_id, degraded)
+        log.warning("Degraded /api/quote-health: could not evaluate %s (reason=%s, org=%s)",
+                    object_type, degraded, org_id)
+        return _degraded_health_result(object_type, degraded)
 
     # Health check has no SF errorMessages payload, so the message-index/full-scan
     # split inside _load_or_evaluate_errors collapses to a full scan. We bypass it
@@ -846,6 +992,7 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
     )
 
     return {
+        'evaluation_status': EVALUATION_OK,
         'status': status,
         'failing': failing,
         'at_risk': at_risk,

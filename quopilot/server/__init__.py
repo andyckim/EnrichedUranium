@@ -71,6 +71,17 @@ def _authenticate():
 
     g.sf_user_id = claims["sf_user_id"]
     g.org_id = claims["org_id"]
+
+    # A real Salesforce login always carries an organization_id, so a verified
+    # token whose `org` claim is null is not a real user - and it is the exact
+    # source of the cache-namespace-mismatch false negative: a null-org request
+    # resolves to the `_global` namespace, reads an empty (or another org's)
+    # cache, and silently returns "no validation errors". Reject it here rather
+    # than let it reach a namespaced cache read. The bootstrap allowlist
+    # (auth/webhook/metrics) already returned above, so this only gates the
+    # product/sync endpoints, where a real org is mandatory.
+    if g.org_id is None:
+        return jsonify({"error": "no_org"}), 401
     return None
 
 
