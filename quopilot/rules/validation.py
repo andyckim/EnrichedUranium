@@ -295,34 +295,74 @@ def sync_field_metadata(object_type=None, org_id=None):
 
 # ── Cached lookups ──
 
-def _get_cached_rules(object_type, org_id=None):
-    """Load validation rules for an object type from the cache.
+# Lazy-sync outcomes. The request path treats the request-time load as
+# AUTHORITATIVE (PR2): a cache miss syncs synchronously, and the caller gets an
+# explicit three-way answer for each namespaced load so the degraded decision
+# can tell "genuinely empty" from "couldn't sync":
+#   SYNC_HIT    — served from cache; no sync attempted.
+#   SYNC_OK     — a lazy sync ran to completion (data may STILL be empty, which
+#                 is a genuine "0 rules / already-warm-elsewhere", not a failure).
+#   SYNC_FAILED — the lazy sync raised (missing/undecryptable creds, Describe or
+#                 Tooling error, network). The empty result is NOT trustworthy;
+#                 the caller must surface a degraded "could-not-sync", never a
+#                 silent clean pass or a raw 500.
+SYNC_HIT = "hit"
+SYNC_OK = "synced"
+SYNC_FAILED = "failed"
 
-    If no rules are cached for this object type, syncs from Salesforce first.
+
+def _lazy_sync_load(load_fn, sync_fn, object_type, org_id, what):
+    """Load a namespaced facet from cache; on a miss, sync from Salesforce
+    synchronously and report whether that sync actually succeeded.
+
+    Returns (data, outcome) where outcome is one of SYNC_HIT / SYNC_OK /
+    SYNC_FAILED. This is the authoritative request-path load: a sync failure is
+    caught and reported (SYNC_FAILED) instead of propagating as a 500, so the
+    caller can return the fail-loud degraded marker. A sync that completes but
+    finds nothing is SYNC_OK (a trustworthy empty), which keeps a genuinely
+    0-rules object out of the degraded bucket.
     """
-    rules = cache.load_validation_rules(object_type, org_id=org_id)
-    if not rules:
-        log.info("Validation rule cache miss for %s — triggering lazy sync (org=%s)", object_type, org_id or "global")
-        sync_validation_rules(object_type, org_id=org_id)
-        rules = cache.load_validation_rules(object_type, org_id=org_id)
-    else:
-        log.debug("Validation rule cache hit for %s: %d rule(s) (org=%s)", object_type, len(rules), org_id or "global")
-    return rules
+    data = load_fn(object_type, org_id=org_id)
+    if data:
+        log.debug("%s cache hit for %s: %d entr(y/ies) (org=%s)",
+                  what, object_type, len(data), org_id or "global")
+        return data, SYNC_HIT
+
+    log.info("%s cache miss for %s — triggering lazy sync (org=%s)",
+             what, object_type, org_id or "global")
+    try:
+        sync_fn(object_type, org_id=org_id)
+    except Exception as e:
+        # Could-not-sync: missing/undecryptable creds, Describe/Tooling error,
+        # network. Report it so the pipeline returns `degraded`/`sync_failed`
+        # rather than a raw 500 or a silent empty "all clear".
+        log.warning("Lazy %s sync failed for %s (org=%s): %s — reporting could-not-sync",
+                    what, object_type, org_id or "global", e)
+        return load_fn(object_type, org_id=org_id), SYNC_FAILED
+    return load_fn(object_type, org_id=org_id), SYNC_OK
+
+
+def _get_cached_rules(object_type, org_id=None):
+    """Load validation rules for an object type, lazily syncing on a miss.
+
+    Returns (rules, outcome); see _lazy_sync_load / the SYNC_* constants.
+    """
+    return _lazy_sync_load(
+        cache.load_validation_rules, sync_validation_rules,
+        object_type, org_id, "Validation rule",
+    )
 
 
 def _get_cached_label_map(object_type, org_id=None):
-    """Load field metadata for an object type from the cache.
+    """Load field metadata (label → API name) for an object type, lazily syncing
+    on a miss.
 
-    If no metadata is cached for this object type, syncs from Salesforce first.
+    Returns (label_map, outcome); see _lazy_sync_load / the SYNC_* constants.
     """
-    label_map = cache.load_field_metadata(object_type, org_id=org_id)
-    if not label_map:
-        log.info("Field metadata cache miss for %s — triggering lazy sync (org=%s)", object_type, org_id or "global")
-        sync_field_metadata(object_type, org_id=org_id)
-        label_map = cache.load_field_metadata(object_type, org_id=org_id)
-    else:
-        log.debug("Field metadata cache hit for %s: %d field(s) (org=%s)", object_type, len(label_map), org_id or "global")
-    return label_map
+    return _lazy_sync_load(
+        cache.load_field_metadata, sync_field_metadata,
+        object_type, org_id, "Field metadata",
+    )
 
 
 # ── Payload processing (reads from cache only) ──
@@ -339,6 +379,10 @@ class EvalContext:
     label_map: dict     # label → API name
     api_to_label: dict  # API name → label
     is_new: bool
+    # Outcome of the lazy field-metadata load (SYNC_HIT / SYNC_OK / SYNC_FAILED).
+    # Threaded to the degraded decision so a failed metadata sync surfaces as
+    # `sync_failed` instead of masquerading as an empty (but reachable) namespace.
+    meta_sync: Optional[str] = None
 
 
 def payload_to_record(payload):
@@ -381,7 +425,7 @@ def _prepare_evaluation_context(payload, org_id):
     object_type = payload.get("objectType")
     record_id = payload.get("recordId")
 
-    label_map = _get_cached_label_map(object_type, org_id=org_id)
+    label_map, meta_sync = _get_cached_label_map(object_type, org_id=org_id)
     field_types = cache.load_field_types(object_type, org_id=org_id)
     record = payload_to_record(payload)
     for label, api_name in label_map.items():
@@ -406,6 +450,7 @@ def _prepare_evaluation_context(payload, org_id):
         label_map=label_map,
         api_to_label=api_to_label,
         is_new=record_id is None,
+        meta_sync=meta_sync,
     )
 
 
@@ -443,7 +488,9 @@ def _load_or_evaluate_errors(ctx, error_messages, org_id):
         log.info("Message-index hit: %d rule(s) for (org=%s)", len(candidate_rules), org_id or "global")
         rules = candidate_rules
     else:
-        rules = _get_cached_rules(ctx.object_type, org_id=org_id)
+        # Degraded/could-not-sync was already decided upstream in the entry
+        # point; here we only need the rules (a warm cache hit by now).
+        rules, _ = _get_cached_rules(ctx.object_type, org_id=org_id)
 
     log.debug("Evaluating %d validation rule(s) against record", len(rules))
     errors = get_validation_error_details(
@@ -681,9 +728,11 @@ def report_save_completed(*, org_id, object_type, record_id,
 # response carries an `evaluation_status`:
 #   "ok"       — the object's rules + field metadata loaded and were evaluated;
 #                the empty error list (if any) is a genuine "all clear".
-#   "degraded" — we could NOT load what we needed (empty namespace / no real org),
-#                so the empty error list is "couldn't check", NOT "all clear".
-#                Accompanied by a machine-readable `degraded_reason` and the
+#   "degraded" — we could NOT load/evaluate what we needed (no real org, an
+#                empty namespace, or a request-time sync that FAILED), so the
+#                empty error list is "couldn't check", NOT "all clear".
+#                Accompanied by a machine-readable `degraded_reason` (`no_org` |
+#                `no_rules_synced` | `unresolved_fields` | `sync_failed`) and the
 #                `object_type`. The companion extension renders a "couldn't fully
 #                check this quote - retry/reconnect" notice off this marker
 #                (renderer change is a follow-up PR; this PR defines the contract).
@@ -696,6 +745,7 @@ EVALUATION_DEGRADED = "degraded"
 DEGRADED_NO_ORG = "no_org"                        # request carried no real org namespace
 DEGRADED_NO_RULES = "no_rules_synced"             # namespace empty: no rules AND no field metadata
 DEGRADED_UNRESOLVED_FIELDS = "unresolved_fields"  # field metadata missing: formula fields can't resolve
+DEGRADED_SYNC_FAILED = "sync_failed"              # the request-time lazy sync raised (could-not-sync)
 
 _DEGRADED_EXPLANATION = (
     "Couldn't fully check this quote - its validation rules or field metadata "
@@ -703,30 +753,36 @@ _DEGRADED_EXPLANATION = (
 )
 
 
-def _degraded_reason(rules, label_map):
+def _degraded_reason(rules, label_map, rules_sync=None, meta_sync=None):
     """Decide whether an empty result means "could not evaluate" (degraded) or a
     genuine clean pass (ok), for the object we were asked about.
 
-    Heuristic (PR1): the field-metadata label map is our proxy for "we
-    successfully reached this org's cache namespace." A successful Describe sync
-    always returns fields, so an EMPTY label map means the namespace never
-    loaded — the confirmed cache-namespace-mismatch false negative — not that the
-    object genuinely has no fields. Given that:
+    PR2 makes the request-time load authoritative: each namespaced load reports
+    an outcome (SYNC_HIT / SYNC_OK / SYNC_FAILED). A load whose sync actually
+    FAILED dominates — an empty (or even partial) result can't be trusted when
+    the fetch itself errored — so it maps to `sync_failed` regardless of what
+    landed in the cache. This is the crisp "could-not-sync" signal that lets us
+    distinguish, at last, a rule sync that failed from one that genuinely found
+    0 rules.
 
+    When neither sync failed, fall back to the PR1 label-map heuristic: the
+    field-metadata label map is our proxy for "we successfully reached this
+    org's cache namespace." A successful Describe sync always returns fields, so
+    an EMPTY label map (with no reported failure) still means the namespace
+    never loaded. Given that:
+
+      - a lazy sync raised (rules or metadata)  -> couldn't fetch  -> sync_failed
       - label map empty AND rules empty  -> nothing loaded          -> no_rules_synced
       - label map empty, rules present   -> fields can't be mirrored -> unresolved_fields
       - label map present                -> namespace demonstrably loaded; an
-                                            empty rule set here is a genuine
-                                            "0 rules on this object"    -> ok
-
-    Limitation: when ONLY the rule set is empty but the label map loaded, we
-    cannot cheaply tell "synced, genuinely 0 rules" from "rule sync failed while
-    metadata sync succeeded"; we err toward `ok` (a load demonstrably
-    succeeded), which keeps a genuinely-0-rules object out of the degraded
-    bucket. PR2's synchronous, failure-propagating sync makes this crisp.
+                                            empty rule set here is now a genuine
+                                            "0 rules on this object" (the sync
+                                            completed, SYNC_OK)         -> ok
 
     Returns a degraded_reason code, or None when the result is trustworthy.
     """
+    if SYNC_FAILED in (rules_sync, meta_sync):
+        return DEGRADED_SYNC_FAILED
     if not label_map:
         return DEGRADED_NO_RULES if not rules else DEGRADED_UNRESOLVED_FIELDS
     return None
@@ -817,10 +873,11 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
 
     # Fail loud when we could not actually load this org's rules / field
     # metadata: an empty load means the empty error list is "couldn't check",
-    # not "all clear". Emit the FN diagnostic and return a degraded marker
-    # instead of masquerading as no-errors.
-    rules = _get_cached_rules(object_type, org_id=org_id)
-    degraded = _degraded_reason(rules, ctx.label_map)
+    # not "all clear". The request-time sync is authoritative — a could-not-sync
+    # (SYNC_FAILED) becomes a precise `sync_failed` degraded marker instead of a
+    # raw 500, and a genuine 0-rules object stays `ok`.
+    rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
+    degraded = _degraded_reason(rules, ctx.label_map, rules_sync, ctx.meta_sync)
     if degraded:
         _emit_degraded_diagnostic(ctx, rules, error_messages, org_id, salesforce_user_id, degraded)
         log.warning("Degraded /api/explain: could not evaluate %s (reason=%s, org=%s)",
@@ -938,12 +995,13 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
         log.warning("Degraded /api/quote-health: no org namespace for %s — refusing _global read", object_type)
         return _degraded_health_result(object_type, DEGRADED_NO_ORG)
 
-    rules = _get_cached_rules(object_type, org_id=org_id)
+    rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
     ctx = _prepare_evaluation_context(payload, org_id)
 
     # An empty namespace makes health return a false 'green' (all-clear) — the
-    # health-check twin of the /api/explain false negative. Fail loud instead.
-    degraded = _degraded_reason(rules, ctx.label_map)
+    # health-check twin of the /api/explain false negative. Fail loud instead;
+    # a could-not-sync surfaces as `sync_failed` (authoritative request-time sync).
+    degraded = _degraded_reason(rules, ctx.label_map, rules_sync, ctx.meta_sync)
     if degraded:
         _emit_degraded_diagnostic(ctx, rules, set(), org_id, salesforce_user_id, degraded)
         log.warning("Degraded /api/quote-health: could not evaluate %s (reason=%s, org=%s)",

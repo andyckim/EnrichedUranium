@@ -203,5 +203,106 @@ class HappyPathUnchangedTests(unittest.TestCase):
         self.assertEqual(result["errors"], [])
 
 
+class ColdOrgSyncSucceedsSelfHealsTests(unittest.TestCase):
+    """PR2 (durable): a cold org whose sync SUCCEEDS self-heals on the FIRST
+    request. The synchronous, authoritative lazy sync populates the namespace and
+    the rule fires — no prior warmup needed, no degraded marker, no FN diagnostic."""
+
+    def setUp(self):
+        self.org = "00Dcold_selfheal"
+        self.record = patch.object(validation, "record_disagreement").start()
+        self.addCleanup(patch.stopall)
+
+    def _successful_syncs(self):
+        """Model a successful SF sync: the lazy sync populates the org namespace."""
+        def _sync_rules(object_type=None, org_id=None):
+            cache.store_validation_rules(object_type, [_RULE], org_id=org_id)
+            return 1
+
+        def _sync_meta(object_type=None, org_id=None):
+            cache.store_field_metadata(object_type, _LABEL_MAP, org_id=org_id)
+            cache.store_field_types(object_type, _FIELD_TYPES, org_id=org_id)
+            return 1
+
+        return (patch.object(validation, "sync_validation_rules", side_effect=_sync_rules),
+                patch.object(validation, "sync_field_metadata", side_effect=_sync_meta))
+
+    def test_first_request_syncs_and_rule_fires(self):
+        sr, sm = self._successful_syncs()
+        with sr, sm:
+            result = process_payload(_payload(discount="60"), org_id=self.org, salesforce_user_id="005X")
+
+        self.assertEqual(result["evaluation_status"], "ok")
+        self.assertIn("Max_Discount", [e["rule"] for e in result["errors"]])
+        # A clean self-heal is NOT a disagreement.
+        self.record.assert_not_called()
+
+
+class ColdOrgSyncFailsIsDegradedTests(unittest.TestCase):
+    """PR2 core: a cold org whose sync FAILS (missing creds / Describe error)
+    returns evaluation_status='degraded' with reason 'sync_failed' and records
+    the false-negative diagnostic — NOT a 500, NOT a silent errors: []."""
+
+    def setUp(self):
+        self.org = "00Dcold_syncfail"
+        self.record = patch.object(validation, "record_disagreement").start()
+        # Both facet syncs raise (the request-time lazy sync catches these and
+        # reports could-not-sync instead of letting a 500 escape).
+        patch.object(validation, "sync_validation_rules",
+                     side_effect=RuntimeError("No stored credentials for org")).start()
+        patch.object(validation, "sync_field_metadata",
+                     side_effect=RuntimeError("Describe failed (401): session expired")).start()
+        self.addCleanup(patch.stopall)
+
+    def test_explain_sync_failure_is_degraded_sync_failed_and_records_fn(self):
+        result = process_payload(_payload(), org_id=self.org, salesforce_user_id="005X")
+
+        self.assertEqual(result["evaluation_status"], "degraded")
+        self.assertEqual(result["degraded_reason"], "sync_failed")
+        self.assertEqual(result["object_type"], "SBQQ__Quote__c")
+        self.assertEqual(result["errors"], [])  # never a silent clean pass
+
+        self.record.assert_called_once()
+        self.assertEqual(self.record.call_args.kwargs["kind"], "false_negative")
+        self.assertEqual(self.record.call_args.kwargs["org_id"], self.org)
+
+    def test_health_sync_failure_is_degraded_not_green(self):
+        result = process_health_payload(_payload(), org_id=self.org, salesforce_user_id="005X")
+
+        self.assertEqual(result["evaluation_status"], "degraded")
+        self.assertEqual(result["degraded_reason"], "sync_failed")
+        self.assertNotEqual(result.get("status"), "green")
+        self.assertEqual(result["failing"], [])
+        self.record.assert_called_once()
+
+
+class GenuineZeroRulesSuccessfulSyncTests(unittest.TestCase):
+    """PR2 makes "synced, genuinely 0 rules" crisp: when the rule sync SUCCEEDS
+    (SYNC_OK) but finds no rules and the metadata sync succeeds, the result is
+    'ok' — NOT degraded. No false alarm on a real object that simply has 0 rules."""
+
+    def test_zero_rules_with_successful_sync_is_ok(self):
+        org = "00Dzero_synced"
+
+        def _sync_meta(object_type=None, org_id=None):
+            cache.store_field_metadata(object_type, _LABEL_MAP, org_id=org_id)
+            cache.store_field_types(object_type, _FIELD_TYPES, org_id=org_id)
+            return 1
+
+        clean_payload = {
+            "objectType": "SBQQ__Quote__c",
+            "recordId": "a0R000000000001AAA",
+            "allFields": [{"label": "Discount", "value": "10"}],
+        }
+        # Rule sync completes but finds 0 rules (stores nothing); metadata sync
+        # succeeds. rules_sync == SYNC_OK + label map present => trustworthy empty.
+        with patch.object(validation, "sync_validation_rules", return_value=0), \
+             patch.object(validation, "sync_field_metadata", side_effect=_sync_meta):
+            result = process_payload(clean_payload, org_id=org, salesforce_user_id="005X")
+
+        self.assertEqual(result["evaluation_status"], "ok")
+        self.assertEqual(result["errors"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

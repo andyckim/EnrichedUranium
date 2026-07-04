@@ -617,6 +617,75 @@ def store_llm_explanation(cache_key, explanation, org_id=None):
         return _mongo_store_llm_explanation(cache_key, explanation, org_id)
 
 
+# ── Operational: scoped purge of the orphaned _global namespace ──
+# The _global namespace held pre-multitenant seed data that active orgs must NOT
+# fall back to (the confirmed false-negative root cause). This purges ONLY the
+# _global-namespaced entries — never a blanket flush. The _global namespace
+# itself is retired in PR3; this just clears its stale data so it can't be read.
+
+def _l1_purge_org(org_id):
+    """Evict every L1 entry for one org namespace. L1 keys are
+    (facet, org_id, object_type) tuples; org_id=None is the _global namespace."""
+    with _l1_lock:
+        doomed = [k for k in _l1 if isinstance(k, tuple) and len(k) >= 2 and k[1] == org_id]
+        for k in doomed:
+            _l1.pop(k, None)
+            _l1_ts.pop(k, None)
+    return len(doomed)
+
+
+def _redis_purge_namespace(ns, apply):
+    r = _get_redis()
+    keys = sorted(r.keys(ns + ":*"))
+    deleted = 0
+    if apply and keys:
+        deleted = r.delete(*keys)
+        _l1_purge_org(None)  # ns is _GLOBAL_NS => org_id None
+    return {"backend": "redis", "keys": keys, "deleted": deleted, "applied": bool(apply)}
+
+
+def _memory_purge_namespace(ns, apply):
+    with _lock:
+        ts_keys = sorted(k for k in _mem_ts if k.startswith(ns + ":"))
+        present = ns in _mem
+        deleted = 0
+        if apply:
+            if present:
+                _mem.pop(ns, None)
+            for k in ts_keys:
+                _mem_ts.pop(k, None)
+            _l1_purge_org(None)
+            deleted = len(ts_keys)
+    return {"backend": "memory", "keys": ts_keys, "namespace_present": present,
+            "deleted": deleted, "applied": bool(apply)}
+
+
+def purge_global_namespace(apply=False):
+    """Delete ONLY the orphaned _global-namespaced cache entries.
+
+    Dry-run by default (apply=False): reports the keys that WOULD be deleted and
+    removes nothing. With apply=True, deletes just the `_global:` entries (Redis)
+    or the `_global` namespace dicts (memory) and evicts the matching L1 entries.
+    Never a blanket flush.
+
+    Returns a summary dict {backend, keys, deleted, applied, ...}. On the redis
+    backend this deliberately does NOT route through the degrade-to-memory path:
+    an operational purge must fail loudly if it can't reach the Redis it is meant
+    to clean, rather than silently no-op.
+
+    The mongodb cache backend is not org-namespaced (org_id hardening is a later
+    PR), so there is no `_global` subset to purge there — reported as
+    not-applicable, nothing deleted.
+    """
+    ns = _GLOBAL_NS
+    if _BACKEND == "redis":
+        return _redis_purge_namespace(ns, apply)
+    if _BACKEND == "mongodb":
+        return {"backend": "mongodb", "keys": [], "deleted": 0, "applied": bool(apply),
+                "note": "mongo cache is not org-namespaced; no _global subset to purge (deferred)"}
+    return _memory_purge_namespace(ns, apply)
+
+
 # ── Index setup ──
 
 def ensure_product_indexes():

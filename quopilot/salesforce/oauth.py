@@ -323,6 +323,19 @@ def load_org_credentials(org_id):
     return creds
 
 
+def list_org_ids():
+    """Return the org_ids of every org with stored credentials.
+
+    Used by operational sweeps (e.g. `python -m quopilot.reseed`) to re-seed each
+    active org's cache namespace under its OWN identity. Reads only the `org_id`
+    projection — never decrypts refresh tokens."""
+    return [
+        doc["org_id"]
+        for doc in get_org_credentials().find({}, {"_id": 0, "org_id": 1})
+        if doc.get("org_id")
+    ]
+
+
 def ensure_org_credentials_indexes():
     """Create indexes for org credentials collection."""
     get_org_credentials().create_index("org_id", unique=True)

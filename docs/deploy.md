@@ -174,6 +174,18 @@ fly releases                      # deploy history
 fly releases rollback             # roll back to previous release
 ```
 
+One-time convergence off the orphaned `_global` cache namespace (the confirmed
+false-negative root cause). Both are dry-run by default; pass `--apply` to act.
+Run them from inside the container (`fly ssh console`) so they see the app's
+MongoDB and cache config:
+
+```bash
+python -m quopilot.reseed              # dry-run: list active orgs to re-seed
+python -m quopilot.reseed --apply      # sync each org's namespace under its own identity
+python -m quopilot.purge_global        # dry-run: report the _global keys
+python -m quopilot.purge_global --apply  # delete only the orphaned _global entries
+```
+
 ## 10. Things to verify before going live
 
 - [ ] `PRODUCT_RULES_ENABLED=false` and `PRICING_RULES_ENABLED=false` are set
