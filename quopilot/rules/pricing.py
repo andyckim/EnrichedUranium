@@ -666,6 +666,14 @@ def process_pricing_payload(payload, org_id=None):
         payload.get("recordId"), len(lines), org_id or "global",
     )
 
+    # Fail loud, never silent: reading cached pricing rules requires a real org
+    # namespace. A falsy org_id would fall through to a `_global` read.
+    # Unreachable once the auth gate rejects no-org tokens; defense-in-depth.
+    # (See the evaluation_status contract in rules/validation.py.)
+    if not org_id:
+        log.warning("Degraded /api/explain-pricing: no org namespace — refusing _global read")
+        return {"lines": [], "evaluation_status": "degraded", "degraded_reason": "no_org"}
+
     rules = cache.load_pricing_rules(org_id=org_id)
     if not rules:
         # Lazy sync mirrors the product-rule path. Failure here propagates;

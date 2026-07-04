@@ -274,9 +274,11 @@ class ProcessPayloadTests(unittest.TestCase):
         # would otherwise try to authenticate against Salesforce when the cache
         # returns []. With sync stubbed, the second load call still gets `rules`
         # so the empty-cache → empty-result path is exercised cleanly.
+        # A real org_id is required now that process_pricing_payload fails loud
+        # on a falsy org (it would otherwise read the _global namespace).
         with patch("quopilot.rules.pricing.cache.load_pricing_rules", return_value=rules), \
              patch("quopilot.rules.pricing.sync_pricing_rules", return_value=0):
-            return process_pricing_payload(payload)
+            return process_pricing_payload(payload, org_id="00DORG")
 
     def test_rule_fires_and_traces_field_change(self):
         rule = _rule(
