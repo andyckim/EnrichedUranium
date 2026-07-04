@@ -67,26 +67,47 @@ _warmup_in_progress: set = set()
 
 
 def _do_warmup_sync(org_id):
-    """Sync validation rules + field metadata for any cold object types in this org.
-    Idempotent: per-object cache check skips already-warm entries."""
+    """Best-effort pre-warm of validation rules + field metadata for any cold
+    object types in this org. Idempotent: per-object cache check skips
+    already-warm entries.
+
+    NON-AUTHORITATIVE (PR2): this only warms the cache to shave first-request
+    latency. It is NOT the source of correctness — the request path
+    (validation._lazy_sync_load) does its own synchronous, failure-propagating
+    load, so a warmup that fails here (or never finishes) cannot make a later
+    request return a silent "all clear": that request re-syncs and, on failure,
+    returns the `degraded`/`sync_failed` marker itself. We therefore swallow
+    failures at WARNING and keep going — masking is structurally impossible, and
+    one cold object's failure must not stop warming the others.
+    """
     for object_type in config.SYNC_OBJECT_TYPES:
         if cache.load_validation_rules(object_type, org_id=org_id):
             log.debug("Cache already warm for org=%s objectType=%s — skipping", org_id, object_type)
             continue
         try:
+            # Warm BOTH facets the request path needs (rules + field metadata).
             rule_count = sync_validation_rules(object_type, org_id=org_id)
             meta_count = sync_field_metadata(object_type, org_id=org_id)
             log.info("Warmup sync complete for org=%s objectType=%s: %d rule(s), %d field(s)",
                      org_id, object_type, rule_count, meta_count)
         except Exception as e:
-            log.error("Warmup sync failed for org=%s objectType=%s: %s", org_id, object_type, e)
+            # Best-effort: the authoritative request-path load will retry and
+            # surface any real failure. Never re-raise from the warmup thread.
+            log.warning("Warmup pre-sync failed for org=%s objectType=%s (non-authoritative; "
+                        "request path will retry): %s", org_id, object_type, e)
 
 
 def _ensure_org_warmup(org_id):
-    """Spawn a background sync if any SYNC_OBJECT_TYPES is cold for this org.
-    Deduped per-org so a burst of concurrent /api/auth/me hits doesn't fan out to N
-    parallel Tooling-API floods. Safe to call from every authenticated request — the
-    precheck uses the in-process L1 cache and short-circuits when everything is warm.
+    """Spawn a background best-effort pre-warm if any SYNC_OBJECT_TYPES is cold
+    for this org. Deduped per-org so a burst of concurrent /api/auth/me hits
+    doesn't fan out to N parallel Tooling-API floods. Safe to call from every
+    authenticated request — the precheck uses the in-process L1 cache and
+    short-circuits when everything is warm.
+
+    Latency optimization only: it is fire-and-forget and NON-AUTHORITATIVE. The
+    request path never waits on this thread and re-syncs authoritatively on its
+    own (see _do_warmup_sync), so a slow or failed warmup can neither block a
+    request nor mask a request-time could-not-sync.
     """
     if not org_id:
         return

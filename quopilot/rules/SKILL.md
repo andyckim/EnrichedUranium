@@ -35,7 +35,7 @@ Same pattern as `product.py` / `pricing.py`. **Sync** (`sync_validation_rules`, 
 - `field_metadata`: label → API name.
 - `field_types`: API name → Describe `type` (drives type-aware NULLVALUE).
 
-`_get_cached_rules` / `_get_cached_label_map` lazily sync on a cache miss, so a cold object type self-heals on first request.
+`_get_cached_rules` / `_get_cached_label_map` lazily sync on a cache miss, so a cold object type self-heals on first request. They now return `(data, outcome)` (`SYNC_HIT`/`SYNC_OK`/`SYNC_FAILED`) so the caller can tell a genuine empty from a could-not-sync — see the fail-loud contract below.
 
 ## Request flow (process_payload)
 
@@ -157,15 +157,18 @@ A request must **never** silently return "no validation errors" when the backend
 - `"ok"` — rules + field metadata loaded and were evaluated; an empty error/`failing` list is a genuine clean pass. The `ok`-path shape (`explanation`/`errors`; `status`/`failing`/`at_risk`) is otherwise unchanged.
 - `"degraded"` — could-not-evaluate. Adds a machine-readable `degraded_reason` + `object_type`, `explanation`/`errors: []` (or `status: 'unknown'`, `failing: []`, `at_risk: []` for health). Marker-only — **never** customer field values or secrets. The companion extension renders a "couldn't fully check - retry/reconnect" notice off this marker (renderer change is a follow-up PR).
 
-Two guards produce `degraded`, both in `process_payload`/`process_health_payload` (mirrored in `product.process_product_error` / `pricing.process_pricing_payload`, which return `degraded`+`no_org` only):
+Three guards produce `degraded`, all in `process_payload`/`process_health_payload` (mirrored in `product.process_product_error` / `pricing.process_pricing_payload`, which return `degraded`+`no_org` only):
 
 1. **Falsy `org_id` → `no_org`.** Request-time eval refuses a `_global` read; unreachable once the auth gate rejects null-org tokens (`server/__init__.py`), kept as defense-in-depth.
-2. **Empty namespace → `_degraded_reason(rules, label_map)`.** The **field-metadata label map is the load-success proxy** (a successful Describe always returns fields):
+2. **A request-time sync that FAILED → `sync_failed` (PR2).** `_get_cached_rules`/`_get_cached_label_map` are now authoritative: they go through `_lazy_sync_load`, which returns `(data, outcome)` with `outcome ∈ {SYNC_HIT, SYNC_OK, SYNC_FAILED}`. On a cache miss it syncs synchronously; a sync that *raises* (missing/undecryptable creds, Describe/Tooling error, network) is **caught** and reported as `SYNC_FAILED` rather than escaping as a 500. `_degraded_reason(rules, label_map, rules_sync, meta_sync)` maps **any** `SYNC_FAILED` to `sync_failed` (could-not-sync dominates). So a cold org whose sync *succeeds* self-heals on the first request; one whose sync *fails* returns `degraded`/`sync_failed` — never a 500, never a silent `errors: []`.
+3. **Empty namespace with no sync failure → the PR1 label-map heuristic.** The **field-metadata label map is the load-success proxy** (a successful Describe always returns fields):
    - label map empty **and** rules empty → `no_rules_synced`
    - label map empty, rules present → `unresolved_fields`
-   - label map present → `ok` even with **zero rules** (a genuinely-0-rules object is a true clean pass, not degraded)
+   - label map present → `ok` even with **zero rules** — and this is now *trustworthy*: a `SYNC_OK` (sync completed, found nothing) + present label map is a genuine "0 rules on this object", the crisp distinction PR1 couldn't make.
 
-   Limitation: rules-empty-but-metadata-present can't distinguish "genuinely 0 rules" from "rule sync failed while metadata succeeded"; we err toward `ok` (a load demonstrably succeeded). We deliberately do NOT scan formula fields for `None` (legitimately-null fields would false-alarm). PR2's synchronous, failure-propagating sync makes this crisp.
+   We deliberately do NOT scan formula fields for `None` (legitimately-null fields would false-alarm).
+
+**Warmup is a non-authoritative pre-warmer** (`server/deps.py`): fire-and-forget latency optimization only. The request path never waits on it and re-syncs authoritatively itself, so a slow/failed warmup can neither block a request nor mask a request-time could-not-sync. **Ops convergence:** `python -m quopilot.reseed [--apply]` re-seeds each active org's namespace under its own identity; `python -m quopilot.purge_global [--apply]` deletes only the orphaned `_global:` cache entries (both dry-run-by-default).
 
 The degraded path also emits the internal FN diagnostic (`_emit_degraded_diagnostic` → `_log_evaluator_disagreement_diagnostic`), so an empty namespace surfaces as an observable disagreement instead of a silent pass — see below.
 
