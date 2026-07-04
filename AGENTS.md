@@ -35,6 +35,8 @@ quopilot/
   sanitize.py        Request-boundary input sanitizers (salesforce_id, object_type, text, oauth_token)
   subscription.py    Org subscription state (14-day trial / active) - gates the explain endpoints
   jira.py            Jira ticket creation + escalation status
+  reseed.py          Ops CLI (python -m quopilot.reseed): re-seed each active org's namespace under its own identity
+  purge_global.py    Ops CLI (python -m quopilot.purge_global): delete ONLY the orphaned _global cache entries
   server/            Flask app factory + one blueprint per domain
     __init__.py        create_app() + blueprint registration (PNA-vs-CORS order matters - see below)
     deps.py            Cross-cutting request helpers: _resolve_org_id, _check_subscription, warmup
@@ -123,6 +125,14 @@ curl -X POST 'http://localhost:5001/api/sync-pricing-rules'
 # Auth: Authorization: Bearer $WEBHOOK_SECRET.
 curl -X POST -H "Authorization: Bearer $WEBHOOK_SECRET" \
   http://localhost:5001/api/admin/cache-clear
+
+# Operational convergence (dry-run by default; --apply to act). Re-seed each
+# active org's namespace under its own identity, then purge the orphaned _global
+# cache entries. See the fail-loud/false-negative gotcha below.
+.venv/bin/python -m quopilot.reseed          # dry-run: list target orgs
+.venv/bin/python -m quopilot.reseed --apply  # actually sync each org's namespace
+.venv/bin/python -m quopilot.purge_global          # dry-run: report _global keys
+.venv/bin/python -m quopilot.purge_global --apply  # delete only _global entries
 
 # Observability
 docker compose up -d   # Prometheus on :9090, Grafana on :3000
@@ -280,7 +290,7 @@ The product's correctness *is* "does our evaluator match Salesforce?", so the re
   - **Cannot cover**: objects other than `SBQQ__Quote__c` (without extending `config.OBJECT_TYPE`), and ISNEW()-gated branches (replay always uses an existing record).
 - **`tools/triage`** - *diagnose logged disagreements.* Drains the untriaged backlog in `storage/disagreements`: re-evaluates quopilot (auto-closes if a fix already landed), guards change-detection cases that can't be reproduced from a redacted record, pattern-matches known bug classes (`patterns.py`), and only then escalates to an LLM (Sonnet 4.6) for a proposed root cause + fix. **Diagnosis only** - never writes tests or re-saves to SF. `.venv/bin/python -m tools.triage.runner`.
 
-**What the in-repo unittest suite (`tests/`) covers**: the formula engine's known SF quirks, pricing traces, `$`-globals hydration, feature-flag gating, OAuth login-env wiring, the encrypted OAuth state-cookie round-trip (`tests/test_oauth_state_cookie.py`), disagreement logging, and the Redis degrade-to-memory fallback (`tests/test_cache_redis_fallback.py`) - all hermetic, no SF/network. **What it cannot**: actual Salesforce divergence (that's the `tools/` oracles' job) and the live extension↔backend↔SF round trip (manual, against a real org + the DepletedUranium extension).
+**What the in-repo unittest suite (`tests/`) covers**: the formula engine's known SF quirks, pricing traces, `$`-globals hydration, feature-flag gating, OAuth login-env wiring, the encrypted OAuth state-cookie round-trip (`tests/test_oauth_state_cookie.py`), disagreement logging, the Redis degrade-to-memory fallback (`tests/test_cache_redis_fallback.py`), the fail-loud `evaluation_status` degraded contract (`tests/test_failloud_degraded.py`), and the operational reseed sweep + `_global`-only purge (`tests/test_reseed_purge.py`) - all hermetic, no SF/network. **What it cannot**: actual Salesforce divergence (that's the `tools/` oracles' job) and the live extension↔backend↔SF round trip (manual, against a real org + the DepletedUranium extension).
 
 ## Conventions
 
