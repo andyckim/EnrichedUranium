@@ -1,16 +1,17 @@
 """
-Salesforce authentication with in-memory token caching.
+Salesforce per-org authentication with in-memory token caching.
 
-Tokens are reused until they expire. The JWT Bearer flow issues tokens
-valid for ~2 hours; we refresh 5 minutes early to avoid mid-request expiry.
+Each org authenticates with its own OAuth refresh token (stored at login). The
+refresh-token exchange issues access tokens valid for ~2 hours; we refresh 5
+minutes early to avoid mid-request expiry. The single-org service-JWT bootstrap
+(a shared SF_USERNAME service user seeding the `_global` namespace) has been
+retired - a real org_id is now required for every authentication.
 """
 
 import logging
-import sys
 import time
 from datetime import datetime, timezone
 
-import jwt
 import requests
 
 from quopilot import config
@@ -18,95 +19,7 @@ from quopilot.storage.db import get_org_credentials
 
 log = logging.getLogger("quopilot.salesforce.auth")
 
-_cached_token = None
-_cached_instance_url = None
-_token_expires_at = 0
-
 _REFRESH_MARGIN = 300
-
-
-def get_cached_auth():
-    """Return a cached (access_token, instance_url), refreshing if needed."""
-    global _cached_token, _cached_instance_url, _token_expires_at
-
-    if _cached_token and time.time() < _token_expires_at:
-        log.debug("JWT token cache hit (expires in %ds)", int(_token_expires_at - time.time()))
-        return _cached_token, _cached_instance_url
-
-    log.info("JWT token expired or missing — authenticating via JWT Bearer flow (user=%s)", config.SF_USERNAME)
-
-    access_token, instance_url = authenticate_jwt_bearer(
-        config.SF_CLIENT_ID,
-        config.SF_USERNAME,
-        config.SF_PRIVATE_KEY_FILE,
-        config.SF_LOGIN_URL,
-    )
-
-    _cached_token = access_token
-    _cached_instance_url = instance_url
-    _token_expires_at = time.time() + 7200 - _REFRESH_MARGIN
-
-    log.info("JWT Bearer auth successful — instance_url=%s", instance_url)
-    return _cached_token, _cached_instance_url
-
-
-def authenticate(base_domain):
-    """Authenticate with Salesforce using a cached token or JWT Bearer flow."""
-    access_token = config.SF_ACCESS_TOKEN
-
-    if not access_token:
-        if not all([config.SF_CLIENT_ID, config.SF_USERNAME, config.SF_PRIVATE_KEY_FILE]):
-            print("Error: No SF_ACCESS_TOKEN set and missing one or more of:")
-            print("  SF_CLIENT_ID, SF_USERNAME, SF_PRIVATE_KEY_FILE")
-            sys.exit(1)
-
-        access_token, instance_url = get_cached_auth()
-    else:
-        instance_url = config.SF_INSTANCE_URL
-        log.debug("Using pre-configured SF_ACCESS_TOKEN")
-
-    return access_token, instance_url
-
-
-def authenticate_jwt_bearer(
-    client_id: str,
-    username: str,
-    private_key_file: str,
-    login_url: str,
-) -> tuple[str, str]:
-    """Authenticate via the OAuth 2.0 JWT Bearer flow.
-
-    Returns:
-        Tuple of (access_token, instance_url).
-    """
-    log.debug("Reading private key from %s", private_key_file)
-    with open(private_key_file, "r") as f:
-        private_key = f.read()
-
-    now = int(time.time())
-    claim_set = {
-        "iss": client_id,
-        "sub": username,
-        "aud": login_url,
-        "exp": now + 300,
-    }
-    assertion = jwt.encode(claim_set, private_key, algorithm="RS256")
-
-    token_url = f"{login_url}/services/oauth2/token"
-    log.debug("POST %s (grant_type=jwt-bearer, sub=%s)", token_url, username)
-
-    payload = {
-        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-        "assertion": assertion,
-    }
-    resp = requests.post(token_url, data=payload, timeout=30)
-    if resp.status_code != 200:
-        log.error("JWT auth failed (%d): %s", resp.status_code, resp.text)
-        raise RuntimeError(
-            f"JWT authentication failed ({resp.status_code}): {resp.text}"
-        )
-    data = resp.json()
-    return data["access_token"], data["instance_url"]
 
 
 def get_instance_url(base_domain: str) -> str:
@@ -121,9 +34,18 @@ _org_tokens: dict[str, dict] = {}  # org_id -> {"token": str, "instance_url": st
 
 def get_org_auth(org_id):
     """Return (access_token, instance_url) for a specific org using its stored
-    refresh token. Falls back to global JWT auth when org_id is None."""
+    refresh token.
+
+    A real org_id is strictly required. The org-less global-JWT fallback (single-
+    org service-user bootstrap) has been retired, so a falsy org_id is a
+    programming error and fails loud rather than authenticating as a shared
+    service identity into the `_global` namespace.
+    """
     if not org_id:
-        return get_cached_auth()
+        raise ValueError(
+            "get_org_auth requires a real org_id; the org-less global-JWT "
+            "fallback was retired with the single-org service-JWT mode"
+        )
 
     cached = _org_tokens.get(org_id)
     if cached and time.time() < cached["expires_at"]:

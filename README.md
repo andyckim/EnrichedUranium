@@ -15,7 +15,7 @@ Chrome Extension (DepletedUranium)
         +-- rules/formula.py     Tokenizer + AST parser + evaluator for Salesforce formulas
         +-- rules/validation.py   Validation rule sync, caching, and explanation
         +-- rules/product.py      CPQ product rule sync, caching, and explanation
-        +-- salesforce/auth.py    JWT Bearer + per-org OAuth refresh token auth
+        +-- salesforce/auth.py    Per-org OAuth refresh token auth + token cache
         +-- salesforce/oauth.py   OAuth 2.0 PKCE flow for end-user login
         +-- storage/cache.py      Pluggable cache (memory / MongoDB / Redis)
         +-- jira.py               Jira ticket creation and tracking
@@ -37,7 +37,7 @@ quopilot/
     product.py           CPQ product rule sync + explanation
   salesforce/
     api.py               Record fetcher + Lightning URL parser
-    auth.py              JWT Bearer auth + per-org token cache
+    auth.py              Per-org OAuth token auth + per-org token cache
     oauth.py             OAuth 2.0 PKCE + per-org refresh token storage
   storage/
     cache.py             Cache abstraction (memory / MongoDB / Redis)
@@ -65,17 +65,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 2. Generate an RSA key pair
-
-```bash
-openssl req -x509 -sha256 -nodes -days 365 -newkey rsa:2048 -keyout private.pem -out server.crt
-```
-
-Press Enter through all prompts. This produces:
-- `private.pem` -- used locally to sign JWTs
-- `server.crt` -- uploaded to the Salesforce Connected App
-
-### 3. Configure the Salesforce Connected App
+### 2. Configure the Salesforce Connected App
 
 1. In Salesforce, go to **Setup > App Manager > New Connected App**
 2. Under **API (Enable OAuth Settings)**:
@@ -85,17 +75,10 @@ Press Enter through all prompts. This produces:
      - Manage user data via APIs (`api`)
      - Perform requests at any time (`refresh_token`, `offline_access`)
      - Access unique user identifiers (`id`)
-   - Check **Enable JWT Bearer Flow** and upload `server.crt`
    - Check **Require Secret for Web Server Flow** (needed for OAuth PKCE)
 3. Save, then note the **Consumer Key** and **Consumer Secret**
 
-#### Pre-authorize users for JWT Bearer flow
-
-1. **Setup > Manage Connected Apps** > find your app > **Edit Policies**
-2. Set "Permitted Users" to **Admin approved users are pre-authorized**
-3. Under **Profiles**, add the profile of the user to authenticate as
-
-### 4. Start MongoDB
+### 3. Start MongoDB
 
 ```bash
 # macOS (Homebrew)
@@ -107,7 +90,7 @@ docker run -d -p 27017:27017 mongo
 
 MongoDB is required for user authentication (`users` collection), escalation tracking (`escalations`), and optionally for rule caching.
 
-### 5. Create .env
+### 4. Create .env
 
 ```bash
 cp .env.example .env
@@ -115,7 +98,7 @@ cp .env.example .env
 
 Edit `.env` with your values. See the [Configuration Reference](#configuration-reference) below.
 
-### 6. Run the server
+### 5. Run the server
 
 ```bash
 python -m quopilot
@@ -123,7 +106,7 @@ python -m quopilot
 
 The server starts on `http://localhost:5001`. In multi-tenant mode, rules sync lazily on each tenant's first request.
 
-### 7. Run tests
+### 6. Run tests
 
 ```bash
 python -m unittest tests.test_formula -v
@@ -137,12 +120,10 @@ All configuration is loaded from a `.env` file in the project root.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SF_CLIENT_ID` | Yes | -- | Consumer Key from the Connected App |
-| `SF_USERNAME` | No | -- | Salesforce username for JWT Bearer auth (not needed in multi-tenant mode) |
-| `SF_PRIVATE_KEY_FILE` | No | `private.pem` | Path to the RSA private key |
+| `SF_CLIENT_ID` | Yes | -- | Consumer Key from the Connected App (also the default `SF_OAUTH_CLIENT_ID`) |
 | `SF_LOGIN_URL` | No | `https://login.salesforce.com` | Use `https://test.salesforce.com` for sandbox orgs |
-| `SF_ACCESS_TOKEN` | No | -- | Skip auth entirely with a pre-existing token |
-| `SF_INSTANCE_URL` | No | -- | Override the instance URL when using `SF_ACCESS_TOKEN` |
+
+> The single-org service-JWT bootstrap (`SF_USERNAME` / `SF_PRIVATE_KEY_FILE` / `SF_ACCESS_TOKEN` / `SF_INSTANCE_URL`) has been retired; every org authenticates via its own OAuth refresh token, so those variables are no longer read.
 
 ### Salesforce OAuth (required)
 
@@ -189,7 +170,7 @@ All configuration is loaded from a `.env` file in the project root.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SYNC_OBJECT_TYPES` | No | `Account` | Comma-separated list of Salesforce object types. Used for non-tenant startup sync when running in single-org mode. |
+| `SYNC_OBJECT_TYPES` | No | `Account` | Comma-separated list of Salesforce object types to warm per org (lazy first-request warmup and `python -m quopilot.reseed`). |
 
 ## API Endpoints
 
@@ -234,7 +215,7 @@ Quopilot supports multiple Salesforce orgs (tenants) simultaneously. Each tenant
 3. All cache keys are prefixed with the org ID, so each tenant has its own isolated set of cached rules and field metadata.
 4. Rules sync lazily -- the first request from a new tenant triggers a sync from that tenant's Salesforce org into their cache namespace.
 
-**Backward compatibility:** When no `X-Salesforce-Id` header is present (e.g. direct API calls), the system falls back to the global JWT Bearer auth configured in `.env` and uses a `_global` cache namespace.
+**A real org is mandatory:** every request authenticates with a bearer session token whose verified `org` claim selects the org's cache namespace. The former org-less fallback (global JWT Bearer auth + shared `_global` cache namespace) has been removed — a request without a real org is rejected (401 `no_org`), never served from a shared drawer.
 
 **Per-org token caching:** Access tokens obtained via refresh token exchange are cached in memory for ~1h55m per org, avoiding repeated token exchanges.
 
@@ -244,8 +225,7 @@ Quopilot supports multiple Salesforce orgs (tenants) simultaneously. Each tenant
 |-------|-------|-----|
 | `invalid_grant: user hasn't approved this consumer` | Connected App not pre-authorized | Add the user's profile under Manage Connected Apps > Manage Profiles |
 | `invalid_request: refresh_token scope is required` | Missing OAuth scope | Add "Perform requests at any time (refresh_token, offline_access)" to the Connected App |
-| `invalid_grant: authentication failure` | Wrong credentials or JWT Bearer Flow not enabled | Verify Consumer Key, username, and that JWT Bearer Flow is checked |
-| `Could not deserialize key data` | Malformed private key | Regenerate with the openssl command above |
+| `invalid_grant: authentication failure` | Wrong Connected App credentials | Verify the Consumer Key and Consumer Secret match the Connected App |
 | `No stored credentials for org ...` | No user from that org has logged in via OAuth yet | A user from the org must complete the OAuth login flow first |
 | `Refresh token exchange failed` | Refresh token revoked or Connected App settings changed | User must re-authenticate via `/api/auth/login` |
 | `Required environment variable X is not set` | Missing `.env` value | Copy `.env.example` to `.env` and fill in the required values |

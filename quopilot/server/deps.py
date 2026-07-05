@@ -37,9 +37,10 @@ def _resolve_org_id():
     auth gate (server/__init__.py:_authenticate).
 
     Identity comes from a verified session token - not re-read from the request
-    here, so a client can't name an org it didn't authenticate as. g.org_id may be None
-    (the valid _global namespace). getattr guards the rare path where a handler
-    runs outside the gate (e.g. a test that doesn't set g)."""
+    here, so a client can't name an org it didn't authenticate as. g.org_id is a
+    real org for any request past the auth gate (a null-org token is rejected
+    with 401 no_org). getattr guards the rare path where a handler runs outside
+    the gate (e.g. a test that doesn't set g)."""
     from flask import g
     return getattr(g, "org_id", None)
 

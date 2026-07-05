@@ -15,9 +15,12 @@ separated from the OAuth-state-cookie key via HKDF (info label below), so the
 two credentials can never be confused even though both root in FLASK_SECRET_KEY.
 
 Claims: {sub: sf_user_id, org: organization_id, iat, exp, v}. sf_user_id and
-org_id are NOT secrets (the token is signed, not encrypted). org_id may be None
-(the valid _global namespace) and is carried faithfully. 'v' is a forward-compat
-epoch seam for hard revocation - dormant in v1 (see verify_session_token).
+org_id are NOT secrets (the token is signed, not encrypted). This codec is a
+pure serializer: a None org_id is carried faithfully through mint/verify. It is
+the auth gate (server/__init__.py) that rejects a null-org token with 401 no_org
+- a real org is required everywhere downstream (the `_global` fallback is
+retired). 'v' is a forward-compat epoch seam for hard revocation - dormant in v1
+(see verify_session_token).
 """
 
 import logging

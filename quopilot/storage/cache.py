@@ -14,9 +14,11 @@ _try_redis): the service stays up - slower, per-worker, lazy-syncing from
 Salesforce, and TTL-bounded - instead of returning 500s. Losing Redis is a
 performance event, never an outage.
 
-All backends expose the same interface. Every public function accepts an
-optional org_id parameter for multi-tenant isolation. When org_id is None,
-the "_global" namespace is used for backward compatibility.
+All backends expose the same interface. Every public function requires an
+org_id for multi-tenant isolation. A real org is mandatory: the retired
+single-org/_global fallback silently read the wrong (or an empty) namespace,
+which was the confirmed false-negative root cause, so a falsy org_id now raises
+at the cache boundary (_ns) rather than resolving to a shared drawer.
 """
 
 import json
@@ -37,11 +39,22 @@ _TTL = int(getattr(config, "CACHE_TTL", "3600"))
 # Haiku call every hour would defeat the cache.
 _LLM_EXPLAIN_TTL = 30 * 24 * 60 * 60  # 30 days
 
-_GLOBAL_NS = "_global"
-
 
 def _ns(org_id):
-    return org_id or _GLOBAL_NS
+    """Resolve an org_id to its cache namespace.
+
+    A real org is strictly required. The single-org/_global fallback has been
+    retired: silently mapping a falsy org_id to a shared `_global` drawer let an
+    authenticated request read the wrong (or an empty) namespace - the confirmed
+    false-negative root cause. A falsy org_id at this boundary is a programming
+    error and fails loud rather than degrading into cross-tenant/empty reads.
+    """
+    if not org_id:
+        raise ValueError(
+            "cache access requires a real org_id; the _global fallback was "
+            "retired with the single-org service-JWT mode"
+        )
+    return org_id
 
 
 # ── In-memory backend ──
@@ -232,7 +245,7 @@ def _l1_evict(*keys):
 
 # ── Product rules ──
 
-def store_product_rules(rules, org_id=None):
+def store_product_rules(rules, org_id):
     """Replace all cached product rules."""
     ns = _ns(org_id)
     log.debug("Storing %d product rule(s) [backend=%s, ns=%s]", len(rules), _BACKEND, ns)
@@ -249,7 +262,7 @@ def store_product_rules(rules, org_id=None):
         _touch(f"{ns}:product_rules")
 
 
-def load_product_rules(org_id=None):
+def load_product_rules(org_id):
     """Return all cached product rules, or empty list if cache is cold/expired."""
     ns = _ns(org_id)
     if _BACKEND == "mongodb":
@@ -274,7 +287,7 @@ def load_product_rules(org_id=None):
 
 # ── Pricing rules ──
 
-def store_pricing_rules(rules, org_id=None):
+def store_pricing_rules(rules, org_id):
     """Replace all cached pricing rules. Mirrors store_product_rules — full
     replace on every sync, since we re-fetch the complete set."""
     ns = _ns(org_id)
@@ -291,7 +304,7 @@ def store_pricing_rules(rules, org_id=None):
         _touch(f"{ns}:pricing_rules")
 
 
-def load_pricing_rules(org_id=None):
+def load_pricing_rules(org_id):
     """Return all cached pricing rules, or empty list if cache is cold/expired."""
     ns = _ns(org_id)
     if _BACKEND == "mongodb":
@@ -316,7 +329,7 @@ def load_pricing_rules(org_id=None):
 
 # ── Validation rules ──
 
-def store_validation_rules(object_type, rules, org_id=None):
+def store_validation_rules(object_type, rules, org_id):
     """Replace cached validation rules for an object type."""
     ns = _ns(org_id)
     log.debug("Storing %d validation rule(s) for %s [backend=%s, ns=%s]", len(rules), object_type, _BACKEND, ns)
@@ -349,7 +362,7 @@ def store_validation_rules(object_type, rules, org_id=None):
         _touch(f"{ns}:validation_rules_by_name:{object_type}")
 
 
-def load_validation_rules(object_type, org_id=None):
+def load_validation_rules(object_type, org_id):
     """Return cached validation rules for an object type, or empty list."""
     ns = _ns(org_id)
     if _BACKEND == "mongodb":
@@ -372,7 +385,7 @@ def load_validation_rules(object_type, org_id=None):
         return rules
 
 
-def load_rules_by_messages(object_type, messages, org_id=None):
+def load_rules_by_messages(object_type, messages, org_id):
     """Return cached validation rules whose error_message matches any of the given messages.
 
     Uses a pre-built message→name index at lookup time so no rule scanning is needed.
@@ -408,7 +421,7 @@ def load_rules_by_messages(object_type, messages, org_id=None):
         return matched
 
 
-def load_prior_field_index(object_type, org_id=None):
+def load_prior_field_index(object_type, org_id):
     """Return the union of fields referenced by PRIORVALUE/ISCHANGED across all rules
     for this object type. Empty list if no rules need prior values.
 
@@ -432,7 +445,7 @@ def load_prior_field_index(object_type, org_id=None):
         return list(_mem[ns]["prior_field_index"].get(object_type, []))
 
 
-def load_formula_field_index(object_type, org_id=None):
+def load_formula_field_index(object_type, org_id):
     """Return the union of EVERY field API name referenced by any rule's formula
     for this object type. Used to hydrate fields the page-scraped payload may be
     missing (off-layout fields, hidden sections) before evaluation.
@@ -457,7 +470,7 @@ def load_formula_field_index(object_type, org_id=None):
         return list(_mem[ns]["formula_field_index"].get(object_type, []))
 
 
-def load_global_ref_index(object_type, org_id=None):
+def load_global_ref_index(object_type, org_id):
     """Return the union of every $-reference path referenced by any rule's
     formula for this object type, as dotted SF notation
     (e.g. "Setup.Bypass__c.Bypass_Validation__c", "User.ProfileId").
@@ -487,7 +500,7 @@ def load_global_ref_index(object_type, org_id=None):
 
 # ── Field metadata ──
 
-def store_field_metadata(object_type, label_to_api, org_id=None):
+def store_field_metadata(object_type, label_to_api, org_id):
     """Replace cached field metadata (label -> API name map) for an object type."""
     ns = _ns(org_id)
     log.debug("Storing %d field metadata entries for %s [backend=%s, ns=%s]", len(label_to_api), object_type, _BACKEND, ns)
@@ -503,7 +516,7 @@ def store_field_metadata(object_type, label_to_api, org_id=None):
         _touch(f"{ns}:field_metadata:{object_type}")
 
 
-def load_field_metadata(object_type, org_id=None):
+def load_field_metadata(object_type, org_id):
     """Return cached label -> API name map for an object type, or empty dict."""
     ns = _ns(org_id)
     if _BACKEND == "mongodb":
@@ -526,7 +539,7 @@ def load_field_metadata(object_type, org_id=None):
         return meta
 
 
-def store_field_types(object_type, api_to_type, org_id=None):
+def store_field_types(object_type, api_to_type, org_id):
     """Replace cached field-type map (api_name -> Describe `type`) for an object type.
 
     Used by the evaluator's ingress coercion to decide which empty fields
@@ -547,7 +560,7 @@ def store_field_types(object_type, api_to_type, org_id=None):
         _touch(f"{ns}:field_types:{object_type}")
 
 
-def load_field_types(object_type, org_id=None):
+def load_field_types(object_type, org_id):
     """Return cached api_name -> Describe `type` map for an object type, or empty dict."""
     ns = _ns(org_id)
     if _BACKEND == "mongodb":
@@ -564,7 +577,7 @@ def load_field_types(object_type, org_id=None):
         return dict(_mem[ns]["field_types"].get(object_type, {}))
 
 
-def get_cached_object_types(org_id=None):
+def get_cached_object_types(org_id):
     """Return list of object types that have cached field metadata."""
     ns = _ns(org_id)
     if _BACKEND == "mongodb":
@@ -595,7 +608,7 @@ def get_cached_object_types(org_id=None):
 # per-org eviction possible later. Memory backend is a no-op: the in-process
 # L1 dict in formula.py already covers that case.
 
-def load_llm_explanation(cache_key, org_id=None):
+def load_llm_explanation(cache_key, org_id):
     """Return cached LLM explanation dict {description, fix, target_field}, or None."""
     if _BACKEND == "redis":
         # On Redis failure, degrade to the memory backend's behavior (None);
@@ -607,7 +620,7 @@ def load_llm_explanation(cache_key, org_id=None):
     return None
 
 
-def store_llm_explanation(cache_key, explanation, org_id=None):
+def store_llm_explanation(cache_key, explanation, org_id):
     """Persist an LLM explanation by content-hash key. No-op on memory backend."""
     if _BACKEND == "redis":
         # On Redis failure, degrade to the memory backend's behavior (no-op).
@@ -615,75 +628,6 @@ def store_llm_explanation(cache_key, explanation, org_id=None):
         return
     if _BACKEND == "mongodb":
         return _mongo_store_llm_explanation(cache_key, explanation, org_id)
-
-
-# ── Operational: scoped purge of the orphaned _global namespace ──
-# The _global namespace held pre-multitenant seed data that active orgs must NOT
-# fall back to (the confirmed false-negative root cause). This purges ONLY the
-# _global-namespaced entries — never a blanket flush. The _global namespace
-# itself is retired in PR3; this just clears its stale data so it can't be read.
-
-def _l1_purge_org(org_id):
-    """Evict every L1 entry for one org namespace. L1 keys are
-    (facet, org_id, object_type) tuples; org_id=None is the _global namespace."""
-    with _l1_lock:
-        doomed = [k for k in _l1 if isinstance(k, tuple) and len(k) >= 2 and k[1] == org_id]
-        for k in doomed:
-            _l1.pop(k, None)
-            _l1_ts.pop(k, None)
-    return len(doomed)
-
-
-def _redis_purge_namespace(ns, apply):
-    r = _get_redis()
-    keys = sorted(r.keys(ns + ":*"))
-    deleted = 0
-    if apply and keys:
-        deleted = r.delete(*keys)
-        _l1_purge_org(None)  # ns is _GLOBAL_NS => org_id None
-    return {"backend": "redis", "keys": keys, "deleted": deleted, "applied": bool(apply)}
-
-
-def _memory_purge_namespace(ns, apply):
-    with _lock:
-        ts_keys = sorted(k for k in _mem_ts if k.startswith(ns + ":"))
-        present = ns in _mem
-        deleted = 0
-        if apply:
-            if present:
-                _mem.pop(ns, None)
-            for k in ts_keys:
-                _mem_ts.pop(k, None)
-            _l1_purge_org(None)
-            deleted = len(ts_keys)
-    return {"backend": "memory", "keys": ts_keys, "namespace_present": present,
-            "deleted": deleted, "applied": bool(apply)}
-
-
-def purge_global_namespace(apply=False):
-    """Delete ONLY the orphaned _global-namespaced cache entries.
-
-    Dry-run by default (apply=False): reports the keys that WOULD be deleted and
-    removes nothing. With apply=True, deletes just the `_global:` entries (Redis)
-    or the `_global` namespace dicts (memory) and evicts the matching L1 entries.
-    Never a blanket flush.
-
-    Returns a summary dict {backend, keys, deleted, applied, ...}. On the redis
-    backend this deliberately does NOT route through the degrade-to-memory path:
-    an operational purge must fail loudly if it can't reach the Redis it is meant
-    to clean, rather than silently no-op.
-
-    The mongodb cache backend is not org-namespaced (org_id hardening is a later
-    PR), so there is no `_global` subset to purge there — reported as
-    not-applicable, nothing deleted.
-    """
-    ns = _GLOBAL_NS
-    if _BACKEND == "redis":
-        return _redis_purge_namespace(ns, apply)
-    if _BACKEND == "mongodb":
-        return {"backend": "mongodb", "keys": [], "deleted": 0, "applied": bool(apply),
-                "note": "mongo cache is not org-namespaced; no _global subset to purge (deferred)"}
-    return _memory_purge_namespace(ns, apply)
 
 
 # ── Index setup ──
