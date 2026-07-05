@@ -19,7 +19,7 @@ Unresolvable errors escalate to Jira. Explanations the deterministic engine can'
 - **MongoDB** (`pymongo`) - users, org credentials, subscriptions, escalations, append-only event/feedback/disagreement logs, and optionally rule cache.
 - **Redis** (optional) - shared multi-worker cache, tenant-namespaced.
 - **Anthropic** (`anthropic`) - Haiku 4.5 for per-branch explanation fallback; Sonnet 4.6 in the offline triage tool.
-- **Salesforce** - Tooling API (rule metadata), REST API (record state / Describe), OAuth2 PKCE (end-user login) + JWT Bearer (global fallback).
+- **Salesforce** - Tooling API (rule metadata), REST API (record state / Describe), OAuth2 PKCE (end-user login) + per-org refresh-token exchange (the retired JWT Bearer global fallback is gone; a real org is required).
 - **Jira Cloud** - escalation tickets. **Prometheus/Grafana** (`prometheus-client`, `docker-compose.yml`) - metrics.
 - **MCP** (`mcp`) - the per-rule replay tool exposes an MCP server (`.mcp.json`) so an LLM session can drive convergence testing.
 - Tooling: **ruff** (lint) + **mypy** (type-check), wired into CI (`.github/workflows/tests.yml`). No autoformatter - match surrounding style.
@@ -59,7 +59,7 @@ quopilot/
       tokenizer.py ast.py parser.py evaluator.py describer.py branches.py llm.py github.py
   salesforce/
     api.py             Record fetch + Lightning URL parsing; API_VERSION
-    auth.py            JWT Bearer + per-org token cache (get_org_auth)
+    auth.py            Per-org refresh-token exchange + per-org token cache (get_org_auth)
     oauth.py           OAuth PKCE + per-org refresh-token storage
   storage/
     cache.py           Pluggable cache (memory / mongodb / redis) - the load_*/store_* dispatch
