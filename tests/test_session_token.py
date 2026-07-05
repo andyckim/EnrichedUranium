@@ -27,8 +27,11 @@ class MintVerifyRoundTripTests(unittest.TestCase):
         self.assertEqual(claims, {"sf_user_id": "005AAA", "org_id": "00DAAA"})
 
     def test_round_trip_preserves_none_org(self):
-        # org_id=None is the valid _global namespace - it must survive the round
-        # trip as None, not be dropped or coerced to a string.
+        # The codec is a pure serializer: a None org must survive the round trip
+        # as None (not dropped or coerced to a string). Rejecting a null-org
+        # token is the auth gate's job (401 no_org), not the codec's - a real org
+        # is required everywhere downstream now that the `_global` fallback is
+        # retired, but the token layer still carries None faithfully.
         token = session_token.mint_session_token("005AAA", None)
         claims = session_token.verify_session_token(token)
         self.assertEqual(claims, {"sf_user_id": "005AAA", "org_id": None})

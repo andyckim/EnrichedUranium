@@ -68,7 +68,7 @@ def _scope_fields_to_rule(all_fields, rule, object_type, org_id):
             log.info(
                 "Jira escalation: rule='%s' fields unresolved (object=%s org=%s); "
                 "omitting field-value table, %d scraped field(s) dropped",
-                rule, object_type, org_id or "_global", len(all_fields),
+                rule, object_type, org_id, len(all_fields),
             )
         return []
     label_map = cache.load_field_metadata(object_type, org_id=org_id) or {}

@@ -1,9 +1,9 @@
 """Operational: re-seed each active org's cache namespace from Salesforce.
 
 Sweeps `org_credentials` and syncs `config.SYNC_OBJECT_TYPES` (validation rules
-+ field metadata) for each org under that org's OWN identity, so no active org
-depends on orphaned `_global` data — the confirmed false-negative root cause the
-FN-fix series closes.
++ field metadata) for each org under that org's OWN identity, so every active
+org's namespace is warm — the confirmed false-negative root cause the FN-fix
+series closes (the shared `_global` namespace it once fell back to is retired).
 
 Dry-run by default (lists the orgs it WOULD sync, hits nothing); pass --apply to
 actually run the syncs. One org's failure is logged and the sweep continues to

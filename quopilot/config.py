@@ -25,12 +25,13 @@ def _optional(name, default=""):
     return os.getenv(name, default)
 
 
-# ── Salesforce JWT Bearer flow ──
-SF_ACCESS_TOKEN = _optional("SF_ACCESS_TOKEN")
-SF_INSTANCE_URL = _optional("SF_INSTANCE_URL")
+# ── Salesforce connected app ──
+# SF_CLIENT_ID is the connected-app consumer key; it doubles as the default
+# SF_OAUTH_CLIENT_ID below. SF_LOGIN_URL is the login endpoint a refresh-token
+# exchange falls back to when the stored per-org login_url is absent (legacy
+# docs). The single-org service-JWT bootstrap (SF_USERNAME / SF_PRIVATE_KEY_FILE
+# / SF_ACCESS_TOKEN) has been retired; every auth is now a per-org OAuth refresh.
 SF_CLIENT_ID = _require("SF_CLIENT_ID")
-SF_USERNAME = _optional("SF_USERNAME")
-SF_PRIVATE_KEY_FILE = _optional("SF_PRIVATE_KEY_FILE", "private.pem")
 SF_LOGIN_URL = _optional("SF_LOGIN_URL", "https://login.salesforce.com")
 
 # ── GitHub (fallback rule source) ──

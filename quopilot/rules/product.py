@@ -281,13 +281,13 @@ def process_product_error(payload, org_id=None, salesforce_user_id=None):
 
     log.info("Processing product error: '%s' (org=%s)", error_message[:80], org_id or "global")
 
-    # Fail loud, never silent: reading cached rules requires a real org
-    # namespace. A falsy org_id would fall through to a `_global` read and could
-    # silently match nothing. Unreachable once the auth gate rejects no-org
-    # tokens; defense-in-depth. (See the evaluation_status contract in
-    # rules/validation.py.)
+    # Fail loud, never silent: reading cached rules requires a real org. The
+    # cache boundary (cache._ns) raises on a falsy org_id; this guard returns a
+    # graceful degraded result instead of a 500. Unreachable once the auth gate
+    # rejects no-org tokens; defense-in-depth. (See the evaluation_status
+    # contract in rules/validation.py.)
     if not org_id:
-        log.warning("Degraded /api/explain-product-error: no org namespace — refusing _global read")
+        log.warning("Degraded /api/explain-product-error: no org — cache access requires a real org")
         return {"errors": [], "evaluation_status": "degraded", "degraded_reason": "no_org"}
 
     rules = cache.load_product_rules(org_id=org_id)

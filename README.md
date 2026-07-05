@@ -137,12 +137,10 @@ All configuration is loaded from a `.env` file in the project root.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SF_CLIENT_ID` | Yes | -- | Consumer Key from the Connected App |
-| `SF_USERNAME` | No | -- | Salesforce username for JWT Bearer auth (not needed in multi-tenant mode) |
-| `SF_PRIVATE_KEY_FILE` | No | `private.pem` | Path to the RSA private key |
+| `SF_CLIENT_ID` | Yes | -- | Consumer Key from the Connected App (also the default `SF_OAUTH_CLIENT_ID`) |
 | `SF_LOGIN_URL` | No | `https://login.salesforce.com` | Use `https://test.salesforce.com` for sandbox orgs |
-| `SF_ACCESS_TOKEN` | No | -- | Skip auth entirely with a pre-existing token |
-| `SF_INSTANCE_URL` | No | -- | Override the instance URL when using `SF_ACCESS_TOKEN` |
+
+> The single-org service-JWT bootstrap (`SF_USERNAME` / `SF_PRIVATE_KEY_FILE` / `SF_ACCESS_TOKEN` / `SF_INSTANCE_URL`) has been retired; every org authenticates via its own OAuth refresh token, so those variables are no longer read.
 
 ### Salesforce OAuth (required)
 
@@ -234,7 +232,7 @@ Quopilot supports multiple Salesforce orgs (tenants) simultaneously. Each tenant
 3. All cache keys are prefixed with the org ID, so each tenant has its own isolated set of cached rules and field metadata.
 4. Rules sync lazily -- the first request from a new tenant triggers a sync from that tenant's Salesforce org into their cache namespace.
 
-**Backward compatibility:** When no `X-Salesforce-Id` header is present (e.g. direct API calls), the system falls back to the global JWT Bearer auth configured in `.env` and uses a `_global` cache namespace.
+**A real org is mandatory:** every request authenticates with a bearer session token whose verified `org` claim selects the org's cache namespace. The former org-less fallback (global JWT Bearer auth + shared `_global` cache namespace) has been removed — a request without a real org is rejected (401 `no_org`), never served from a shared drawer.
 
 **Per-org token caching:** Access tokens obtained via refresh token exchange are cached in memory for ~1h55m per org, avoiding repeated token exchanges.
 

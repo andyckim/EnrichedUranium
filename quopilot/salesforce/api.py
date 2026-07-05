@@ -1,17 +1,14 @@
 """
 Fetch a Salesforce record as JSON given a Lightning URL.
 
-Usage:
-    python -m quopilot.salesforce.api <lightning_url>
+Record fetches are performed on behalf of a specific org via a bearer access
+token the caller has already obtained from get_org_auth(org_id); this module
+holds only the REST call itself and the Lightning-URL parser.
 """
 
-import json
 import re
-import sys
 
 import requests
-
-from quopilot.salesforce import auth
 
 API_VERSION = "v62.0"
 
@@ -67,29 +64,3 @@ def fetch_record(
         )
 
     return resp.json()
-
-
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python -m quopilot.salesforce.api <lightning_url> [field1,field2,...]")
-        sys.exit(1)
-
-    lightning_url = sys.argv[1]
-    fields = sys.argv[2].split(",") if len(sys.argv) > 2 else None
-
-    base_domain, object_type, record_id = parse_lightning_url(lightning_url)
-    print(f"Object:    {object_type}")
-    print(f"Record ID: {record_id}")
-    print(f"Domain:    {base_domain}")
-    print()
-
-    access_token, instance_url = auth.authenticate(base_domain)
-
-    if fields:
-        print(f"Fetching fields: {', '.join(fields)}")
-    else:
-        print("Fetching all accessible fields...")
-
-    record = fetch_record(instance_url, access_token, object_type, record_id, fields)
-    print()
-    print(json.dumps(record, indent=2, default=str))

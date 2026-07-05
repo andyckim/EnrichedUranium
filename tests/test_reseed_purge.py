@@ -1,26 +1,20 @@
-"""Operational tooling for converging prod off the orphaned _global namespace:
+"""Operational tooling for keeping every active org's cache namespace warm:
 
-  - quopilot.reseed        — sweep active orgs and sync each under its OWN
-                             identity (rules + field metadata). One org's failure
-                             must not abort the sweep. Dry-run hits nothing.
-  - quopilot.purge_global  — scoped, dry-run-by-default deletion of ONLY the
-                             _global-namespaced cache entries (never a flush).
+  - quopilot.reseed  — sweep active orgs and sync each under its OWN identity
+                       (rules + field metadata). One org's failure must not abort
+                       the sweep. Dry-run hits nothing.
 
-These are hermetic: reseed patches the sync/list functions (no SF/Mongo), and
-purge runs against the in-memory cache backend.
+The old `quopilot.purge_global` companion (scoped deletion of the `_global`
+namespace) is gone: the `_global` namespace itself was retired with the single-
+org service-JWT mode, so there is nothing left to purge.
+
+These are hermetic: reseed patches the sync/list functions (no SF/Mongo).
 """
 
 import unittest
 from unittest.mock import call, patch
 
 from quopilot import reseed
-from quopilot.storage import cache
-
-_RULE = {
-    "name": "Max_Discount",
-    "formula": "SBQQ__Discount__c > 50",
-    "error_message": "Discount cannot exceed 50%.",
-}
 
 
 class ReseedSweepTests(unittest.TestCase):
@@ -63,48 +57,6 @@ class ReseedSweepTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         sv.assert_not_called()
         sm.assert_not_called()
-
-
-class PurgeGlobalTests(unittest.TestCase):
-    """Purge removes ONLY the _global entries; dry-run deletes nothing; a real
-    org's namespace is left intact."""
-
-    def setUp(self):
-        if cache._BACKEND != "memory":
-            self.skipTest("purge memory-backend assertions require CACHE_BACKEND=memory")
-
-    def test_dry_run_reports_and_deletes_nothing(self):
-        cache.store_validation_rules("SBQQ__Quote__c", [_RULE], org_id=None)        # _global
-        cache.store_validation_rules("SBQQ__Quote__c", [_RULE], org_id="realorg1")  # real org
-
-        summary = cache.purge_global_namespace(apply=False)
-
-        self.assertFalse(summary["applied"])
-        self.assertEqual(summary["deleted"], 0)
-        self.assertTrue(any(k.startswith("_global:") for k in summary["keys"]))
-        # Nothing removed.
-        self.assertTrue(cache.load_validation_rules("SBQQ__Quote__c", org_id=None))
-        self.assertTrue(cache.load_validation_rules("SBQQ__Quote__c", org_id="realorg1"))
-
-    def test_apply_removes_only_global(self):
-        cache.store_validation_rules("SBQQ__Quote__c", [_RULE], org_id=None)
-        cache.store_validation_rules("SBQQ__Quote__c", [_RULE], org_id="realorg2")
-
-        summary = cache.purge_global_namespace(apply=True)
-
-        self.assertTrue(summary["applied"])
-        self.assertGreater(summary["deleted"], 0)
-        # _global gone, real org intact — never a blanket flush.
-        self.assertFalse(cache.load_validation_rules("SBQQ__Quote__c", org_id=None))
-        self.assertTrue(cache.load_validation_rules("SBQQ__Quote__c", org_id="realorg2"))
-
-    def test_purge_main_dry_run_by_default(self):
-        cache.store_validation_rules("SBQQ__Quote__c", [_RULE], org_id=None)
-        from quopilot import purge_global
-        rc = purge_global.main([])  # no --apply
-        self.assertEqual(rc, 0)
-        # Still present after a dry-run main().
-        self.assertTrue(cache.load_validation_rules("SBQQ__Quote__c", org_id=None))
 
 
 if __name__ == "__main__":

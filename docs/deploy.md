@@ -32,7 +32,6 @@ Each `fly secrets set` call triggers a redeploy. To batch them:
 ```bash
 fly secrets set \
   SF_CLIENT_ID="<connected-app-consumer-key>" \
-  SF_USERNAME="<integration-user@yourorg.com>" \
   SF_OAUTH_CLIENT_ID="<connected-app-consumer-key>" \
   SF_OAUTH_CLIENT_SECRET="<connected-app-consumer-secret>" \
   SF_OAUTH_REDIRECT_URI="https://<app-name>.fly.dev/api/auth/callback" \
@@ -85,19 +84,12 @@ To rotate, set `SF_TOKEN_ENC_KEY="<new-key>,<old-key>"` (newest first): new
 writes use the new key while old ciphertext still decrypts; drop the old key
 once every org has re-authenticated under the new one.
 
-### The JWT signing key
+### No JWT signing key
 
-`quopilot/salesforce/auth.py` reads the JWT key from a file at the path
-`SF_PRIVATE_KEY_FILE` points to. We never commit the key, never put it in
-the image — `quopilot/wsgi.py` writes it to disk at startup from a secret env
-var:
-
-```bash
-fly secrets set SF_PRIVATE_KEY="$(cat path/to/production-private.pem)"
-```
-
-The wsgi entry point writes this to `private.pem` in the container's working
-directory with mode 0600 before the rest of the app boots.
+The single-org service-JWT bootstrap has been retired. Every org authenticates
+with its own OAuth refresh token (captured at login), so there is no shared
+`SF_PRIVATE_KEY`/`SF_USERNAME` service identity to provision — those secrets are
+no longer read and don't need to be set.
 
 ## 4. Configure the Salesforce Connected App callback
 
@@ -174,17 +166,18 @@ fly releases                      # deploy history
 fly releases rollback             # roll back to previous release
 ```
 
-One-time convergence off the orphaned `_global` cache namespace (the confirmed
-false-negative root cause). Both are dry-run by default; pass `--apply` to act.
-Run them from inside the container (`fly ssh console`) so they see the app's
-MongoDB and cache config:
+Warm each active org's cache namespace (e.g. after a cold deploy). Dry-run by
+default; pass `--apply` to act. Run it from inside the container (`fly ssh
+console`) so it sees the app's MongoDB and cache config:
 
 ```bash
 python -m quopilot.reseed              # dry-run: list active orgs to re-seed
 python -m quopilot.reseed --apply      # sync each org's namespace under its own identity
-python -m quopilot.purge_global        # dry-run: report the _global keys
-python -m quopilot.purge_global --apply  # delete only the orphaned _global entries
 ```
+
+(The former `quopilot.purge_global` tool is gone — the `_global` namespace it
+cleaned was removed with the single-org service-JWT mode, so there is nothing
+left to purge.)
 
 ## 10. Things to verify before going live
 

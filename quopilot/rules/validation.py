@@ -612,7 +612,7 @@ def _log_evaluator_disagreement_diagnostic(record, rules, error_messages, is_new
         # namespace) key on the record fingerprint alone so a could-not-evaluate
         # org doesn't write a fresh FN row on every single request.
         suffix = hash(next(iter(error_messages))) if error_messages else "no-sf-msg"
-        dedup_key = f"FN:{org_id or '_global'}:{object_type}:{record_id}:" \
+        dedup_key = f"FN:{org_id}:{object_type}:{record_id}:" \
                     f"{_record_fingerprint(record)}:{suffix}"
 
     # Referenced-field union of the candidate rules — the values the FN
@@ -693,7 +693,7 @@ def report_save_completed(*, org_id, object_type, record_id,
         return None
 
     rule_names = [e.get('rule') for e in entry['failing'] if e.get('rule')]
-    dedup_key = f"FP:{org_id or '_global'}:{object_type}:{record_id}:" \
+    dedup_key = f"FP:{org_id}:{object_type}:{record_id}:" \
                 f"{entry['record_fingerprint']}"
 
     # The FP record_state is the health-check record; the involved rules are
@@ -860,13 +860,13 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
 
     error_messages = {m.strip() for m in payload.get("errorMessages", []) if m and m.strip()}
 
-    # Fail loud, never silent: request-time evaluation requires a real org
-    # namespace. A falsy org_id would fall through to a `_global` read (the
-    # confirmed false negative). Unreachable once the auth gate rejects no-org
-    # tokens, but kept as defense-in-depth so no path can produce a silent clean
-    # pass by reading the wrong namespace.
+    # Fail loud, never silent: request-time evaluation requires a real org.
+    # The cache boundary (cache._ns) now raises on a falsy org_id, so this guard
+    # turns that programming-error case into a graceful degraded result instead
+    # of a raw 500. Unreachable once the auth gate rejects no-org tokens, but
+    # kept as defense-in-depth so no path can produce a silent clean pass.
     if not org_id:
-        log.warning("Degraded /api/explain: no org namespace for %s — refusing _global read", object_type)
+        log.warning("Degraded /api/explain: no org for %s — cache access requires a real org", object_type)
         return _degraded_explain_result(object_type, DEGRADED_NO_ORG)
 
     ctx = _prepare_evaluation_context(payload, org_id)
@@ -989,10 +989,11 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
     log.info("Health check: objectType=%s recordId=%s (org=%s)",
              object_type, payload.get("recordId"), org_id or "global")
 
-    # Fail loud, never silent (see process_payload). A falsy org_id would read
-    # the `_global` namespace and return a false 'green'.
+    # Fail loud, never silent (see process_payload). A falsy org_id would raise
+    # at the cache boundary; this guard returns a degraded result (not a false
+    # 'green') instead.
     if not org_id:
-        log.warning("Degraded /api/quote-health: no org namespace for %s — refusing _global read", object_type)
+        log.warning("Degraded /api/quote-health: no org for %s — cache access requires a real org", object_type)
         return _degraded_health_result(object_type, DEGRADED_NO_ORG)
 
     rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
