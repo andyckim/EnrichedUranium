@@ -134,6 +134,13 @@ QUOTE_HEALTH_ENABLED  = _optional("QUOTE_HEALTH_ENABLED",  "true").lower() == "t
 PRODUCT_RULES_ENABLED = _optional("PRODUCT_RULES_ENABLED", "true").lower() == "true"
 PRICING_RULES_ENABLED = _optional("PRICING_RULES_ENABLED", "true").lower() == "true"
 
+# Off-by-default diagnostic logging for the /api/quote-health pipeline. When
+# true, the request emits verbose `quote-health:` INFO lines (received payload,
+# fetched rule names, field resolution, outcome). MUST stay false in production:
+# the scraped-field-values line logs raw customer PII, and prod runs at
+# LOG_LEVEL=INFO, so these would otherwise fire and leak into prod logs.
+QUOTE_HEALTH_DEBUG_LOG = _optional("QUOTE_HEALTH_DEBUG_LOG", "false").lower() == "true"
+
 # ── Salesforce OAuth (end-user login) ──
 SF_OAUTH_CLIENT_ID = _optional("SF_OAUTH_CLIENT_ID") or SF_CLIENT_ID
 SF_OAUTH_CLIENT_SECRET = _require("SF_OAUTH_CLIENT_SECRET")
