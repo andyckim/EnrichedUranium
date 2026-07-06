@@ -983,21 +983,55 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
     """
     object_type = payload.get("objectType")
     if not object_type:
+        log.info("quote-health: received payload with no objectType (org=%s) — returning empty green",
+                 org_id or "global")
         return {"status": "green", "failing": [], "at_risk": [],
                 "evaluation_status": EVALUATION_OK}
 
     log.info("Health check: objectType=%s recordId=%s (org=%s)",
              object_type, payload.get("recordId"), org_id or "global")
 
+    # Diagnostic visibility into a single quote-health request (greppable prefix
+    # `quote-health:`). Logging only - no behavior/response-shape change.
+    scraped_fields = {f.get("label"): f.get("value")
+                      for f in payload.get("allFields", []) if f.get("label")}
+    extension_error_messages = [m for m in payload.get("errorMessages", []) if m]
+    log.info("quote-health: received payload org=%s objectType=%s recordId=%s fields=%d errorMessages=%d",
+             org_id or "global", object_type, payload.get("recordId"),
+             len(scraped_fields), len(extension_error_messages))
+    log.info("quote-health: scraped field values=%r", scraped_fields)
+    if extension_error_messages:
+        log.info("quote-health: extension error messages=%r", extension_error_messages)
+
     # Fail loud, never silent (see process_payload). A falsy org_id would raise
     # at the cache boundary; this guard returns a degraded result (not a false
     # 'green') instead.
     if not org_id:
         log.warning("Degraded /api/quote-health: no org for %s — cache access requires a real org", object_type)
+        log.info("quote-health: outcome evaluation_status=degraded degraded_reason=%s objectType=%s",
+                 DEGRADED_NO_ORG, object_type)
         return _degraded_health_result(object_type, DEGRADED_NO_ORG)
 
     rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
+    rule_names = [r.get('name') for r in rules]
+    if rules:
+        log.info("quote-health: loaded %d validation rule(s) for %s [org=%s]: %s",
+                 len(rules), object_type, org_id, rule_names)
+    else:
+        log.warning("quote-health: loaded 0 validation rules for %s [org=%s] "
+                    "(rules_sync=%s) - nothing to evaluate against", object_type, org_id, rules_sync)
+
     ctx = _prepare_evaluation_context(payload, org_id)
+
+    # Did the scraped labels resolve to API names via the label→API map? Rules
+    # reference API names, so an unresolved key means the rule never sees that
+    # value (a common cause of a missed error / false 'green').
+    resolved = [lbl for lbl in scraped_fields if lbl in ctx.label_map]
+    unresolved = [lbl for lbl in scraped_fields if lbl not in ctx.label_map]
+    log.info("quote-health: field resolution label_map_size=%d resolved=%d unresolved=%d",
+             len(ctx.label_map), len(resolved), len(unresolved))
+    if unresolved:
+        log.info("quote-health: unresolved scraped labels (no label→API match)=%r", unresolved)
 
     # An empty namespace makes health return a false 'green' (all-clear) — the
     # health-check twin of the /api/explain false negative. Fail loud instead;
@@ -1007,6 +1041,8 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
         _emit_degraded_diagnostic(ctx, rules, set(), org_id, salesforce_user_id, degraded)
         log.warning("Degraded /api/quote-health: could not evaluate %s (reason=%s, org=%s)",
                     object_type, degraded, org_id)
+        log.info("quote-health: outcome evaluation_status=degraded degraded_reason=%s objectType=%s",
+                 degraded, object_type)
         return _degraded_health_result(object_type, degraded)
 
     # Health check has no SF errorMessages payload, so the message-index/full-scan
@@ -1039,6 +1075,8 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
     status = 'red' if failing else 'green'
 
     log.info("Health check result: status=%s failing=%d at_risk=%d", status, len(failing), len(at_risk))
+    log.info("quote-health: outcome evaluation_status=%s status=%s failing=%d at_risk=%d objectType=%s",
+             EVALUATION_OK, status, len(failing), len(at_risk), object_type)
 
     # Stash the prediction so /api/save-completed can detect false positives.
     # Only persists the failing list (at_risk doesn't claim the user will hit
