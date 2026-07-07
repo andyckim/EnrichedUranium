@@ -1040,6 +1040,29 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
         if unresolved:
             log.info("quote-health: unresolved scraped labels (no label→API match)=%r", unresolved)
 
+        # Eval-time visibility into the exact values the evaluator will read.
+        # These reflect the label→API mirror AND persisted-state hydration that
+        # _prepare_evaluation_context just applied, so they answer "is
+        # SBQQ__Primary__c actually True at eval time, or was the scraped True
+        # lost via a mapping miss or a prior-value overwrite?".
+        rule_field_apis = sorted(
+            set(cache.load_formula_field_index(ctx.object_type, org_id=org_id) or [])
+            | set(cache.load_prior_field_index(ctx.object_type, org_id=org_id) or [])
+        )
+        eval_time_values = {api: ctx.record.get(api) for api in rule_field_apis}
+        log.info("quote-health: eval-time record values (rule fields): %r", eval_time_values)
+
+        # What each scraped label maps to in the label→API map — exposes a
+        # mapping miss or a duplicate-label collision (e.g. 'Primary' not
+        # resolving to SBQQ__Primary__c) directly.
+        scraped_label_to_api = {lbl: ctx.label_map.get(lbl) for lbl in scraped_fields}
+        log.info("quote-health: label→API map for scraped labels: %r", scraped_label_to_api)
+
+        # The persisted (saved) values pulled from Salesforce for PRIORVALUE/
+        # ISCHANGED. If hydration overwrote the scraped Primary=True with the
+        # record's saved False, it shows up here.
+        log.info("quote-health: prior (saved) values fetched: %r", ctx.record.get('_prior'))
+
     # An empty namespace makes health return a false 'green' (all-clear) — the
     # health-check twin of the /api/explain false negative. Fail loud instead;
     # a could-not-sync surfaces as `sync_failed` (authoritative request-time sync).
