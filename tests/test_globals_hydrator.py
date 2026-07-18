@@ -49,6 +49,15 @@ def _soql_records(*rows):
     return _mock_resp(200, {"records": list(rows)})
 
 
+def _describe(*name_type_pairs):
+    """Mock a custom-setting Describe response: fields carry a `type` ("boolean"
+    for a Checkbox, "string" for text, etc.), the shape _load_setting_field_types
+    reads to decide boolean-vs-null defaulting of unset $Setup fields."""
+    return _mock_resp(200, {"fields": [
+        {"name": name, "type": t} for name, t in name_type_pairs
+    ]})
+
+
 def _seed_index(*dotted_paths):
     """Seed the cache so attach_globals reads the same paths every test.
     Backend-agnostic: overwrites whatever was there (memory or Redis) by
@@ -70,6 +79,7 @@ def _reset_hydrator_caches():
     from quopilot.rules import globals_hydrator
     globals_hydrator._user_globals_cache.clear()
     globals_hydrator._setup_values_cache.clear()
+    globals_hydrator._setup_field_types_cache.clear()
 
 
 class FastPathTests(unittest.TestCase):
@@ -219,11 +229,13 @@ class ProfileIdSoqlFallbackTests(unittest.TestCase):
         with patch("quopilot.rules.globals_hydrator.get_org_auth",
                    return_value=(ACCESS, INSTANCE)), \
              patch("quopilot.rules.globals_hydrator.requests.get",
-                   side_effect=[_userinfo(), _soql_records()]) as rg:
+                   side_effect=[_userinfo(), _soql_records(),
+                                _describe(("Bypass_Validation__c", "boolean"))]) as rg:
             globals_hydrator.attach_globals({}, ORG, OBJ)
 
-        # Exactly two HTTP calls: UserInfo + setup-rows SOQL. No ProfileId SOQL.
-        self.assertEqual(rg.call_count, 2)
+        # Three HTTP calls: UserInfo + setup-rows SOQL + the setting Describe.
+        # Crucially NOT the ProfileId SOQL fallback (userinfo already had it).
+        self.assertEqual(rg.call_count, 3)
         self.assertEqual(
             globals_hydrator._user_globals_cache[ORG]["data"]["ProfileId"],
             PROFILE_ID,
@@ -251,7 +263,13 @@ class SetupThreeTierTests(unittest.TestCase):
     """Hierarchical custom-setting resolution: user-scoped row wins over
     profile-scoped, which wins over org-default. Per FIELD (not per row) —
     a user-scoped row with field=null still falls through to the next tier
-    for that field, matching SF semantics."""
+    for that field, matching SF semantics.
+
+    Type-aware unset-field defaulting is deliberately DISABLED here (the
+    Describe call is stubbed to fail, so field types are unavailable and an
+    unset field falls back to None). This isolates pure tier precedence; the
+    boolean-vs-null defaulting of unset fields is covered by
+    SetupUnsetFieldTypeTests."""
 
     def setUp(self):
         _seed_index("Setup.Bypass__c.Bypass_Validation__c")
@@ -263,7 +281,8 @@ class SetupThreeTierTests(unittest.TestCase):
         with patch("quopilot.rules.globals_hydrator.get_org_auth",
                    return_value=(ACCESS, INSTANCE)), \
              patch("quopilot.rules.globals_hydrator.requests.get",
-                   side_effect=[_userinfo(), _soql_records(*setup_rows)]):
+                   side_effect=[_userinfo(), _soql_records(*setup_rows),
+                                _mock_resp(500, {"error": "describe-off"})]):
             attach_globals(rec, ORG, OBJ)
         return rec.get("_globals", {}).get("Setup", {}).get("Bypass__c", {})
 
@@ -316,10 +335,13 @@ class SetupThreeTierTests(unittest.TestCase):
 
 class BypassRuleIntegrationTests(unittest.TestCase):
     """End-to-end: real bypass-wrapped rule evaluated against a hydrated
-    record. The three setup states (false / true / missing) must produce
-    fires / doesn't-fire / doesn't-fire (the same matrix as Phase 1's
-    BypassWrappedRuleTests, but reached via the hydrator instead of a
-    hand-built _globals dict)."""
+    record. Reached via the hydrator instead of a hand-built _globals dict.
+
+    Type-aware unset-field defaulting is deliberately DISABLED here (Describe
+    stubbed to fail → field types unavailable → an unset field stays None), so
+    the 'no setup records → rule doesn't fire' fail-safe still holds. The
+    boolean-defaulting case (unset bypass Checkbox → False → rule fires) is
+    covered by SetupUnsetFieldTypeTests."""
 
     BYPASS_RULE = (
         'AND('
@@ -337,7 +359,8 @@ class BypassRuleIntegrationTests(unittest.TestCase):
         with patch("quopilot.rules.globals_hydrator.get_org_auth",
                    return_value=(ACCESS, INSTANCE)), \
              patch("quopilot.rules.globals_hydrator.requests.get",
-                   side_effect=[_userinfo(), _soql_records(*setup_rows)]):
+                   side_effect=[_userinfo(), _soql_records(*setup_rows),
+                                _mock_resp(500, {"error": "describe-off"})]):
             attach_globals(record, ORG, OBJ)
         return bool(evaluate(parse_formula(self.BYPASS_RULE), record, is_new=False))
 
@@ -361,6 +384,141 @@ class BypassRuleIntegrationTests(unittest.TestCase):
             [],
             {"SBQQ__Status__c": "Approved", "SBQQ__Primary__c": True},
         ))
+
+
+class SetupUnsetFieldTypeTests(unittest.TestCase):
+    """Type-aware defaulting of UNSET $Setup fields. Salesforce stores an unset
+    hierarchy-custom-setting Checkbox as false (not null), so an unset boolean
+    field must resolve to False while every other unset type stays None. The
+    field's Describe `type` is fetched once per (org_id, setting_type) and
+    cached; a failed/unavailable Describe falls back to the pre-fix None."""
+
+    def setUp(self):
+        _reset_hydrator_caches()
+
+    def _bypass(self, index_paths, setup_rows, describe_resp):
+        _seed_index(*index_paths)
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _soql_records(*setup_rows),
+                                describe_resp]):
+            attach_globals(rec, ORG, OBJ)
+        return rec.get("_globals", {}).get("Setup", {}).get("Bypass__c", {})
+
+    def test_unset_boolean_field_defaults_to_false(self):
+        out = self._bypass(
+            ["Setup.Bypass__c.Bypass_Validation__c"],
+            [],   # no row at any tier
+            _describe(("Bypass_Validation__c", "boolean")),
+        )
+        self.assertIs(out["Bypass_Validation__c"], False)
+
+    def test_unset_non_boolean_field_stays_none(self):
+        out = self._bypass(
+            ["Setup.Bypass__c.Some_Text__c"],
+            [],
+            _describe(("Some_Text__c", "string")),
+        )
+        self.assertIsNone(out["Some_Text__c"])
+
+    def test_mixed_unset_boolean_false_and_text_none(self):
+        out = self._bypass(
+            ["Setup.Bypass__c.Bypass_Validation__c", "Setup.Bypass__c.Some_Text__c"],
+            [],
+            _describe(("Bypass_Validation__c", "boolean"),
+                      ("Some_Text__c", "string")),
+        )
+        self.assertIs(out["Bypass_Validation__c"], False)
+        self.assertIsNone(out["Some_Text__c"])
+
+    def test_stored_boolean_value_unchanged_and_precedence_holds(self):
+        # A field with a real stored value is never coerced, even when boolean:
+        # the user-tier False wins over the org-default True (precedence), and
+        # stays exactly False rather than being defaulted.
+        out = self._bypass(
+            ["Setup.Bypass__c.Bypass_Validation__c"],
+            [{"SetupOwnerId": USER_ID, "Bypass_Validation__c": False},
+             {"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": True}],
+            _describe(("Bypass_Validation__c", "boolean")),
+        )
+        self.assertIs(out["Bypass_Validation__c"], False)
+
+    def test_describe_http_failure_unset_boolean_stays_none(self):
+        out = self._bypass(
+            ["Setup.Bypass__c.Bypass_Validation__c"],
+            [],
+            _mock_resp(500, {"error": "boom"}),
+        )
+        self.assertIsNone(out["Bypass_Validation__c"])
+
+    def test_describe_network_exception_unset_boolean_stays_none(self):
+        _seed_index("Setup.Bypass__c.Bypass_Validation__c")
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _soql_records(),
+                                ConnectionError("dns")]):
+            attach_globals(rec, ORG, OBJ)
+        out = rec.get("_globals", {}).get("Setup", {}).get("Bypass__c", {})
+        self.assertIsNone(out["Bypass_Validation__c"])
+
+    def test_field_types_cached_across_calls(self):
+        # Describe happens at most once per (org_id, setting_type) per TTL — the
+        # hot-path constraint: no per-request Describe round-trip.
+        _seed_index("Setup.Bypass__c.Bypass_Validation__c")
+        from quopilot.rules import globals_hydrator
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _soql_records(),
+                                _describe(("Bypass_Validation__c", "boolean")),
+                                # second attach_globals: only the setup-rows SOQL
+                                # re-fires? No — both rows and types are cached,
+                                # and UserInfo too, so no further calls.
+                                ]):
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+        self.assertIn((ORG, "Bypass__c"), globals_hydrator._setup_field_types_cache)
+
+
+class SetupBypassUnsetRegressionTests(unittest.TestCase):
+    """Regression for the confirmed false negative: a bypass-wrapped rule whose
+    $Setup Checkbox is simply UNSET (no row at any tier). Pre-fix, the unset
+    field resolved to None, NOT(None)=None poisoned the AND, and the rule
+    silently never fired. Post-fix, the unset boolean resolves to False, so the
+    rule correctly fires."""
+
+    RULE = "AND(NOT($Setup.Bypass__c.Bypass_Validation__c), SBQQ__Primary__c == TRUE)"
+
+    def setUp(self):
+        _seed_index("Setup.Bypass__c.Bypass_Validation__c")
+        _reset_hydrator_caches()
+
+    def _eval(self, describe_resp):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {"SBQQ__Primary__c": True}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _soql_records(), describe_resp]):
+            attach_globals(rec, ORG, OBJ)
+        return evaluate(parse_formula(self.RULE), rec, is_new=False)
+
+    def test_unset_bypass_checkbox_now_fires(self):
+        result = self._eval(_describe(("Bypass_Validation__c", "boolean")))
+        self.assertTrue(bool(result))
+
+    def test_without_types_the_old_null_poisoning_still_occurs(self):
+        # Contrast: when the Describe is unavailable, we can't tell the field is
+        # a Checkbox, so it stays None and the rule null-poisons (does not fire).
+        # This is the pre-fix behavior, retained as the silent-degrade fallback.
+        result = self._eval(_mock_resp(500, {"error": "boom"}))
+        self.assertIsNone(result)
 
 
 if __name__ == "__main__":
