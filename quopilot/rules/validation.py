@@ -1063,6 +1063,11 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
         # record's saved False, it shows up here.
         log.info("quote-health: prior (saved) values fetched: %r", ctx.record.get('_prior'))
 
+        # The resolved $-reference globals ($User/$Setup) attach_globals hydrated.
+        # This is where a bypass gate like $Setup.Bypass__c.Bypass_Validation__c
+        # shows as True / False / None / absent.
+        log.info("quote-health: hydrated globals (resolved $-refs): %r", ctx.record.get('_globals'))
+
     # An empty namespace makes health return a false 'green' (all-clear) — the
     # health-check twin of the /api/explain false negative. Fail loud instead;
     # a could-not-sync surfaces as `sync_failed` (authoritative request-time sync).
