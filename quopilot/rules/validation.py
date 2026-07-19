@@ -454,7 +454,7 @@ def _prepare_evaluation_context(payload, org_id):
     )
 
 
-def _load_or_evaluate_errors(ctx, error_messages, org_id):
+def _load_or_evaluate_errors(ctx, error_messages, org_id, salesforce_user_id=None):
     """Three-tier resolution: eval cache → message-index lookup → full scan.
 
     On a fresh evaluation, fills in field labels and writes non-empty results
@@ -495,6 +495,7 @@ def _load_or_evaluate_errors(ctx, error_messages, org_id):
     log.debug("Evaluating %d validation rule(s) against record", len(rules))
     errors = get_validation_error_details(
         ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label, org_id=org_id,
+        salesforce_user_id=salesforce_user_id, record_id=ctx.record_id,
     )
     for error in errors:
         for field in error['fields']:
@@ -884,7 +885,7 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
                     object_type, degraded, org_id)
         return _degraded_explain_result(object_type, degraded)
 
-    errors, rules = _load_or_evaluate_errors(ctx, error_messages, org_id)
+    errors, rules = _load_or_evaluate_errors(ctx, error_messages, org_id, salesforce_user_id)
     rule_count = len(rules) if rules is not None else len(errors)
 
     # Cascade detection runs every request — sibling state changes asynchronously,
@@ -1022,6 +1023,7 @@ def _evaluate_health(ctx, rules, org_id, salesforce_user_id):
     if failing is None:
         failing = get_validation_error_details(
             ctx.record, rules, is_new=ctx.is_new, label_map=ctx.api_to_label, org_id=org_id,
+            salesforce_user_id=salesforce_user_id, record_id=ctx.record_id,
         )
         for error in failing:
             for field in error['fields']:

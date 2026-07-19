@@ -269,11 +269,31 @@ Every org gets a 14-day trial (`ensure_trial`, created at OAuth callback). `is_a
 
 ### Observability + append-only logs
 
-Three fire-and-forget Mongo logs feed the admin dashboard and the disagreement-investigation workflow. All three use a small `ThreadPoolExecutor` so writes never block the request hot path; exceptions are logged at WARNING and swallowed; all are TTL-purged via a `timestamp` index.
+Four fire-and-forget Mongo logs feed the admin dashboard, the disagreement-investigation workflow, and the formula-engine improvement backlog. All four use a small `ThreadPoolExecutor` so writes never block the request hot path; exceptions are logged at WARNING and swallowed; all are TTL-purged via a `timestamp` index.
 
 - **`storage/events.py`** - every error returned by `/api/explain` and `/api/explain-product-error` (`{org_id, rule_name, object_type, kind, salesforce_user_id, record_id, error_message, timestamp}`). TTL 90d. Drives `/api/admin/top-rules|top-users|rule-timeseries|top-branches|branch-timeseries`.
 - **`storage/feedback.py`** - thumbs on LLM-rendered branches, keyed `(org_id, rule_name, branch_index, salesforce_user_id)`. TTL 90d. Drives the LLM→deterministic promotion.
 - **`storage/disagreements.py`** - SF/quopilot divergences. `false_negative` written from `validation._log_evaluator_disagreement_diagnostic`; `false_positive` written from `/api/save-completed` against the last health-check prediction. TTL 30d (debugging artifacts, not records). Consumed by `tools/triage`. The persisted `record_state` is redacted by `_redact_record` (always drops `_`-prefixed metadata + `attributes`, truncates kept strings to 200 chars) per `config.DISAGREEMENT_FIELD_REDACTION` (default `"rule-fields"` = redact-on): `"rule-fields"` keeps only the values of fields the involved rules reference (the caller passes that union as `allowlist_fields`; FN computes it from the candidate rules' parsed formulas, FP from `cache.load_formula_field_index ∪ load_prior_field_index`) and masks every other field to a name+shape token via the shared pure helper `quopilot/privacy.py:mask_record`; a comma-separated API-name list is a static allowlist; `"off"` is legacy truncate-only. `mask_record` also has a `denylist_patterns` mode reserved for the upcoming Jira/LLM egress redaction.
+- **`storage/llm_fallbacks.py`** (`llm_fallback_events`) - where the DETERMINISTIC formula describer fell short, so the team can iterate on the engine.
+Written from `describe_triggered_branches` (`rules/formula/llm.py`), one row per occurrence (**no dedup**, so a straight count reflects real LLM traffic and cost). TTL 90d (`config.LLM_FALLBACK_RETENTION_SECONDS`).
+
+  **The trigger is "determinism was judged inadequate" (`_adequacy_reason(...) is not None`), NOT "the LLM succeeded".**
+This is load-bearing - keying off `source == 'llm'` would hide the worst cases (no API key, Anthropic error, unparseable response), where the user sees weak deterministic text and we learn nothing. Don't regress it to an `if llm:` trigger.
+
+  `_is_adequate` is now a thin boolean wrapper over `_adequacy_reason(description, branch_node, fixes) -> (reason, reason_detail, unsupported_functions)`, which returns the FIRST failing criterion in the original order.
+Reason taxonomy: `unsupported_function` (branch uses an `_INADEQUATE_FUNCS` member - ISCHANGED/PRIORVALUE/NULLVALUE/the math family) | `too_deep` (AST depth > 2) | `leaked_term` (raw technical vocabulary such as `__c` survived into the text) | `missing_fix` (multi-condition branch, no actionable fix).
+The scalar `feature` field carries the single most-salient construct (the primary function, or the leaked term; null for the shape-based reasons) so `GROUP BY feature` ranks what to teach the describer next.
+
+  Doc: `{org_id, rule_name, branch_index, object_type, reason, reason_detail, unsupported_functions, feature, rejected_description, llm_status, llm_description, llm_fix, field_values, salesforce_user_id, record_id, timestamp}`.
+`rejected_description` is snapshotted BEFORE the LLM overwrites `description`. `llm_status` splits a `None` LLM result into `failed` (a key is configured, so the call really broke) vs `no_api_key` (feature simply off) - collapsing them would make the failure rate dishonest.
+Identity (`rule_name`/`object_type`/`salesforce_user_id`/`record_id`) is threaded down from `validation.py` through `get_validation_error_details` -> `describe_triggered_branches` as keyword args defaulting to `None`, so the offline `tools/` harnesses and `cascades.py` are unaffected.
+
+  **Privacy - tighter than `disagreements`:** only the values of the fields THIS branch references (`extract_fields(branch_node)`) are ever *collected*, then allowlist-masked via `config.LLM_FALLBACK_FIELD_REDACTION` (same three modes as `DISAGREEMENT_FIELD_REDACTION`).
+The branch-scope narrowing is structural, not a masking mode: even with `"off"`, off-branch scraped fields (customer name/email/address, unrelated custom fields) are absent from the doc entirely, not merely redacted.
+The text fields describe the RULE, not the customer, and are truncated to 500 chars.
+
+  The write is wrapped in its own `try/except` at the call site (same discipline as cascades): an observability failure must never alter or block the branch list returned to the user.
+`ensure_llm_fallback_indexes()` is wired into BOTH `__main__.py` and `wsgi.py`.
 
 `metrics.py` defines the Prometheus counters/histograms (`quopilot_rule_triggers_total`, `quopilot_escalations_total`, `quopilot_explain_duration_seconds`, `quopilot_sync_duration_seconds`); `/metrics` exposes them.
 

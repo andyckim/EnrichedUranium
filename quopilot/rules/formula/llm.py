@@ -2,9 +2,11 @@
 plus describe_triggered_branches — the per-branch fire-detection + describe +
 fix loop used by get_validation_error_details.
 
-When `_is_adequate` decides the describer's output is too weak (leaks technical
-terms, references inadequate functions, or is too deep), `_llm_explain_branch`
-calls Claude Haiku to rewrite the description + fix. Cache layering:
+When `_adequacy_reason` decides the describer's output is too weak (leaks
+technical terms, references inadequate functions, or is too deep),
+`_llm_explain_branch` calls Claude Haiku to rewrite the description + fix, and
+the rejection is recorded to the LLM-fallback observability log
+(storage/llm_fallbacks.py) whether or not that rewrite succeeds. Cache layering:
 - L1: in-process `_llm_cache` dict, never evicted past _LLM_CACHE_MAX.
 - L2: cache.load_llm_explanation, namespaced per org_id, survives restarts.
 Both write on Haiku success; both are bypassed when a `/api/feedback` promotes
@@ -56,6 +58,26 @@ def _contains_func(node, names):
     return False
 
 
+def _matching_funcs(node, names):
+    """Return the set of FuncCall names in the subtree that appear in `names`.
+
+    The set-returning variant of _contains_func — the observability log records
+    WHICH construct defeated the describer, not just that one did.
+    """
+    found = set()
+    if isinstance(node, FuncCall):
+        if node.name in names:
+            found.add(node.name)
+        for a in node.args:
+            found |= _matching_funcs(a, names)
+    elif isinstance(node, BinOp):
+        found |= _matching_funcs(node.left, names)
+        found |= _matching_funcs(node.right, names)
+    elif isinstance(node, UnaryOp):
+        found |= _matching_funcs(node.operand, names)
+    return found
+
+
 def _ast_depth(node, _d=0):
     """Return the maximum nesting depth of the AST."""
     if isinstance(node, (Literal, FieldRef)):
@@ -88,17 +110,43 @@ def _condition_count(node):
     return 1
 
 
+def _adequacy_reason(description, branch_node, fixes):
+    """Return (reason, reason_detail, unsupported_functions) for a deterministic
+    description. `reason is None` means the description is adequate.
+
+    Same criteria and same order as the old boolean _is_adequate — it just
+    reports WHICH one failed (the first) instead of collapsing to False, so
+    storage/llm_fallbacks.py can aggregate "why does determinism fall short?"
+    across orgs. Reasons: 'unsupported_function' | 'too_deep' | 'leaked_term' |
+    'missing_fix'.
+    """
+    funcs = _matching_funcs(branch_node, _INADEQUATE_FUNCS)
+    if funcs:
+        return "unsupported_function", {"functions": sorted(funcs)}, sorted(funcs)
+
+    depth = _ast_depth(branch_node)
+    if depth > 2:
+        return "too_deep", {"depth": depth}, []
+
+    leaked = [term for term in sorted(_LEAKED_TERMS) if term in description]
+    if leaked:
+        return "leaked_term", {"leaked_terms": leaked}, []
+
+    if not fixes:
+        n = _condition_count(branch_node)
+        if n > 1:
+            return "missing_fix", {"condition_count": n}, []
+
+    return None, {}, []
+
+
 def _is_adequate(description, branch_node, fixes):
-    """Return False if the non-LLM explanation is too weak to show the user."""
-    if _contains_func(branch_node, _INADEQUATE_FUNCS):
-        return False
-    if _ast_depth(branch_node) > 2:
-        return False
-    if any(term in description for term in _LEAKED_TERMS):
-        return False
-    if not fixes and _condition_count(branch_node) > 1:
-        return False
-    return True
+    """Return False if the non-LLM explanation is too weak to show the user.
+
+    Thin wrapper over _adequacy_reason — kept so existing callers and tests
+    that only need the boolean don't have to unpack the tuple.
+    """
+    return _adequacy_reason(description, branch_node, fixes)[0] is None
 
 
 def _llm_explain_branch(description, branch_node, record, label_map, org_id=None):
@@ -226,7 +274,9 @@ def _llm_explain_branch(description, branch_node, record, label_map, org_id=None
     return result
 
 
-def describe_triggered_branches(formula_str, record, is_new=True, label_map=None, org_id=None):
+def describe_triggered_branches(formula_str, record, is_new=True, label_map=None, org_id=None,
+                                *, rule_name=None, object_type=None,
+                                salesforce_user_id=None, record_id=None):
     """Find which top-level OR branches triggered and return targeted descriptions + fixes.
 
     Returns a list of dicts per triggered branch:
@@ -251,6 +301,12 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
 
     org_id flows down to _llm_explain_branch so its L2 cache namespaces per
     tenant. Optional — None falls back to the global namespace.
+
+    rule_name / object_type / salesforce_user_id / record_id carry no evaluation
+    meaning; they exist purely to attribute rows in the LLM-fallback
+    observability log (storage/llm_fallbacks.py). All default to None so the
+    offline tools/ harnesses and existing tests can call this unchanged — a
+    missing org_id simply means no row is written.
     """
     try:
         ast = parse_formula(formula_str)
@@ -292,8 +348,40 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
                 per_field.append({'api_name': fname, 'fix': fix})
 
         source = 'deterministic'
-        if not _is_adequate(description, branch, fixes):
+        reason, reason_detail, unsupported = _adequacy_reason(description, branch, fixes)
+        if reason is not None:
+            # Snapshot the deterministic text BEFORE the LLM overwrites
+            # `description` below — the rejected version is the whole point of
+            # the observability row.
+            rejected_description = description
             llm = _llm_explain_branch(description, branch, record, label_map, org_id=org_id)
+
+            # Log on "determinism was judged inadequate", NOT on "the LLM
+            # succeeded": a branch where determinism failed AND the LLM also
+            # failed (no key, API error) is the most important case to see, and
+            # it would be invisible under an `if llm:` trigger.
+            #
+            # Wrapped like the cascade path — observability must never alter or
+            # block the branch list we return to the user.
+            #
+            # Imported lazily, like config / the cache store above: this
+            # package is deliberately dependency-light so the offline tools/
+            # harnesses can import the engine without pulling in pymongo.
+            try:
+                from quopilot.storage.llm_fallbacks import record_llm_fallback
+                record_llm_fallback(
+                    org_id=org_id, rule_name=rule_name,
+                    object_type=object_type or record.get('attributes', {}).get('type'),
+                    branch_index=branch_index, reason=reason, reason_detail=reason_detail,
+                    unsupported_functions=unsupported,
+                    rejected_description=rejected_description,
+                    branch_node=branch, record=record, label_map=label_map,
+                    llm_result=llm, salesforce_user_id=salesforce_user_id,
+                    record_id=record_id,
+                )
+            except Exception as e:
+                log.warning("record_llm_fallback failed: %s", e)
+
             if llm:
                 log.info("LLM fallback used for branch: %s", description[:60])
                 description = llm['description']
