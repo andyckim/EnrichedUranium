@@ -11,12 +11,21 @@ parallel to _attach_persisted_state. Reads the per-object index built at sync
 time (cache.load_global_ref_index) so it knows exactly what to fetch — and
 does nothing when the index is empty (the fast path for orgs without $-refs).
 
+Unset-field semantics ($Setup): a hierarchical custom-setting field with no
+stored value at any tier evaluates the way Salesforce does, not as a blanket
+null. A Checkbox / boolean-typed field with no row resolves to False (SF stores
+an unset hierarchy checkbox as false, so a bypass gate NOT($Setup..Bypass) with
+no Bypass row correctly evaluates NOT(False)=True and the rule fires). Every
+other type (text, number, currency, percent, date, ...) stays None. The
+per-field Describe type is fetched once per (org_id, setting_type) and cached;
+see _load_setting_field_types.
+
 Failure mode: silent. A failed UserInfo / SOQL call resolves every path in
-that family to None and continues. Phase 1's 3VL evaluator then propagates the
-null through NOT/AND/OR per SF semantics — typically a bypass-wrapped rule
-won't fire, which matches "admin has enabled the bypass." Errors are logged at
-WARNING; we never raise into the request pipeline. The cascade module follows
-the same pattern.
+that family to None and continues. A failed / unavailable Describe means we
+can't tell booleans apart, so unset fields fall back to None (the pre-fix
+behavior). Phase 1's 3VL evaluator then propagates the null through NOT/AND/OR
+per SF semantics. Errors are logged at WARNING; we never raise into the request
+pipeline. The cascade module follows the same pattern.
 
 Caches (in-process, per worker):
     user_globals: keyed by org_id, TTL ~1h55m (token lifetime). One UserInfo
@@ -24,6 +33,9 @@ Caches (in-process, per worker):
     setup_values: keyed by (org_id, setting_type), TTL 300s. Stores the raw
         3-row query result keyed by SetupOwnerId so the per-field tier
         resolution stays in Python.
+    setup_field_types: keyed by (org_id, setting_type), TTL 300s. Stores the
+        Describe field-type map for the custom-setting object so unset-field
+        boolean-vs-null defaulting adds no per-request Describe round-trip.
 
 $Profile / $Permission / $CustomMetadata are out of scope for V1. If the
 index references them, they're skipped with a WARN log — the paths resolve
@@ -53,6 +65,8 @@ _SETUP_TTL = 300   # 5 min
 _user_globals_cache: dict = {}
 # {(org_id, setting_type) -> {"rows": {SetupOwnerId -> {field -> value}}, "ts": float}}
 _setup_values_cache: dict = {}
+# {(org_id, setting_type) -> {"types": {field -> Describe type}, "ts": float}}
+_setup_field_types_cache: dict = {}
 
 # UserInfo JSON keys -> SF $User field names. V1 covers the three most-common
 # Setup-hierarchy resolution inputs. Anything else stays None.
@@ -237,9 +251,15 @@ def _hydrate_setup(org_id, setup_paths, user_data) -> dict:
                                 user_id, profile_id, org_default_id)
         if rows is None:
             continue   # fetch failed → omit type; paths null → 3VL handles
+        field_types = _load_setting_field_types(org_id, setting_type)
         resolved = {}
         for f in fields:
-            resolved[f] = _resolve_tier(rows, f, user_id, profile_id, org_default_id)
+            v = _resolve_tier(rows, f, user_id, profile_id, org_default_id)
+            if v is None and field_types.get(f) == "boolean":
+                # SF stores an unset hierarchy Checkbox as false, not null.
+                # Only booleans default; all other unset types stay None.
+                v = False
+            resolved[f] = v
         result[setting_type] = resolved
     return result
 
@@ -296,6 +316,53 @@ def _load_setup_rows(org_id, setting_type, fields,
 
     _setup_values_cache[key] = {"rows": rows, "ts": time.time()}
     return rows
+
+
+def _load_setting_field_types(org_id, setting_type):
+    """Return {field_api_name -> Describe type} for the custom-setting object,
+    with a per-(org_id, setting_type) TTL cache (same shape as _load_setup_rows).
+    Drives boolean-vs-null defaulting of unset $Setup fields without adding a
+    per-request Describe round-trip. Returns {} on any failure — the caller then
+    leaves unset fields as None (the pre-fix behavior)."""
+    key = (org_id, setting_type)
+    cached = _setup_field_types_cache.get(key)
+    if cached and time.time() - cached["ts"] < _SETUP_TTL:
+        return cached["types"]
+
+    try:
+        access_token, instance_url = get_org_auth(org_id)
+        url = (
+            f"{instance_url}/services/data/{API_VERSION}"
+            f"/sobjects/{setting_type}/describe"
+        )
+        resp = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {access_token}",
+                     "Accept": "application/json"},
+            timeout=30,
+        )
+    except Exception as e:
+        log.warning(
+            "$Setup Describe failed (org=%s, type=%s): %s — unset fields stay None",
+            org_id or "global", setting_type, e,
+        )
+        return {}
+
+    if resp.status_code != 200:
+        log.warning(
+            "$Setup Describe HTTP %d (org=%s, type=%s): %s — unset fields stay None",
+            resp.status_code, org_id or "global", setting_type, resp.text[:200],
+        )
+        return {}
+
+    types = {}
+    for field in (resp.json() or {}).get("fields", []):
+        name = field.get("name")
+        if name:
+            types[name] = field.get("type")
+
+    _setup_field_types_cache[key] = {"types": types, "ts": time.time()}
+    return types
 
 
 def _resolve_tier(rows, field, user_id, profile_id, org_default_id):
