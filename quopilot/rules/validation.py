@@ -967,35 +967,34 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     }
 
 
-def process_health_payload(payload, org_id=None, salesforce_user_id=None):
-    """Evaluate current field values against all cached rules and return health status.
+def _health_will_sync(object_type, org_id):
+    """Pure cache-read predicate: True iff a real Salesforce rule/metadata sync
+    will run for this health request (a cold or stale namespace). Mirrors exactly
+    what `_lazy_sync_load` checks before it decides to sync — it READS the cache
+    only and never triggers a sync itself.
 
-    Returns:
-        Dict with:
-          - 'status': 'green' | 'yellow' | 'red'
-          - 'failing': list of rules currently firing (would fail on save)
-          - 'at_risk': list of rules one field change away from firing
+    Used solely to decide whether the streaming path emits a `syncing` phase; the
+    actual sync happens exactly once, inside `_load_health_context` via the lazy
+    load. Returns False when object_type/org_id is falsy (nothing to sync)."""
+    if not object_type or not org_id:
+        return False
+    return not (
+        bool(cache.load_validation_rules(object_type, org_id=org_id))
+        and bool(cache.load_field_metadata(object_type, org_id=org_id))
+    )
 
-    Side effect: caches the prediction in `_health_predictions` keyed by
-    (org_id, record_id) for later correlation with /api/save-completed. This
-    powers the false-positive detector — if the user saves cleanly after we
-    predicted failures, the prediction was wrong and gets logged.
+
+def _load_health_context(payload, object_type, org_id, salesforce_user_id):
+    """Load rules + build the evaluation context, and decide the degraded outcome.
+
+    Returns (ctx, rules, None) when the quote can be evaluated, or
+    (None, None, degraded_result) when it cannot (empty namespace / could-not-sync).
+
+    Rules are loaded BEFORE the context is built so the lazy sync populates the
+    prior/formula field indexes before `_attach_persisted_state` runs (the
+    cold-cache ordering fix). The lazy sync — the single Salesforce round-trip a
+    cold request makes — happens here, exactly once.
     """
-    object_type = payload.get("objectType")
-    if not object_type:
-        return {"status": "green", "failing": [], "at_risk": [],
-                "evaluation_status": EVALUATION_OK}
-
-    log.info("Health check: objectType=%s recordId=%s (org=%s)",
-             object_type, payload.get("recordId"), org_id or "global")
-
-    # Fail loud, never silent (see process_payload). A falsy org_id would raise
-    # at the cache boundary; this guard returns a degraded result (not a false
-    # 'green') instead.
-    if not org_id:
-        log.warning("Degraded /api/quote-health: no org for %s — cache access requires a real org", object_type)
-        return _degraded_health_result(object_type, DEGRADED_NO_ORG)
-
     rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
     ctx = _prepare_evaluation_context(payload, org_id)
 
@@ -1007,8 +1006,14 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
         _emit_degraded_diagnostic(ctx, rules, set(), org_id, salesforce_user_id, degraded)
         log.warning("Degraded /api/quote-health: could not evaluate %s (reason=%s, org=%s)",
                     object_type, degraded, org_id)
-        return _degraded_health_result(object_type, degraded)
+        return None, None, _degraded_health_result(object_type, degraded)
 
+    return ctx, rules, None
+
+
+def _evaluate_health(ctx, rules, org_id, salesforce_user_id):
+    """The evaluate + at-risk + predict tail shared by the streaming and
+    non-streaming paths. Returns the ok health result dict (unchanged shape)."""
     # Health check has no SF errorMessages payload, so the message-index/full-scan
     # split inside _load_or_evaluate_errors collapses to a full scan. We bypass it
     # here to avoid re-loading rules a second time (we already have `rules` for
@@ -1056,3 +1061,104 @@ def process_health_payload(payload, org_id=None, salesforce_user_id=None):
         'failing': failing,
         'at_risk': at_risk,
     }
+
+
+def process_health_payload(payload, org_id=None, salesforce_user_id=None):
+    """Evaluate current field values against all cached rules and return health status.
+
+    Returns:
+        Dict with:
+          - 'status': 'green' | 'yellow' | 'red'
+          - 'failing': list of rules currently firing (would fail on save)
+          - 'at_risk': list of rules one field change away from firing
+
+    Side effect: caches the prediction in `_health_predictions` keyed by
+    (org_id, record_id) for later correlation with /api/save-completed. This
+    powers the false-positive detector — if the user saves cleanly after we
+    predicted failures, the prediction was wrong and gets logged.
+
+    Thin non-streaming composition of the shared helpers: object-type guard →
+    org guard → `_load_health_context` → `_evaluate_health`. The streaming twin
+    (`stream_health_payload`) runs the SAME helpers; keep the two in lock-step.
+    """
+    object_type = payload.get("objectType")
+    if not object_type:
+        return {"status": "green", "failing": [], "at_risk": [],
+                "evaluation_status": EVALUATION_OK}
+
+    log.info("Health check: objectType=%s recordId=%s (org=%s)",
+             object_type, payload.get("recordId"), org_id or "global")
+
+    # Fail loud, never silent (see process_payload). A falsy org_id would raise
+    # at the cache boundary; this guard returns a degraded result (not a false
+    # 'green') instead.
+    if not org_id:
+        log.warning("Degraded /api/quote-health: no org for %s — cache access requires a real org", object_type)
+        return _degraded_health_result(object_type, DEGRADED_NO_ORG)
+
+    ctx, rules, degraded_result = _load_health_context(
+        payload, object_type, org_id, salesforce_user_id)
+    if degraded_result is not None:
+        return degraded_result
+
+    return _evaluate_health(ctx, rules, org_id, salesforce_user_id)
+
+
+def stream_health_payload(payload, org_id=None, salesforce_user_id=None):
+    """Streaming twin of `process_health_payload`: a generator that yields event
+    DICTS (the route serializes each to one NDJSON line). It runs the SAME eval
+    helpers — the sync happens exactly once, inside `_load_health_context` — so
+    the two paths can never diverge.
+
+    Event sequence (discriminated by the `event` key):
+      - `{event: phase, phase: syncing}`    — 0 or 1, IFF a real sync will run.
+      - `{event: phase, phase: evaluating}` — 0 or 1, before evaluation.
+      - `{event: result, ...}`              — EXACTLY 1, always last. The dict
+        `process_health_payload` / `_degraded_health_result` returns, plus an
+        `event: result` key. Same shape/meaning as the non-streaming body.
+
+    Valid sequences: warm → evaluating,result; cold+sync-ok →
+    syncing,evaluating,result; cold+sync-fail/empty → syncing,result (degraded,
+    no evaluating); no-objectType/no-org → result only.
+
+    Fail-loud invariant: every request ends with exactly one `result`. The whole
+    body is wrapped so that any unexpected exception still yields a terminal
+    degraded `result` rather than a mid-stream 500 (bytes may already be sent).
+    """
+    object_type = payload.get("objectType")
+    try:
+        if not object_type:
+            yield {"event": "result",
+                   "status": "green", "failing": [], "at_risk": [],
+                   "evaluation_status": EVALUATION_OK}
+            return
+
+        log.info("Health check (stream): objectType=%s recordId=%s (org=%s)",
+                 object_type, payload.get("recordId"), org_id or "global")
+
+        if not org_id:
+            log.warning("Degraded /api/quote-health: no org for %s — cache access requires a real org",
+                        object_type)
+            yield {"event": "result", **_degraded_health_result(object_type, DEGRADED_NO_ORG)}
+            return
+
+        # Label the `syncing` phase from a pure cache read BEFORE the lazy sync
+        # runs. The actual sync happens once, inside _load_health_context.
+        if _health_will_sync(object_type, org_id):
+            yield {"event": "phase", "phase": "syncing"}
+
+        ctx, rules, degraded_result = _load_health_context(
+            payload, object_type, org_id, salesforce_user_id)
+        if degraded_result is not None:
+            yield {"event": "result", **degraded_result}
+            return
+
+        yield {"event": "phase", "phase": "evaluating"}
+        result = _evaluate_health(ctx, rules, org_id, salesforce_user_id)
+        yield {"event": "result", **result}
+    except Exception:
+        # Cannot raise a 500 once bytes are on the wire — still close the stream
+        # with a fail-loud degraded result rather than a silent/truncated body.
+        log.exception("Streaming /api/quote-health failed (org=%s) — emitting degraded result", org_id)
+        yield {"event": "result",
+               **_degraded_health_result(object_type or "unknown", DEGRADED_SYNC_FAILED)}
