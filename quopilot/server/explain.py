@@ -12,14 +12,19 @@ subscription gated via _check_subscription, salesforce_user_id surfaced for
 attribution.
 """
 
+import json
 import logging
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from quopilot import config, sanitize
 from quopilot.rules.pricing import process_pricing_payload
 from quopilot.rules.product import process_product_error
-from quopilot.rules.validation import process_health_payload, process_payload
+from quopilot.rules.validation import (
+    process_health_payload,
+    process_payload,
+    stream_health_payload,
+)
 
 from .deps import _check_subscription, _resolve_org_id, _resolve_sf_user_id
 
@@ -86,17 +91,38 @@ def quote_health():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    try:
-        org_id = _resolve_org_id()
-        denied = _check_subscription(org_id)
-        if denied:
-            return denied
-        result = process_health_payload(payload, org_id=org_id,
-                                        salesforce_user_id=_resolve_sf_user_id())
-        return jsonify(result)
-    except Exception as e:
-        log.exception("POST /api/quote-health — failed")
-        return jsonify({"error": str(e)}), 500
+    # Gates shared by both modes (streaming and non-streaming): org resolution,
+    # subscription, and rep attribution run once, above the branch.
+    org_id = _resolve_org_id()
+    denied = _check_subscription(org_id)
+    if denied:
+        return denied
+    salesforce_user_id = _resolve_sf_user_id()
+
+    # Opt-in streaming: a client asks for the live phase/result feed by sending
+    # `Accept: application/x-ndjson`. Every other client gets today's single-JSON
+    # response byte-for-byte unchanged (backward-compat pin).
+    wants_stream = "application/x-ndjson" in (request.headers.get("Accept") or "")
+
+    if not wants_stream:
+        try:
+            result = process_health_payload(payload, org_id=org_id,
+                                            salesforce_user_id=salesforce_user_id)
+            return jsonify(result)
+        except Exception as e:
+            log.exception("POST /api/quote-health — failed")
+            return jsonify({"error": str(e)}), 500
+
+    def _gen():
+        for event in stream_health_payload(payload, org_id=org_id,
+                                           salesforce_user_id=salesforce_user_id):
+            yield json.dumps(event, separators=(",", ":")) + "\n"
+
+    resp = Response(_gen(), mimetype="application/x-ndjson")
+    # Defeat proxy/nginx buffering so phases reach the extension as they happen.
+    resp.headers["X-Accel-Buffering"] = "no"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @bp.route("/explain-product-error", methods=["POST", "OPTIONS"])

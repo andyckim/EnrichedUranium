@@ -157,6 +157,19 @@ Sync (rules/validation.py, rules/product.py, rules/pricing.py) hits Salesforce v
 
 **This pipeline has its own deep-dive skill** — see `quopilot/rules/SKILL.md` (full call graph, the three in-process caches, hydration/unfixable tagging, the FN/FP disagreement machinery, the `_record_fingerprint` skip-set rules, and the cold-cache ordering trap). Read it before editing `validation.py`, the explain/health endpoints, or the eval/prior/health caches.
 
+#### `/api/quote-health` streaming contract (frozen — the extension implements against this)
+
+`POST /api/quote-health` supports an **opt-in NDJSON streaming mode** that surfaces its work live. This is the frozen wire contract; the DepletedUranium extension consumes it in a separate PR.
+
+- **Opt-in is per-request via the `Accept` header** — there is NO config flag. `quote_health()` sets `wants_stream = "application/x-ndjson" in (request.headers.get("Accept") or "")`. When false (the default for every existing client), the endpoint returns today's single-JSON response **byte-for-byte unchanged** (`jsonify(process_health_payload(...))`, same try/except → 500). Backward compatibility is guaranteed.
+- **Format:** newline-delimited JSON, `Content-Type: application/x-ndjson`, chunked (no `Content-Length`), UTF-8, one complete JSON object per `\n`-terminated line. The streamed `Response` carries `X-Accel-Buffering: no` + `Cache-Control: no-cache` (and the usual CORS/PNA headers). All the shared gates (feature-flag 404, JSON presence, sanitization, `_resolve_org_id`, `_check_subscription`, `_resolve_sf_user_id`, and the `before_request` auth gate) apply to both modes — a no-org / no-bearer request still 401s, a disabled feature still 404s.
+- **Events** (discriminated by an `"event"` key):
+  - `{"event":"phase","phase":"syncing"}` — 0 or 1 per request, emitted **IFF a real Salesforce rule/metadata sync will run** (a cold or stale namespace). Never on a warm request. Decided by the pure cache-read predicate `_health_will_sync` (reads the cache only; the actual sync still happens exactly once, inside `_load_health_context`).
+  - `{"event":"phase","phase":"evaluating"}` — 0 or 1, emitted before evaluation. Absent on every short-circuit path (no objectType, no org, degraded-before-eval).
+  - `{"event":"result", ...}` — **EXACTLY 1, always the LAST line.** It is the dict `process_health_payload` / `_degraded_health_result` returns, with an added `"event":"result"` key; `evaluation_status` / `status` / `failing` / `at_risk` / `degraded_reason` / `object_type` keep today's exact shape and meaning. The `result` event minus its `event` key **equals** `process_health_payload(...)` for the same input (streaming and non-streaming share the same eval helpers — `_load_health_context` + `_evaluate_health` — so they can never diverge).
+- **Valid sequences:** warm → `evaluating, result`; cold + sync-ok → `syncing, evaluating, result`; cold + sync-fail/empty → `syncing, result` (degraded, no `evaluating`); no-objectType / no-org → `result` only.
+- **Fail-loud invariant:** every request ends with **exactly one** `result`. A degraded/error outcome is a `result` with `evaluation_status:"degraded"`, never a silent all-clear. The generator (`stream_health_payload`) wraps its whole body so an unexpected exception still yields a terminal degraded `result` (reason `sync_failed`) rather than a mid-stream 500 once bytes are on the wire.
+
 ### Pricing rule explainer (rules/pricing.py)
 
 V1 deterministic explainer that mirrors the validation-rule pipeline for CPQ pricing rules. `sync_pricing_rules` fetches `SBQQ__PriceRule__c` + `SBQQ__PriceCondition__c` + `SBQQ__PriceAction__c` via SOQL and caches them by org. `process_pricing_payload` evaluates conditions + applies actions against each line in the payload, returning per-line mutation traces shaped as `{lines: [{line_id, product, field_traces: {api: [{rule, rule_id, from, to, because, action_description}]}, skipped_rules}]}`.
