@@ -926,11 +926,15 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
         # fallback (no rule attribution) and skip when org_id isn't resolved
         # (record_error_event no-ops in that case anyway).
         if error.get("rule"):
-            # Project triggered_branches to the {index, description} pairs the
-            # event store cares about. Branch identity is the integer index;
-            # the description is a snapshot for display only.
+            # Project triggered_branches to the {index, description, source}
+            # triples the event store cares about. Branch identity is the
+            # integer index; the description is a snapshot for display only.
+            # `source` ('deterministic' | 'llm') is recorded here - at the
+            # response site, downstream of every cache - so the per-branch
+            # LLM-fallback RATE stays exact even when an eval-cache hit skips
+            # the describer (and therefore skips the llm_fallback_events log).
             branches_for_event = [
-                {"index": b["index"], "description": b.get("description")}
+                {"index": b["index"], "description": b.get("description"), "source": b.get("source")}
                 for b in (error.get("triggered_branches") or [])
                 if isinstance(b.get("index"), int)
             ]
