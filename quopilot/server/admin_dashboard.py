@@ -127,6 +127,39 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 
   <section class="card full">
+    <h2>Where Determinism Is Weak
+        <span class="meta">— branches the deterministic describer keeps failing on</span></h2>
+    <table id="fallback-table">
+      <thead><tr>
+        <th>Rule</th>
+        <th>Branch</th>
+        <th>Fallbacks</th>
+        <th class="rate-col">Rate</th>
+        <th>Top reason</th>
+        <th>Rejected deterministic text</th>
+        <th>Sample LLM rewrite</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Top Functions Feeding the LLM</h2>
+    <table id="features-table">
+      <thead><tr><th>Function</th><th>Fallbacks</th><th>Rules</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Fallback Reasons</h2>
+    <table id="reasons-table">
+      <thead><tr><th>Reason</th><th>Fallbacks</th><th>Rules</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card full">
     <h2>Daily Volume <span id="ts-rule" class="meta"></span></h2>
     <canvas id="ts-chart"></canvas>
   </section>
@@ -252,7 +285,108 @@ async function loadBranches() {
   }
 }
 
-function refreshAll() { loadRules(); loadUsers(); loadBranches(); }
+function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+
+function cell(text, max) {
+  const full = text || "—";
+  const short = full.length > max ? full.slice(0, max - 3) + "…" : full;
+  return `<td title="${esc(full).replace(/"/g, '&quot;')}">${esc(short)}</td>`;
+}
+
+// Per-branch fallback RATE comes from error_events.top_branches, which only
+// carries `fallback_rate` once the sibling PR lands. Until then this map stays
+// empty and the Rate column is hidden — the ranking works on volume alone, so
+// a missing rate must degrade silently, never error.
+async function loadFallbackRates() {
+  try {
+    const data = await fetchJSON(`/api/admin/top-branches?days=${days()}`);
+    const map = new Map();
+    for (const b of (data.branches || [])) {
+      if (typeof b.fallback_rate === "number") {
+        map.set(`${b.rule_name}::${b.branch_index}`, b.fallback_rate);
+      }
+    }
+    return map;
+  } catch (e) {
+    console.warn("fallback rates unavailable:", e);
+    return new Map();
+  }
+}
+
+async function loadFallbackBranches() {
+  const tbody = document.querySelector("#fallback-table tbody");
+  tbody.innerHTML = "";
+  const [rates, data] = await Promise.all([
+    loadFallbackRates(),
+    fetchJSON(`/api/admin/top-fallback-branches?days=${days()}`).catch(e => ({ error: e })),
+  ]);
+  // Hide the Rate column entirely when no rate data exists yet.
+  const showRate = rates.size > 0;
+  for (const el of document.querySelectorAll("#fallback-table .rate-col")) {
+    el.style.display = showRate ? "" : "none";
+  }
+  const cols = showRate ? 7 : 6;
+
+  if (data.error) {
+    tbody.innerHTML = `<tr><td colspan="${cols}" class="empty">Error: ${esc(data.error)}</td></tr>`;
+    return;
+  }
+  const branches = data.branches || [];
+  if (!branches.length) {
+    tbody.innerHTML = `<tr><td colspan="${cols}" class="empty">No LLM fallbacks recorded — the deterministic describer is handling everything seen so far.</td></tr>`;
+    return;
+  }
+  for (const b of branches) {
+    const tr = document.createElement("tr");
+    const rate = rates.get(`${b.rule_name}::${b.branch_index}`);
+    const rateCell = showRate
+      ? `<td class="num rate-col">${typeof rate === "number" ? (rate * 100).toFixed(0) + "%" : "—"}</td>`
+      : "";
+    const llm = b.llm_status === "ok" ? b.llm_description
+              : `(${b.llm_status || "no rewrite"})`;
+    tr.innerHTML = `<td>${esc(b.rule_name)}</td>`
+                 + `<td class="num">#${esc(b.branch_index)}</td>`
+                 + `<td class="num">${esc(b.count)}</td>`
+                 + rateCell
+                 + `<td>${esc(b.top_reason || "—")}</td>`
+                 + cell(b.rejected_description, 70)
+                 + cell(llm, 70);
+    tbody.appendChild(tr);
+  }
+}
+
+async function loadSimpleTable(sel, path, key, nameField, colspan, emptyMsg) {
+  const tbody = document.querySelector(`${sel} tbody`);
+  tbody.innerHTML = "";
+  try {
+    const data = await fetchJSON(`${path}?days=${days()}`);
+    const rows = data[key] || [];
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="${colspan}" class="empty">${emptyMsg}</td></tr>`;
+      return;
+    }
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${esc(r[nameField] || "—")}</td>`
+                   + `<td class="num">${esc(r.count)}</td>`
+                   + `<td class="num">${esc(r.unique_rules)}</td>`;
+      tbody.appendChild(tr);
+    }
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="${colspan}" class="empty">Error: ${esc(e)}</td></tr>`;
+  }
+}
+
+function refreshAll() {
+  loadRules();
+  loadUsers();
+  loadBranches();
+  loadFallbackBranches();
+  loadSimpleTable("#features-table", "/api/admin/top-fallback-features", "features",
+                  "function", 3, "No function-level fallbacks recorded.");
+  loadSimpleTable("#reasons-table", "/api/admin/top-fallback-reasons", "reasons",
+                  "reason", 3, "No fallback reasons recorded.");
+}
 
 document.getElementById("refresh").addEventListener("click", refreshAll);
 document.getElementById("days").addEventListener("change", refreshAll);

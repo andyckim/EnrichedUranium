@@ -12,6 +12,13 @@ Dashboard data endpoints (session-token identity via the auth gate + is_admin fl
     GET  /api/admin/rule-timeseries    — daily counts for one rule
     GET  /api/admin/top-branches       — top (rule, branch_index) pairs
     GET  /api/admin/branch-timeseries  — daily counts for one branch
+    GET  /api/admin/top-fallback-branches — branches by LLM-fallback volume
+    GET  /api/admin/top-fallback-reasons  — fallback categories by volume
+    GET  /api/admin/top-fallback-features — formula functions by volume
+
+The three top-fallback-* endpoints read `llm_fallback_events` (not
+`error_events`) and back the "Where determinism is weak" dashboard panel: the
+ranked backlog of where the deterministic describer fell short.
 
 Branch identity is the integer index into flatten_or(ast); the description
 is included for display only. Aggregating by description would conflate /
@@ -208,6 +215,55 @@ def admin_top_branches():
     from quopilot.storage.events import top_branches
     rows = top_branches(user["organization_id"], days=days, limit=20)
     return jsonify({"days": days, "branches": rows})
+
+
+@bp.route("/top-fallback-branches", methods=["GET", "OPTIONS"])
+def admin_top_fallback_branches():
+    """Top (rule, branch_index) pairs by LLM-fallback count.
+
+    Same branch identity contract as /top-branches, but sourced from
+    llm_fallback_events: these are the branches the DETERMINISTIC describer
+    keeps failing on, carrying the rejected text, the reason distribution, and
+    a sample LLM rewrite to aim the fix at.
+    """
+    if request.method == "OPTIONS":
+        return "", 204
+    user, err = _require_admin(g.sf_user_id)
+    if err:
+        return err
+    days = int(request.args.get("days", 30))
+    from quopilot.storage.llm_fallbacks import top_fallback_branches
+    rows = top_fallback_branches(user["organization_id"], days=days, limit=20)
+    return jsonify({"days": days, "branches": rows})
+
+
+@bp.route("/top-fallback-reasons", methods=["GET", "OPTIONS"])
+def admin_top_fallback_reasons():
+    """Fallback reasons by count — which CATEGORY of weakness dominates."""
+    if request.method == "OPTIONS":
+        return "", 204
+    user, err = _require_admin(g.sf_user_id)
+    if err:
+        return err
+    days = int(request.args.get("days", 30))
+    from quopilot.storage.llm_fallbacks import top_fallback_reasons
+    rows = top_fallback_reasons(user["organization_id"], days=days, limit=20)
+    return jsonify({"days": days, "reasons": rows})
+
+
+@bp.route("/top-fallback-features", methods=["GET", "OPTIONS"])
+def admin_top_fallback_features():
+    """Formula functions by count — WHICH construct most often defeats the
+    describer. The most directly actionable engine backlog."""
+    if request.method == "OPTIONS":
+        return "", 204
+    user, err = _require_admin(g.sf_user_id)
+    if err:
+        return err
+    days = int(request.args.get("days", 30))
+    from quopilot.storage.llm_fallbacks import top_fallback_features
+    rows = top_fallback_features(user["organization_id"], days=days, limit=20)
+    return jsonify({"days": days, "features": rows})
 
 
 @bp.route("/branch-timeseries", methods=["GET", "OPTIONS"])
