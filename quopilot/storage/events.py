@@ -30,6 +30,11 @@ _event_executor = ThreadPoolExecutor(
 
 _TTL_SECONDS = 90 * 24 * 60 * 60  # 90 days
 
+# Which describer produced a branch's text. Anything else is normalized to None
+# rather than stored verbatim - a typo'd value would silently skew the
+# fallback-rate denominator instead of failing visibly.
+_BRANCH_SOURCES = frozenset({"deterministic", "llm"})
+
 
 # ── Indexes ──
 
@@ -63,11 +68,18 @@ def record_error_event(*, org_id, rule_name, kind, object_type=None,
     No-ops without an org_id — events without an org are not attributable to any
     customer's dashboard, and recording them would just bloat the collection.
 
-    `branches` is an optional list of {index, description} dicts identifying the
-    OR-branches that fired for this error. Branch identity is the integer index
-    (position in flatten_or(ast)); description is a point-in-time snapshot for
-    display only. Aggregations group by (rule_name, branches.index) — never by
-    description, which is non-deterministic across LLM rewrites.
+    `branches` is an optional list of {index, description, source} dicts
+    identifying the OR-branches that fired for this error. Branch identity is
+    the integer index (position in flatten_or(ast)); description is a
+    point-in-time snapshot for display only. Aggregations group by
+    (rule_name, branches.index) — never by description, which is
+    non-deterministic across LLM rewrites.
+
+    `source` is 'deterministic' | 'llm' (or absent - older callers omit it) and
+    records which describer produced this branch's text. Captured here, at the
+    response site, it survives every cache layer, so top_branches can report the
+    exact per-branch LLM-fallback rate. It is a RATE signal only: the reason a
+    fallback happened belongs to the llm_fallback_events log.
 
     Returns immediately; the actual MongoDB insert runs on a background thread.
     Any pymongo exception is logged at WARNING and swallowed — a write failure
@@ -77,14 +89,19 @@ def record_error_event(*, org_id, rule_name, kind, object_type=None,
         return
 
     # Defensively normalize branches: drop entries without an integer index, cap
-    # description length so a runaway LLM output can't bloat the document.
+    # description length so a runaway LLM output can't bloat the document, and
+    # none-out an unrecognized `source` so the fallback-rate aggregation can
+    # only ever divide known values.
     normalized_branches = []
     for b in (branches or []):
         idx = b.get("index") if isinstance(b, dict) else None
         if not isinstance(idx, int):
             continue
         desc = (b.get("description") or "")[:500] or None
-        normalized_branches.append({"index": idx, "description": desc})
+        src = b.get("source")
+        if src not in _BRANCH_SOURCES:
+            src = None
+        normalized_branches.append({"index": idx, "description": desc, "source": src})
 
     doc = {
         "org_id": org_id,
@@ -203,7 +220,15 @@ def top_branches(org_id, days=30, limit=20):
     Description is selected via $last for display only and must NEVER be
     used as a grouping key (LLM rewrites can vary across runs).
 
-    Returns: [{rule_name, branch_index, description, count, unique_users, last_seen}, ...]
+    `llm_count` / `fallback_rate` are the exact per-branch LLM-fallback rate:
+    how often this branch's explanation had to come from the LLM rather than
+    the deterministic describer. Branches with a high rate are the ones worth
+    teaching the describer next; the WHY lives in llm_fallback_events.
+    Events written before `source` was captured count as non-LLM (source None),
+    which understates the rate over a window spanning the rollout.
+
+    Returns: [{rule_name, branch_index, description, count, unique_users,
+               llm_count, fallback_rate, last_seen}, ...]
     """
     if not org_id:
         return []
@@ -226,6 +251,8 @@ def top_branches(org_id, days=30, limit=20):
             # the same (rule, index) may carry slightly different descriptions
             # if the LLM rewrote them differently; this picks one to show.
             "description": {"$last": "$branches.description"},
+            # Exact fallback numerator: branches whose text the LLM produced.
+            "llm_count": {"$sum": {"$cond": [{"$eq": ["$branches.source", "llm"]}, 1, 0]}},
         }},
         {"$project": {
             "_id": 0,
@@ -234,6 +261,14 @@ def top_branches(org_id, days=30, limit=20):
             "description": 1,
             "count": 1,
             "unique_users": {"$size": {"$setDifference": ["$unique_users", [None]]}},
+            "llm_count": 1,
+            # $group guarantees count >= 1, but divide defensively - a zero
+            # denominator would surface as a Mongo error, not a bad number.
+            "fallback_rate": {"$cond": [
+                {"$gt": ["$count", 0]},
+                {"$divide": ["$llm_count", "$count"]},
+                0,
+            ]},
             "last_seen": 1,
         }},
         {"$sort": {"count": -1}},
