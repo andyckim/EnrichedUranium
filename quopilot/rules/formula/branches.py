@@ -54,7 +54,8 @@ def explain_validation_errors(errors, object_type=None, rule_count=0):
     return '\n\n'.join(parts)
 
 
-def get_validation_error_details(record, rules, is_new=True, label_map=None, org_id=None):
+def get_validation_error_details(record, rules, is_new=True, label_map=None, org_id=None,
+                                 *, salesforce_user_id=None, record_id=None):
     """Return structured validation error data for UI rendering.
 
     Returns:
@@ -65,6 +66,11 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None, org
 
     org_id is forwarded into describe_triggered_branches so the LLM L2 cache
     is namespaced per tenant.
+
+    salesforce_user_id / record_id are attribution-only — they ride down into
+    describe_triggered_branches for the LLM-fallback observability log and have
+    no effect on evaluation. Both default to None so offline callers (tools/,
+    cascades.py) are unaffected.
     """
     object_type = record.get('attributes', {}).get('type')
     if not object_type:
@@ -76,7 +82,11 @@ def get_validation_error_details(record, rules, is_new=True, label_map=None, org
         # per-condition fix computation in one pass. An empty result means no
         # branch fired — equivalent to the old `evaluate(ast)` short-circuit
         # gate, but without the duplicated parse + AST walk.
-        branches = describe_triggered_branches(rule['formula'], record, is_new, label_map, org_id=org_id)
+        branches = describe_triggered_branches(
+            rule['formula'], record, is_new, label_map, org_id=org_id,
+            rule_name=rule['name'], object_type=object_type,
+            salesforce_user_id=salesforce_user_id, record_id=record_id,
+        )
         if not branches:
             continue
 

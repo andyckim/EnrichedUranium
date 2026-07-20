@@ -126,6 +126,19 @@ ANTHROPIC_API_KEY = _optional("ANTHROPIC_API_KEY")
 #   "off": legacy truncate-only (no masking), for local debugging.
 DISAGREEMENT_FIELD_REDACTION = _optional("DISAGREEMENT_FIELD_REDACTION", "rule-fields")
 
+# ── LLM-fallback observability log (storage/llm_fallbacks.py) ──
+# One row per branch where the DETERMINISTIC describer was judged inadequate,
+# whether or not the LLM rewrite then succeeded. Drives the "where is the
+# formula engine falling short?" backlog. 90-day retention matches error_events
+# (long enough to spot a seasonal/rollout pattern, short enough to stay bounded).
+LLM_FALLBACK_RETENTION_SECONDS = int(
+    _optional("LLM_FALLBACK_RETENTION_SECONDS", str(90 * 24 * 60 * 60))  # 90 days
+)
+# Same three modes as DISAGREEMENT_FIELD_REDACTION, applied to the (already
+# branch-scoped) field values. The allowlist here is narrower still: only the
+# fields the ONE triggering branch references are ever collected.
+LLM_FALLBACK_FIELD_REDACTION = _optional("LLM_FALLBACK_FIELD_REDACTION", "rule-fields")
+
 # ── Feature flags ──
 # Default `true` keeps dev / CI behavior unchanged. Production .env should set
 # the surfaces that aren't ready for customers to `false`; gated endpoints

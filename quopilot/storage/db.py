@@ -83,6 +83,16 @@ def get_explanation_feedback():
     return get_db()["explanation_feedback"]
 
 
+def get_llm_fallback_events():
+    """Return the 'llm_fallback_events' collection — append-only log of every
+    branch where the deterministic describer was judged inadequate (whether or
+    not the LLM rewrite then succeeded). Captures the rejected deterministic
+    description, the structured reason, the LLM outcome, and the branch's own
+    referenced field values (allowlist-masked). Drives the formula-engine
+    improvement backlog. TTL-purged after 90 days."""
+    return get_db()["llm_fallback_events"]
+
+
 def get_disagreements():
     """Return the 'disagreements' collection — append-only log of cases
     where the quopilot evaluator and Salesforce disagreed about whether a
