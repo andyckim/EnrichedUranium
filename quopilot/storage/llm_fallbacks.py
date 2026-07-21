@@ -47,7 +47,7 @@ describe the RULE, not the customer, and are truncated.
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from quopilot import config
 from quopilot.privacy import mask_record
@@ -133,6 +133,170 @@ def record_llm_fallback(*, org_id, rule_name, branch_index, reason,
     }
 
     _writer.submit(_write_llm_fallback, doc)
+
+
+# ── Reads (aggregations) ──
+#
+# These back the "Where determinism is weak" dashboard panel: the ranked
+# backlog of what to teach the deterministic describer next. All three scope to
+# one org and one `days` window, mirroring storage/events.py's aggregations.
+
+
+def _since(days):
+    """Return the cutoff datetime for queries with a `days` window."""
+    return datetime.now(timezone.utc) - timedelta(days=int(days))
+
+
+def top_fallback_branches(org_id, days=30, limit=20):
+    """Branches ordered by LLM-fallback count over the window.
+
+    THE primary "iterate on determinism" view: each row is one (rule_name,
+    branch_index) the describer keeps failing on, with enough context to fix it
+    — the rejected deterministic text, why it was rejected, and what the LLM
+    said instead (a ready-made target for the deterministic phrasing).
+
+    Grouping is strictly by (rule_name, branch_index), the same stable identity
+    contract as events.top_branches — never by description, which varies across
+    LLM runs.
+
+    The pipeline groups twice: once by (rule, branch, reason) to get exact
+    per-reason counts, then by (rule, branch) to roll those up into a
+    distribution. Intermediate rows are sorted by recency before the second
+    group so `$last` picks the newest sample of each display-only field.
+
+    Returns: [{rule_name, branch_index, count, unique_users, last_seen,
+               rejected_description, reasons: [{reason, count}, ...],
+               top_reason, llm_status, llm_description}, ...]
+    """
+    if not org_id:
+        return []
+    pipeline = [
+        {"$match": {"org_id": org_id, "timestamp": {"$gte": _since(days)}}},
+        # Ascending so $last == newest within each group.
+        {"$sort": {"timestamp": 1}},
+        {"$group": {
+            "_id": {"rule": "$rule_name", "index": "$branch_index", "reason": "$reason"},
+            "reason_count": {"$sum": 1},
+            "users": {"$addToSet": "$salesforce_user_id"},
+            "last_seen": {"$max": "$timestamp"},
+            # Display-only samples — never grouping keys.
+            "rejected_description": {"$last": "$rejected_description"},
+            "llm_status": {"$last": "$llm_status"},
+            "llm_description": {"$last": "$llm_description"},
+        }},
+        {"$sort": {"last_seen": 1}},
+        {"$group": {
+            "_id": {"rule": "$_id.rule", "index": "$_id.index"},
+            "count": {"$sum": "$reason_count"},
+            "reasons": {"$push": {"reason": "$_id.reason", "count": "$reason_count"}},
+            # Array of per-reason user sets; flattened to one set below.
+            "user_sets": {"$push": "$users"},
+            "last_seen": {"$max": "$last_seen"},
+            "rejected_description": {"$last": "$rejected_description"},
+            "llm_status": {"$last": "$llm_status"},
+            "llm_description": {"$last": "$llm_description"},
+        }},
+        {"$project": {
+            "_id": 0,
+            "rule_name": "$_id.rule",
+            "branch_index": "$_id.index",
+            "count": 1,
+            "reasons": 1,
+            "unique_users": {"$size": {"$setDifference": [
+                {"$reduce": {
+                    "input": "$user_sets",
+                    "initialValue": [],
+                    "in": {"$setUnion": ["$$value", "$$this"]},
+                }},
+                [None],
+            ]}},
+            "last_seen": 1,
+            "rejected_description": 1,
+            "llm_status": 1,
+            "llm_description": 1,
+        }},
+        {"$sort": {"count": -1}},
+        {"$limit": int(limit)},
+    ]
+    rows = list(get_llm_fallback_events().aggregate(pipeline))
+    # Rank each row's reason distribution and surface the dominant one. Done in
+    # Python rather than with $sortArray so the pipeline stays portable across
+    # server versions.
+    for r in rows:
+        r["reasons"] = sorted(r.get("reasons") or [],
+                              key=lambda x: x.get("count") or 0, reverse=True)
+        r["top_reason"] = r["reasons"][0]["reason"] if r["reasons"] else None
+    return rows
+
+
+def top_fallback_reasons(org_id, days=30, limit=20):
+    """Fallback CATEGORIES ordered by count — which failure mode dominates.
+
+    Coarser than top_fallback_branches: answers "is the backlog mostly
+    unsupported functions, or mostly over-deep formulas?" before you pick a
+    specific branch to work on.
+
+    Returns: [{reason, count, unique_rules, last_seen}, ...]
+    """
+    if not org_id:
+        return []
+    pipeline = [
+        {"$match": {"org_id": org_id, "timestamp": {"$gte": _since(days)}}},
+        {"$group": {
+            "_id": "$reason",
+            "count": {"$sum": 1},
+            "unique_rules": {"$addToSet": "$rule_name"},
+            "last_seen": {"$max": "$timestamp"},
+        }},
+        {"$project": {
+            "_id": 0,
+            "reason": "$_id",
+            "count": 1,
+            "unique_rules": {"$size": {"$setDifference": ["$unique_rules", [None]]}},
+            "last_seen": 1,
+        }},
+        {"$sort": {"count": -1}},
+        {"$limit": int(limit)},
+    ]
+    return list(get_llm_fallback_events().aggregate(pipeline))
+
+
+def top_fallback_features(org_id, days=30, limit=20):
+    """Formula FUNCTIONS ordered by how often they defeat the describer.
+
+    The single most actionable list — "PRIORVALUE 120, ISCHANGED 90" reads
+    directly as the engine backlog, in priority order.
+
+    Unwinds `unsupported_functions` (the full matched set), not the scalar
+    `feature` (only the primary one), so a branch using both PRIORVALUE and
+    ISCHANGED counts toward both. Rows whose reason isn't function-related have
+    an empty array and drop out at the $unwind, which is correct — they belong
+    in top_fallback_reasons instead.
+
+    Returns: [{function, count, unique_rules, last_seen}, ...]
+    """
+    if not org_id:
+        return []
+    pipeline = [
+        {"$match": {"org_id": org_id, "timestamp": {"$gte": _since(days)}}},
+        {"$unwind": "$unsupported_functions"},
+        {"$group": {
+            "_id": "$unsupported_functions",
+            "count": {"$sum": 1},
+            "unique_rules": {"$addToSet": "$rule_name"},
+            "last_seen": {"$max": "$timestamp"},
+        }},
+        {"$project": {
+            "_id": 0,
+            "function": "$_id",
+            "count": 1,
+            "unique_rules": {"$size": {"$setDifference": ["$unique_rules", [None]]}},
+            "last_seen": 1,
+        }},
+        {"$sort": {"count": -1}},
+        {"$limit": int(limit)},
+    ]
+    return list(get_llm_fallback_events().aggregate(pipeline))
 
 
 def _write_llm_fallback(doc):
