@@ -645,6 +645,40 @@ class ChecksOnlyIsHermeticTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
 
+class GenerateRunIsolationTests(unittest.TestCase):
+    """Generate mode must really re-ask the model, not replay a cached answer.
+
+    The L2 key is sha256(description + field_values) — no prompt, no model — so
+    a stable namespace plus a warm L1 would make a post-prompt-edit run report
+    the previous run's numbers.
+    """
+
+    def test_each_run_gets_its_own_namespace(self):
+        from quopilot.storage import cache
+
+        first, second = runner._open_generate_run(), runner._open_generate_run()
+        self.assertNotEqual(first, second)
+        for org in (first, second):
+            self.assertTrue(org.startswith("__qp_eval__"))
+            # A falsy org raises here by design; the sentinel must not.
+            cache._ns(org)
+
+    def test_opening_a_run_empties_the_in_process_l1(self):
+        from quopilot.rules.formula import llm as _llm
+
+        _llm._llm_cache["stale"] = {"description": "old", "fix": "old"}
+        runner._open_generate_run()
+        self.assertEqual(_llm._llm_cache, {})
+
+    def test_score_logged_never_touches_the_l1(self):
+        from quopilot.rules.formula import llm as _llm
+
+        _llm._llm_cache["keep"] = {"description": "d", "fix": "f"}
+        self.addCleanup(_llm._llm_cache.clear)
+        self.assertEqual(_run_quiet(_GOLDEN_ARGV), 0)
+        self.assertIn("keep", _llm._llm_cache)
+
+
 class GateExitCodeTests(unittest.TestCase):
     _BASELINE = {"metrics": {"fix_verified_rate": 0.90, "pii_pass_rate": 1.0}}
 

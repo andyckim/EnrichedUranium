@@ -36,18 +36,43 @@ tools/sweep/runner.py.
 
 import argparse
 import sys
+import uuid
 
 from . import config, dataset, differ, reporter
 
-# The L2 explanation cache namespaces every key by org, and `cache._ns` RAISES
-# on a falsy org by design (the retired `_global` namespace), so org_id=None
-# would blow up before _llm_explain_branch's own try/except on the redis and
-# mongodb backends. A constant synthetic id keeps the eval's reads and writes in
-# their own harmless drawer, well away from any real tenant's.
-_EVAL_ORG_ID = "__qp_eval__"
+
+def _open_generate_run():
+    """Give this generate run a private, EMPTY explanation cache, and return the
+    org namespace it should read and write under.
+
+    Two things are load-bearing here, and generate mode is a history report
+    rather than a regression gate without both:
+
+      - The org id must be truthy: `cache._ns` RAISES on a falsy org by design
+        (the retired `_global` namespace), so `org_id=None` blows up before
+        `_llm_explain_branch`'s own try/except on the redis and mongodb
+        backends. It must also be UNIQUE per run, because the L2 key is
+        `sha256(deterministic_description + field_values)` — it carries neither
+        the prompt nor the model, so the same case before and after a prompt
+        edit is one indistinguishable key. A constant namespace would replay
+        the previous run's answers, spend no tokens, report no change, and bake
+        stale numbers into a `--set-baseline`. The per-run namespaces are
+        TTL-bounded (`_LLM_EXPLAIN_TTL`), so they expire on their own.
+      - The in-process L1 (`_llm_cache`) is keyed the SAME way and is not
+        namespaced by org at all, so a fresh L2 namespace alone would still be
+        answered from L1 within one process. Clearing it once per run — never
+        per case, which would defeat nothing and hide real intra-run reuse —
+        closes that.
+
+    Both are deliberately confined to this path: score-logged and --checks-only
+    make no model calls and must keep their zero-network guarantee untouched.
+    """
+    from quopilot.rules.formula import llm as _llm
+    _llm._llm_cache.clear()
+    return f"__qp_eval__{uuid.uuid4().hex}"
 
 
-def _generate(case):
+def _generate(case, org_id):
     """Re-run the model under test for one case. Returns (output, target_field)."""
     from quopilot.rules.formula import describe_formula
     from quopilot.rules.formula.llm import _llm_explain_branch
@@ -56,7 +81,7 @@ def _generate(case):
     ctx = engine.build_context(case)
     deterministic = describe_formula(ctx.branch_node, ctx.label_map)
     result = _llm_explain_branch(deterministic, ctx.branch_node, ctx.record,
-                                 ctx.label_map, org_id=_EVAL_ORG_ID)
+                                 ctx.label_map, org_id=org_id)
     if not result:
         return {"description": None, "fix": None, "status": "failed"}, None
     return ({"description": result["description"], "fix": result["fix"], "status": "ok"},
@@ -69,12 +94,14 @@ def run(*, dataset_name, mode="generate", checks_only=False, holdout=False,
     manifest = dataset.load_manifest(dataset_name)
     print(f"Dataset {dataset_name}{' (holdout)' if holdout else ''}: {len(cases)} case(s)")
 
+    eval_org_id = _open_generate_run() if mode == "generate" else None
+
     rows = []
     for case in cases:
         target_field, target_known = None, False
         if mode == "generate":
             try:
-                output, target_field = _generate(case)
+                output, target_field = _generate(case, eval_org_id)
                 target_known = True
             except Exception as e:
                 output = {"description": None, "fix": None, "status": "failed"}
