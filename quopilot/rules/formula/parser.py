@@ -2,7 +2,12 @@
 
 Operator precedence (lowest → highest): || → && → = / == / != / <> →
 < > <= >= → + - & → * / → ^ → ! - (unary) → primary.
+
+`parse_formula` is memoized (see its docstring): the AST it hands back is a
+SHARED, process-wide instance and every consumer must treat it as immutable.
 """
+
+from functools import lru_cache
 
 from .ast import BinOp, FieldRef, FuncCall, GlobalRef, Literal, UnaryOp
 from .tokenizer import tokenize
@@ -126,6 +131,25 @@ class Parser:
         raise ValueError(f"Unexpected token: {tok.kind} {tok.value!r}")
 
 
+@lru_cache(maxsize=4096)
 def parse_formula(formula):
-    """Parse a Salesforce formula string into an AST."""
+    """Parse a Salesforce formula string into an AST.
+
+    Memoized per formula string. Parsing is deterministic — the same string
+    always yields an equivalent AST — and the same handful of rule formulas is
+    re-parsed on every /api/explain and /api/quote-health request (once per rule
+    in get_at_risk_details, again in describe_triggered_branches) as well as at
+    sync time when the field indexes are built. Caching collapses all of that to
+    one parse per distinct formula per process.
+
+    The returned AST is therefore a SHARED instance: callers may only READ it.
+    Never assign to a node attribute or mutate `node.args` in place — that would
+    leak across requests, rules and orgs. Every consumer in the package
+    (evaluator, describer, branches, the ast.py walkers, llm) is read-only; keep
+    it that way.
+
+    maxsize bounds the memory (formulas are small strings and their ASTs a few
+    dozen nodes); the cache is per-process, so each gunicorn worker keeps its
+    own. Parse failures raise as before and are not cached.
+    """
     return Parser(tokenize(formula)).parse()
