@@ -56,7 +56,7 @@ That is a manual, low-frequency cross-check, deliberately not part of this gate.
 
 ```bash
 # Hermetic: deterministic checks over the committed golden set, no network.
-# This is the CI step.
+# This is the CI step (CI adds --no-report so it leaves no artifacts).
 .venv/bin/python -m tools.eval.runner --dataset golden --checks-only --mode score-logged
 
 # Build a dataset version from the production log (needs Mongo).
@@ -81,6 +81,13 @@ Telling them apart is a **follow-up** that needs production to expose a `target_
 - `--mode score-logged` scores `logged_llm` straight from the case. Costs nothing and retro-scores a dataset.
 
 `--checks-only` is a hard promise of zero network calls, so it forces score-logged; asking for `--mode generate` alongside it is an error rather than a silent downgrade.
+
+**Generate mode runs under a fresh, private explanation cache**, and it has to.
+The L2 key is `sha256(deterministic_description + field_values)` - it carries neither the prompt nor the model, so the same case before and after a prompt edit is one indistinguishable key.
+Each generate run therefore opens a unique `__qp_eval__<uuid>` org namespace (truthy, because `cache._ns` raises on a falsy org since the `_global` namespace was retired) and clears the in-process L1 `_llm_cache` once.
+Without both, a run would replay the previous run's answers, spend no tokens, report no change, and bake stale numbers into a `--set-baseline`.
+The per-run namespaces are TTL-bounded, so they expire on their own.
+`--mode score-logged` and `--checks-only` make no model calls and are untouched by this.
 
 **Model choice is not a knob.** `config.MODEL_UNDER_TEST` is a report *label* for the model `_llm_explain_branch` hardcodes; there is deliberately no `--model` override, because one would emit a report (and a `--set-baseline` record) naming a model the run never called.
 Real model experimentation is a **follow-up** requiring `_llm_explain_branch` to accept a model parameter, and is not supported today.

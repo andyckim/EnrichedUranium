@@ -114,9 +114,9 @@ This is the Quopilot **backend** (Flask). It pairs with `../DepletedUranium`, th
 .venv/bin/python -m unittest tests.test_formula.TypeAwareNullValueTests.test_both_branches_fire_in_same_record
 .venv/bin/python -m unittest tests.test_pricing -v
 
-# LLM-explanation eval, hermetic golden subset (this exact line runs in CI,
-# after mypy). No network, no credentials, sub-second. It asserts the CHECKERS
-# still work — see tools/eval/README.md.
+# LLM-explanation eval, hermetic golden subset (CI runs this after mypy, with
+# --no-report added). No network, no credentials, sub-second. It asserts the
+# CHECKERS still work — see tools/eval/README.md.
 .venv/bin/python -m tools.eval.runner --dataset golden --checks-only --mode score-logged
 
 # Force-resync from Salesforce (bypasses TTL). sync-validation-rules also
@@ -141,9 +141,9 @@ curl -X POST -H "Authorization: Bearer $WEBHOOK_SECRET" \
 docker compose up -d   # Prometheus on :9090, Grafana on :3000
 ```
 
-There is **no autoformatter**; match the surrounding style. CI runs `ruff check .` then `mypy quopilot/` then the unittest suite (`.github/workflows/tests.yml`) - run all three locally before pushing. Ruff is intentionally conservative today (`select = ["F", "I"]`: pyflakes + import sort only).
+There is **no autoformatter**; match the surrounding style. CI runs `ruff check .` then `mypy quopilot/` then the hermetic eval golden subset then the unittest suite (`.github/workflows/tests.yml`) - run all four locally before pushing. Ruff is intentionally conservative today (`select = ["F", "I"]`: pyflakes + import sort only).
 
-For the offline conformance/convergence harnesses (`tools/sweep`, `tools/replay`, `tools/triage`) see **End-to-end & conformance testing** below.
+For the offline conformance/convergence harnesses (`tools/sweep`, `tools/replay`, `tools/triage`) see **End-to-end & conformance testing** below; for `tools/eval` see **LLM explanation eval** below.
 
 ## Architecture
 
@@ -386,8 +386,8 @@ Note `tools/eval/dataset.py` (module) and `tools/eval/dataset/` (data dir) share
 Recorded so they aren't repeated:
 
 - **`server.py` and `rules/formula.py` are no longer single files.** They are the `server/` (blueprints) and `rules/formula/` packages. The `README.md` and older docs/commit messages still say `formula.py` / `server.py`; trust the package layout. `formula/__init__.py` preserves the flat import path, so `from quopilot.rules.formula import evaluate` still works.
-- **A linter/type-checker *is* wired up now.** Earlier notes said "no linter." It's ruff + mypy + a unittest job in CI - run all three before pushing, not just the tests.
-- **`tools/` is not application code and not in the request path.** It's offline SF-oracle test tooling; don't import from it in `quopilot/`, and don't expect it to run in CI (it needs a live dev org).
+- **A linter/type-checker *is* wired up now.** Earlier notes said "no linter." It's ruff + mypy + the hermetic eval golden subset + a unittest job in CI - run them all before pushing, not just the tests.
+- **`tools/` is not application code and not in the request path.** It's offline oracle test tooling; don't import from it in `quopilot/`. It stays out of CI (it needs a live dev org / Mongo / an Anthropic key) with **one deliberate carve-out**: the hermetic `tools/eval` golden subset, which is synthetic, network-free and credential-free (see *LLM explanation eval*).
 - **The rule-change watcher does not run by default** (`start_watcher()` is commented out in `__main__.py`). Don't assume caches self-refresh on rule edits via polling - they refresh via webhook, TTL, or manual sync.
 - **The cold-cache ordering trap is real and still open** (see *Request pipeline*): if rules aren't synced before `_prepare_evaluation_context`, `_attach_persisted_state` returns early and every PRIORVALUE/ISCHANGED rule silently evaluates False. Warmup (`server/deps.py`) and the explicit `_get_cached_rules` mitigate it, but the hoist-into-prep is still pending.
 - **Backend response-shape changes usually need a renderer change in the companion extension** (`../DepletedUranium`). New `cause`/`source` tags, error fields, or `skipped_rules` shapes are silently dropped if the overlay renderer doesn't handle them - grep both repos.
