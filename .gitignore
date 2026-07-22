@@ -9,6 +9,9 @@ server.crt
 *.pyc
 __pycache__/
 .venv/
+# Also match a bare `.venv` — in a git worktree it's often a symlink to the
+# primary checkout's env, and the trailing-slash form doesn't catch that.
+.venv
 
 # ── Tool output artifacts (regenerable, not source) ──
 sweep_results/
