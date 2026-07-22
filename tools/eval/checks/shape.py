@@ -5,10 +5,16 @@ defects rather than styling. The length ceilings are the overlay's practical
 limit, not a style preference: a 400-character "fix" does not fit next to the
 field it is about.
 
-`target_field` is checked only in generate mode. Production coerces an invalid
-target to branch_fields[0] before anything is logged, so in score-logged mode
-the coerced value is all we ever see and reporting on it would be theatre — the
-caller passes target_field=None there and the result says `n/a`.
+`target_field` is checked only in generate mode; score-logged never observes it
+at all, so the caller passes target_field=None there and the result says `n/a`.
+
+Even in generate mode the check is limited to "did the LLM end up with a usable
+target?": `_llm_explain_branch` nulls an out-of-branch choice before returning,
+so a hallucinated target arrives here as None and is indistinguishable from one
+the LLM never supplied. Both report `missing`, and there is deliberately no
+`invented` verdict — claiming one would be unreachable theatre. Separating the
+two is a follow-up that needs production to expose a `target_field_coerced`
+flag on its result.
 """
 
 import re
@@ -49,8 +55,8 @@ def check(description, fix, *, branch_fields=(), target_field=None,
           target_field_known=False):
     """Return the shape verdict for one explanation.
 
-    target_field_known distinguishes "the LLM chose nothing" from "we can't see
-    what it chose" — only generate mode can tell those apart.
+    target_field_known distinguishes "the LLM ended up with no usable target"
+    from "we never observed one" — only generate mode can tell those apart.
     """
     problems = []
     description = description or ""
@@ -81,10 +87,7 @@ def check(description, fix, *, branch_fields=(), target_field=None,
     if target_field_known:
         if branch_fields and not target_field:
             problems.append("target_field_missing")
-        elif target_field and target_field not in branch_fields:
-            problems.append("target_field_invented")
-        target_verdict = "invented" if "target_field_invented" in problems else (
-            "missing" if "target_field_missing" in problems else "ok")
+        target_verdict = "missing" if "target_field_missing" in problems else "ok"
     else:
         target_verdict = "n/a"
 

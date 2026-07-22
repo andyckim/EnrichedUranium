@@ -18,6 +18,7 @@ Three things are pinned here:
 """
 
 import contextlib
+import dataclasses
 import io
 import unittest
 from unittest.mock import patch
@@ -132,6 +133,35 @@ class PrivacyAssertionTests(unittest.TestCase):
         bad = Case(**{**case.to_dict(), "prior": {"record_id": "a0q1"}})
         with self.assertRaises(DatasetError):
             dataset.assert_clean(bad)
+
+
+class CapTests(unittest.TestCase):
+    """The per-branch cap always applies; the per-org share cap needs several
+    tenants to be balancing anything at all."""
+
+    def _cases(self, n):
+        base = _case("Contract_Term__c > 24", {"Contract_Term__c": 36})
+        return [dataclasses.replace(base, case_id=f"c{i}", rule_name=f"R{i}")
+                for i in range(n)]
+
+    def test_a_single_tenant_extraction_is_not_mostly_discarded(self):
+        cases = self._cases(20)
+        kept = dataset.apply_caps(cases, org_of=lambda c: "org1")
+        self.assertEqual(len(kept), 20)
+
+    def test_the_org_cap_applies_once_enough_tenants_contribute(self):
+        cases = self._cases(22)
+        orgs = ["org1"] * 20 + ["org2", "org3"]
+        by_id = {c.case_id: o for c, o in zip(cases, orgs)}
+        kept = dataset.apply_caps(cases, org_of=lambda c: by_id[c.case_id])
+        limit = max(1, int(len(cases) * dataset.config.MAX_ORG_SHARE))
+        self.assertEqual(sum(1 for c in kept if by_id[c.case_id] == "org1"), limit)
+
+    def test_the_per_branch_cap_applies_regardless(self):
+        cases = [_case("Contract_Term__c > 24", {"Contract_Term__c": 36}, cid=f"c{i}")
+                 for i in range(dataset.config.MAX_CASES_PER_BRANCH + 4)]
+        kept = dataset.apply_caps(cases, org_of=lambda c: "org1")
+        self.assertEqual(len(kept), dataset.config.MAX_CASES_PER_BRANCH)
 
 
 class ExtractorTests(unittest.TestCase):
@@ -377,6 +407,24 @@ class FixVerifierAgreementTests(unittest.TestCase):
         self.assertEqual(summary["fix_verified_rate"], 1.0)
         self.assertEqual(summary["fix_unparseable_rate"], 0.5)
 
+    def test_collateral_on_a_partial_row_does_not_inflate_the_rate(self):
+        # fix_verify populates `collateral` whenever the branch stops firing,
+        # which includes fix_partial. Counting those against a verified-only
+        # denominator let the rate exceed 1.0 and trip the max gate spuriously.
+        rows = [{"case_id": "a", "capsule": "native", "verdict": Verdict.VERIFIED,
+                 "stratum": "s", "collateral": []},
+                {"case_id": "b", "capsule": "native", "verdict": Verdict.PARTIAL,
+                 "stratum": "s", "collateral": ["Other_Rule"]}]
+        summary = differ.summarize(rows)
+        self.assertEqual(summary["fix_collateral_rate"], 0.0)
+
+    def test_collateral_on_a_verified_row_is_counted(self):
+        rows = [{"case_id": "a", "capsule": "native", "verdict": Verdict.VERIFIED,
+                 "stratum": "s", "collateral": ["Other_Rule"]},
+                {"case_id": "b", "capsule": "native", "verdict": Verdict.VERIFIED,
+                 "stratum": "s", "collateral": []}]
+        self.assertEqual(differ.summarize(rows)["fix_collateral_rate"], 0.5)
+
 
 class FixVerifierIsolationTests(unittest.TestCase):
     """The AST is shared process-wide; the record edit must land on a copy."""
@@ -525,15 +573,54 @@ class ShapeTests(unittest.TestCase):
                              branch_fields={"Contract_Term__c"})
         self.assertEqual(result["target_field_check"], "n/a")
 
-    def test_target_field_hallucination_is_caught_in_generate_mode(self):
+    def test_an_absent_target_field_is_reported_missing_in_generate_mode(self):
+        # Production nulls an out-of-branch target before returning, so a
+        # hallucinated choice arrives here indistinguishable from no choice at
+        # all. Both are `missing`; there is deliberately no `invented` verdict.
         result = shape.check("The term is too long.", "Decrease it.",
                              branch_fields={"Contract_Term__c"},
-                             target_field="Other__c", target_field_known=True)
-        self.assertEqual(result["target_field_check"], "invented")
+                             target_field=None, target_field_known=True)
+        self.assertEqual(result["target_field_check"], "missing")
         self.assertFalse(result["shape_ok"])
+
+    def test_a_usable_target_field_passes(self):
+        result = shape.check("The term is too long.", "Decrease it.",
+                             branch_fields={"Contract_Term__c"},
+                             target_field="Contract_Term__c", target_field_known=True)
+        self.assertEqual(result["target_field_check"], "ok")
+        self.assertTrue(result["shape_ok"])
 
 
 # ── E3: the golden gate, and the exit code ──
+
+class LlmErrorRowTests(unittest.TestCase):
+    """A row with no output must not hand out free passes on the text checks."""
+
+    def _row(self):
+        case = _case("Contract_Term__c > 24", {"Contract_Term__c": 36})
+        return differ.score_case(
+            case, {"description": None, "fix": None, "status": "failed"})
+
+    def test_the_text_checks_are_unjudged(self):
+        row = self._row()
+        self.assertTrue(row["llm_error"])
+        for key in ("grounded_pass", "jargon_pass", "pii_pass"):
+            self.assertIsNone(row[key], key)
+        # Shape still fails honestly — empty text is a real shape defect.
+        self.assertFalse(row["shape_ok"])
+
+    def test_an_unjudged_row_stays_out_of_the_pass_rate_denominators(self):
+        good = _case("Contract_Term__c > 24", {"Contract_Term__c": 36}, cid="ok")
+        rows = [self._row(),
+                differ.score_case(good, {
+                    "description": "The contract term is longer than allowed.",
+                    "fix": "Decrease the contract term to 24 or less.",
+                    "status": "ok"})]
+        summary = differ.summarize(rows)
+        for metric in ("grounded_pass_rate", "jargon_pass_rate", "pii_pass_rate"):
+            self.assertEqual(summary[metric], 1.0, metric)
+        self.assertEqual(summary["shape_pass_rate"], 0.5)
+
 
 class _NoSockets:
     """Any attempt to open a socket is a failed promise, not a slow test."""

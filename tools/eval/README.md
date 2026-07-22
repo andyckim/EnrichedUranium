@@ -75,10 +75,15 @@ That is a manual, low-frequency cross-check, deliberately not part of this gate.
 ### Two run modes, and the distinction matters
 
 - `--mode generate` (default) calls `_llm_explain_branch` itself for each case, so it measures the **current code** — that is what makes it a regression gate rather than a history report.
-It is also the only mode that can see the **raw, pre-coercion** `target_field`: production coerces an invalid target to `branch_fields[0]` before anything is logged, so score-logged mode reports `target_field_check: n/a` rather than pretending.
+It is also the only mode that observes `target_field` at all, so score-logged reports `target_field_check: n/a` rather than pretending.
+It sees the value **after** production has already nulled an out-of-branch choice, so it can report `missing` but never `invented`: a hallucinated target and an absent one are indistinguishable from outside `_llm_explain_branch`.
+Telling them apart is a **follow-up** that needs production to expose a `target_field_coerced` flag on its result; until then the harness deliberately does not claim to measure target-field hallucination.
 - `--mode score-logged` scores `logged_llm` straight from the case. Costs nothing and retro-scores a dataset.
 
 `--checks-only` is a hard promise of zero network calls, so it forces score-logged; asking for `--mode generate` alongside it is an error rather than a silent downgrade.
+
+**Model choice is not a knob.** `config.MODEL_UNDER_TEST` is a report *label* for the model `_llm_explain_branch` hardcodes; there is deliberately no `--model` override, because one would emit a report (and a `--set-baseline` record) naming a model the run never called.
+Real model experimentation is a **follow-up** requiring `_llm_explain_branch` to accept a model parameter, and is not supported today.
 
 ## Dataset
 

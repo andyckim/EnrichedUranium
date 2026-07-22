@@ -73,12 +73,6 @@ def score_case(case, llm_output, *, target_field=None, target_field_known=False)
     description = row["description"]
     fix = row["fix"]
 
-    lint_result = lint.check(description, fix)
-    row["jargon_pass"] = lint_result["jargon_pass"]
-    row["pii_pass"] = lint_result["pii_pass"]
-    row["jargon"] = lint_result["jargon"]
-    row["pii"] = lint_result["pii"] + [f"sf_id:{i}" for i in lint_result["sf_id"]]
-
     shape_result = shape.check(description, fix,
                                branch_fields=ctx.branch_fields,
                                target_field=target_field,
@@ -87,15 +81,26 @@ def score_case(case, llm_output, *, target_field=None, target_field_known=False)
     row["problems"] = shape_result["problems"]
     row["target_field_check"] = shape_result["target_field_check"]
 
+    if row["llm_error"]:
+        # There is no text, so lint and grounding have nothing to judge. They
+        # stay None so `_pass_rate` leaves the row out of their denominators
+        # entirely — the same discipline `fix_unparseable` gets. Counting them
+        # as passes would let a run of total LLM failures inflate three gated
+        # quality metrics. `shape_ok` above still fails, honestly.
+        row["detail"] = f"no output to verify (llm_status={row['llm_status']!r})"
+        return row
+
+    lint_result = lint.check(description, fix)
+    row["jargon_pass"] = lint_result["jargon_pass"]
+    row["pii_pass"] = lint_result["pii_pass"]
+    row["jargon"] = lint_result["jargon"]
+    row["pii"] = lint_result["pii"] + [f"sf_id:{i}" for i in lint_result["sf_id"]]
+
     grounded_result = grounded.check(ctx, description, fix)
     row["grounded_pass"] = grounded_result["grounded_pass"]
     row["invented_fields"] = grounded_result["invented_fields"]
     row["invented_values"] = grounded_result["invented_values"]
     row["vocabulary"] = grounded_result["vocabulary"]
-
-    if row["llm_error"]:
-        row["detail"] = f"no output to verify (llm_status={row['llm_status']!r})"
-        return row
 
     fix_result = fix_verify.check(ctx, fix)
     row["verdict"] = fix_result["verdict"]
@@ -127,6 +132,12 @@ def summarize(rows, *, native_only=True):
     # Unparseable is deliberately absent from this denominator — see the module
     # docstring. So are NA/ERROR rows, which had no output to verify.
     verifiable = verified + partial + ineffective
+    # Numerator and denominator must describe the SAME population. `collateral`
+    # is populated whenever the branch stops firing, which includes fix_partial,
+    # so counting it over every row while dividing by the verified ones alone
+    # would let the rate exceed 1.0 and trip the max gate spuriously.
+    collateral = sum(1 for r in scored
+                     if r["verdict"] == Verdict.VERIFIED and r.get("collateral"))
 
     def _pass_rate(key):
         judged = [r for r in scored if r.get(key) is not None]
@@ -137,7 +148,7 @@ def summarize(rows, *, native_only=True):
         "verdicts": dict(sorted(counts.items())),
         "fix_verified_rate": _rate(verified, verifiable),
         "fix_unparseable_rate": _rate(unparseable, total),
-        "fix_collateral_rate": _rate(sum(1 for r in scored if r.get("collateral")), verified),
+        "fix_collateral_rate": _rate(collateral, verified),
         "grounded_pass_rate": _pass_rate("grounded_pass"),
         "jargon_pass_rate": _pass_rate("jargon_pass"),
         "pii_pass_rate": _pass_rate("pii_pass"),

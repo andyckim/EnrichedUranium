@@ -26,7 +26,7 @@ Sub-second, no network, no credentials. It runs in CI after `mypy`.
 | `g26`–`g29` | Groundedness: an invented label, an invented label inside the fix, a raw API name (jargon but grounded), an invented API name (both). |
 | `g30`–`g33` | Lint: formula vocabulary, a Salesforce record Id, an email address, a phone number. |
 | `g34`–`g37` | Shape: too long, markdown + newline, non-imperative fix, missing why. |
-| `g38`–`g40` | `llm_status != 'ok'` (the determinism-failed-**and**-fallback-failed stratum) plus one fully clean control. |
+| `g38`–`g40` | `llm_status != 'ok'` (the determinism-failed-**and**-fallback-failed stratum) plus one fully clean control. `g38`/`g39` pin `grounded_pass` / `jargon_pass` / `pii_pass` as `null`: with no text produced there is nothing to judge, so those rows must stay out of the three pass-rate denominators rather than land in them as free passes. |
 
 ## The coupling that makes this a real gate
 

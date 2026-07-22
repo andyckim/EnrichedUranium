@@ -233,6 +233,12 @@ def apply_caps(cases, *, org_of=None):
     than a Case field because the org id must never be written into the emitted
     dataset — the cap is applied during extraction, while the association is
     still in memory.
+
+    The per-org share cap only means anything once several tenants contribute:
+    below MIN_ORGS_FOR_ORG_CAP distinct orgs it would silently throw away most
+    of a perfectly good single-tenant extraction (at a 0.25 share, 75% of it),
+    so it is skipped. The per-branch cap already handles one noisy branch
+    dominating and always applies.
     """
     by_branch = {}
     kept = []
@@ -244,6 +250,9 @@ def apply_caps(cases, *, org_of=None):
         kept.append(c)
 
     if org_of is None:
+        return kept
+
+    if len({org_of(c) for c in kept}) < config.MIN_ORGS_FOR_ORG_CAP:
         return kept
 
     limit = max(1, int(len(kept) * config.MAX_ORG_SHARE))

@@ -15,8 +15,10 @@ BASELINE_DIR = os.path.join(_HERE, "baselines")
 RESULTS_DIR = os.path.normpath(os.path.join(_HERE, "..", "..", "eval_results"))
 
 # ── Models ──
-# The system under test: whatever _llm_explain_branch currently calls. Kept in
-# sync by hand; --model overrides it for an experiment run.
+# The system under test: whatever _llm_explain_branch currently calls, which
+# hardcodes its model. Kept in sync by hand, and a REPORT LABEL only — there is
+# deliberately no override flag, because one would mislabel a run that still
+# called Haiku. Swapping models is a follow-up (see the README).
 MODEL_UNDER_TEST = "claude-haiku-4-5"
 
 # ── Dataset ──
@@ -24,6 +26,9 @@ HOLDOUT_FRACTION = 0.20
 # Caps that stop one noisy branch or tenant from dominating the gate.
 MAX_CASES_PER_BRANCH = 5
 MAX_ORG_SHARE = 0.25
+# Below this many contributing orgs the share cap has no tenant to balance
+# against and would just discard most of a single-tenant extraction.
+MIN_ORGS_FOR_ORG_CAP = 3
 
 # ── Gate thresholds (report §7) ──
 # absolute: the floor/ceiling a run must clear on its own.

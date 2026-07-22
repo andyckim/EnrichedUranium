@@ -16,10 +16,10 @@ Two run modes, and the distinction matters:
 
   --mode generate (default)  The harness calls `_llm_explain_branch` itself for
       each case, so it measures the CURRENT code — that is what makes it a
-      prompt/model regression gate rather than a history report. It also sees
-      the RAW, pre-coercion target_field, which is the only way to measure
-      target-field hallucination at all: production coerces an invalid target to
-      branch_fields[0] before anything is logged.
+      prompt/model regression gate rather than a history report. It is also the
+      only mode that observes target_field at all, though only AFTER production
+      has nulled an out-of-branch choice, so it can report `missing` but never
+      `invented` — see checks/shape.py.
 
   --mode score-logged        Scores `logged_llm` straight from the case. Costs
       nothing, retro-scores a dataset, and is what the online path will use.
@@ -39,9 +39,16 @@ import sys
 
 from . import config, dataset, differ, reporter
 
+# The L2 explanation cache namespaces every key by org, and `cache._ns` RAISES
+# on a falsy org by design (the retired `_global` namespace), so org_id=None
+# would blow up before _llm_explain_branch's own try/except on the redis and
+# mongodb backends. A constant synthetic id keeps the eval's reads and writes in
+# their own harmless drawer, well away from any real tenant's.
+_EVAL_ORG_ID = "__qp_eval__"
+
 
 def _generate(case):
-    """Re-run the model under test for one case. Returns (output, raw_target)."""
+    """Re-run the model under test for one case. Returns (output, target_field)."""
     from quopilot.rules.formula import describe_formula
     from quopilot.rules.formula.llm import _llm_explain_branch
 
@@ -49,7 +56,7 @@ def _generate(case):
     ctx = engine.build_context(case)
     deterministic = describe_formula(ctx.branch_node, ctx.label_map)
     result = _llm_explain_branch(deterministic, ctx.branch_node, ctx.record,
-                                 ctx.label_map, org_id=None)
+                                 ctx.label_map, org_id=_EVAL_ORG_ID)
     if not result:
         return {"description": None, "fix": None, "status": "failed"}, None
     return ({"description": result["description"], "fix": result["fix"], "status": "ok"},
@@ -120,7 +127,6 @@ def main(argv=None):
                    help="baseline name under tools/eval/baselines/ (defaults to the dataset)")
     p.add_argument("--set-baseline", default=None, metavar="NAME",
                    help="record this run's metrics as the named baseline and exit 0")
-    p.add_argument("--model", default=None, help="override the model under test")
     p.add_argument("--include-reconstructed", action="store_true",
                    help="blend reconstructed-capsule cases into the headline metrics")
     p.add_argument("--no-report", action="store_true", help="don't write eval_results/ files")
@@ -130,8 +136,6 @@ def main(argv=None):
         # A silent downgrade here would quietly turn a CI step that promises "no
         # network" into one that makes 300 API calls.
         p.error("--checks-only cannot regenerate; pass --mode score-logged")
-    if args.model:
-        config.MODEL_UNDER_TEST = args.model
 
     try:
         payload = run(dataset_name=args.dataset, mode=args.mode,
