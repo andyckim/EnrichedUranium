@@ -14,3 +14,11 @@ __pycache__/
 sweep_results/
 replay_results/
 triage_results/
+eval_results/
+
+# Extracted eval dataset versions carry masked production data. Ignore
+# everything under dataset/ by default and re-include only the synthetic,
+# PII-free golden fixture — so a new dataset version is private unless someone
+# deliberately un-ignores it.
+tools/eval/dataset/*
+!tools/eval/dataset/golden/
