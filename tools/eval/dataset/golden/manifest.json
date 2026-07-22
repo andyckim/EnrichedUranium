@@ -1,0 +1,12 @@
+{
+  "counts": {
+    "cases": 40,
+    "holdout": 0,
+    "total": 40
+  },
+  "created_at": "2026-07-22T08:23:15.935874+00:00",
+  "gates_apply": false,
+  "note": "Hand-built, PII-free checker fixture. Every case pins what the deterministic checks must conclude; the runner's exit code comes from those expectations, not from the quality metrics.",
+  "source": "synthetic",
+  "version": "golden"
+}

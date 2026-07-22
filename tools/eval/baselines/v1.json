@@ -1,0 +1,18 @@
+{
+  "_note": "SEEDED, not measured. No production dataset has been extracted yet, so this baseline is the plan's absolute gate values, which makes it maximally conservative: any drift from the targets fails the run. Replace it with real numbers on the first extraction — `python -m tools.eval.runner --dataset v1 --set-baseline v1` — which will also drop this key.",
+  "dataset": "v1",
+  "metrics": {
+    "fix_collateral_rate": 0.05,
+    "fix_unparseable_rate": 0.1,
+    "fix_verified_rate": 0.85,
+    "grounded_pass_rate": 0.98,
+    "jargon_pass_rate": 0.99,
+    "llm_error_rate": 0.02,
+    "pii_pass_rate": 1.0,
+    "shape_pass_rate": 0.99
+  },
+  "mode": "score-logged",
+  "model": null,
+  "recorded_at": null,
+  "seeded": true
+}

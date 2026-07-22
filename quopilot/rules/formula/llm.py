@@ -377,7 +377,7 @@ def describe_triggered_branches(formula_str, record, is_new=True, label_map=None
                     rejected_description=rejected_description,
                     branch_node=branch, record=record, label_map=label_map,
                     llm_result=llm, salesforce_user_id=salesforce_user_id,
-                    record_id=record_id,
+                    record_id=record_id, is_new=is_new,
                 )
             except Exception as e:
                 log.warning("record_llm_fallback failed: %s", e)

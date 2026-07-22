@@ -43,6 +43,17 @@ never gathered in the first place. Those collected values then run through
 `attributes` and applies config.LLM_FALLBACK_FIELD_REDACTION via the shared
 quopilot.privacy.mask_record. The description/fix/reason/feature strings
 describe the RULE, not the customer, and are truncated.
+
+`eval_capsule` (schema_version 1) is the replay half of the row. `field_values`
+alone can't reproduce the evaluation: `_redact_fields` drops every underscore-
+prefixed key, so `_prior` (the entire basis of ISCHANGED / PRIORVALUE) and
+`_field_types` (which gate the type-aware NULLVALUE / ISNULL paths) are gone,
+and `is_new` was never recorded. Since PRIORVALUE and ISCHANGED are among the
+most common reasons the describer is rejected in the first place, the largest
+stratum of this log was also the least replayable. The capsule closes that gap
+for tools/eval without widening the privacy surface: `prior` is branch-scoped
+and passes through the SAME mask as `field_values`, and `field_types` carries
+Describe SCHEMA names ("Currency", "Picklist"), not customer data.
 """
 
 import logging
@@ -58,6 +69,10 @@ log = logging.getLogger("quopilot.storage.llm_fallbacks")
 _writer = ThreadPoolExecutor(max_workers=2, thread_name_prefix='llm-fallback-writer')
 
 _MAX_TEXT_LEN = 500
+
+# Bumped whenever the capsule's shape changes. tools/eval reads it to decide
+# whether a stored row is replayable by the current extractor.
+_EVAL_CAPSULE_SCHEMA_VERSION = 1
 
 
 def ensure_llm_fallback_indexes():
@@ -81,7 +96,7 @@ def record_llm_fallback(*, org_id, rule_name, branch_index, reason,
                         rejected_description=None, branch_node=None,
                         record=None, label_map=None, llm_result=None,
                         object_type=None, salesforce_user_id=None,
-                        record_id=None):
+                        record_id=None, is_new=None):
     """Fire-and-forget insert into llm_fallback_events.
 
     No-ops without an org_id — same rule as error_events / disagreements: a row
@@ -106,6 +121,8 @@ def record_llm_fallback(*, org_id, rule_name, branch_index, reason,
             call site can stay uniform with _llm_explain_branch
         llm_result: the _llm_explain_branch return value (dict or None)
         object_type / salesforce_user_id / record_id: attribution
+        is_new: the evaluation's ISNEW flag, stored in eval_capsule so the row
+            can be replayed offline. None when the caller didn't supply it.
     """
     if not org_id:
         return
@@ -127,6 +144,7 @@ def record_llm_fallback(*, org_id, rule_name, branch_index, reason,
         "llm_description": _trunc(llm_description),
         "llm_fix": _trunc(llm_fix),
         "field_values": _redact_fields(record or {}, branch_fields),
+        "eval_capsule": _eval_capsule(record or {}, branch_fields, is_new),
         "salesforce_user_id": salesforce_user_id,
         "record_id": record_id,
         "timestamp": datetime.now(timezone.utc),
@@ -377,11 +395,52 @@ def _redact_fields(record, branch_fields):
         and k != "attributes"
         and k in branch_fields
     }
+    return _mask(cleaned, branch_fields)
 
+
+def _mask(fields, branch_fields):
+    """Apply config.LLM_FALLBACK_FIELD_REDACTION to an already-narrowed dict.
+
+    Split out of _redact_fields so the eval_capsule's `prior` values go through
+    the IDENTICAL masking policy as `field_values` — the two must never drift,
+    or the capsule would become a way to read values the main path redacts.
+    """
     mode = (config.LLM_FALLBACK_FIELD_REDACTION or "").strip()
     if mode == "off":
-        return mask_record(cleaned)
+        return mask_record(fields)
     if mode == "rule-fields":
-        return mask_record(cleaned, allowlist=set(branch_fields))
+        return mask_record(fields, allowlist=set(branch_fields))
     static = {f.strip() for f in mode.split(",") if f.strip()}
-    return mask_record(cleaned, allowlist=static)
+    return mask_record(fields, allowlist=static)
+
+
+def _eval_capsule(record, branch_fields, is_new):
+    """Build the branch-scoped replay capsule (see the module docstring).
+
+    Everything here is narrowed to `branch_fields` first, exactly like
+    `field_values`: nothing off-branch is gathered, so no unrelated customer
+    field can reach the doc regardless of the redaction mode.
+
+      prior       — persisted prior values for the branch's fields, masked by
+                    _mask. Drives PRIORVALUE / ISCHANGED on replay.
+      field_types — the branch fields' Describe types. SCHEMA metadata
+                    ("Currency", "Percent"), never a customer value; drives the
+                    type-aware NULLVALUE / ISNULL / percent-scaling paths.
+      is_new      — the ISNEW flag, which the record dict never carried.
+
+    Defensive by construction: a record whose `_prior` / `_field_types` aren't
+    dicts (or are absent) degrades to empty sub-dicts rather than raising, so an
+    observability detail can't cost us the whole row.
+    """
+    prior = record.get("_prior")
+    prior = prior if isinstance(prior, dict) else {}
+    types = record.get("_field_types")
+    types = types if isinstance(types, dict) else {}
+
+    return {
+        "is_new": is_new,
+        "prior": _mask({k: v for k, v in prior.items() if k in branch_fields},
+                       branch_fields),
+        "field_types": {k: v for k, v in types.items() if k in branch_fields},
+        "schema_version": _EVAL_CAPSULE_SCHEMA_VERSION,
+    }

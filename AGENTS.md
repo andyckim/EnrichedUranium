@@ -71,6 +71,7 @@ tools/                 Offline test/diagnostic harnesses (NOT shipped in the req
   sweep/               Formula conformance: our evaluator vs SF formula fields
   replay/              Per-rule convergence: real SF saves as oracle (+ MCP server)
   triage/              Auto-investigate logged disagreements (LLM-assisted, diagnosis only)
+  eval/                Score the LLM describer fallback against our own rule engine (deterministic layer only)
 tests/                 unittest suite (formula, pricing, globals, feature flags, oauth, disagreements, redis cache fallback)
 ```
 
@@ -113,6 +114,11 @@ This is the Quopilot **backend** (Flask). It pairs with `../DepletedUranium`, th
 .venv/bin/python -m unittest tests.test_formula.TypeAwareNullValueTests.test_both_branches_fire_in_same_record
 .venv/bin/python -m unittest tests.test_pricing -v
 
+# LLM-explanation eval, hermetic golden subset (CI runs this after mypy, with
+# --no-report added). No network, no credentials, sub-second. It asserts the
+# CHECKERS still work — see tools/eval/README.md.
+.venv/bin/python -m tools.eval.runner --dataset golden --checks-only --mode score-logged
+
 # Force-resync from Salesforce (bypasses TTL). sync-validation-rules also
 # refreshes field_metadata + field_types in the same call.
 curl -X POST 'http://localhost:5001/api/sync-validation-rules?objectType=SBQQ__Quote__c'
@@ -135,9 +141,9 @@ curl -X POST -H "Authorization: Bearer $WEBHOOK_SECRET" \
 docker compose up -d   # Prometheus on :9090, Grafana on :3000
 ```
 
-There is **no autoformatter**; match the surrounding style. CI runs `ruff check .` then `mypy quopilot/` then the unittest suite (`.github/workflows/tests.yml`) - run all three locally before pushing. Ruff is intentionally conservative today (`select = ["F", "I"]`: pyflakes + import sort only).
+There is **no autoformatter**; match the surrounding style. CI runs `ruff check .` then `mypy quopilot/` then the hermetic eval golden subset then the unittest suite (`.github/workflows/tests.yml`) - run all four locally before pushing. Ruff is intentionally conservative today (`select = ["F", "I"]`: pyflakes + import sort only).
 
-For the offline conformance/convergence harnesses (`tools/sweep`, `tools/replay`, `tools/triage`) see **End-to-end & conformance testing** below.
+For the offline conformance/convergence harnesses (`tools/sweep`, `tools/replay`, `tools/triage`) see **End-to-end & conformance testing** below; for `tools/eval` see **LLM explanation eval** below.
 
 ## Architecture
 
@@ -285,13 +291,17 @@ This is load-bearing - keying off `source == 'llm'` would hide the worst cases (
 Reason taxonomy: `unsupported_function` (branch uses an `_INADEQUATE_FUNCS` member - ISCHANGED/PRIORVALUE/NULLVALUE/the math family) | `too_deep` (AST depth > 2) | `leaked_term` (raw technical vocabulary such as `__c` survived into the text) | `missing_fix` (multi-condition branch, no actionable fix).
 The scalar `feature` field carries the single most-salient construct (the primary function, or the leaked term; null for the shape-based reasons) so `GROUP BY feature` ranks what to teach the describer next.
 
-  Doc: `{org_id, rule_name, branch_index, object_type, reason, reason_detail, unsupported_functions, feature, rejected_description, llm_status, llm_description, llm_fix, field_values, salesforce_user_id, record_id, timestamp}`.
+  Doc: `{org_id, rule_name, branch_index, object_type, reason, reason_detail, unsupported_functions, feature, rejected_description, llm_status, llm_description, llm_fix, field_values, eval_capsule, salesforce_user_id, record_id, timestamp}`.
 `rejected_description` is snapshotted BEFORE the LLM overwrites `description`. `llm_status` splits a `None` LLM result into `failed` (a key is configured, so the call really broke) vs `no_api_key` (feature simply off) - collapsing them would make the failure rate dishonest.
 Identity (`rule_name`/`object_type`/`salesforce_user_id`/`record_id`) is threaded down from `validation.py` through `get_validation_error_details` -> `describe_triggered_branches` as keyword args defaulting to `None`, so the offline `tools/` harnesses and `cascades.py` are unaffected.
 
   **Privacy - tighter than `disagreements`:** only the values of the fields THIS branch references (`extract_fields(branch_node)`) are ever *collected*, then allowlist-masked via `config.LLM_FALLBACK_FIELD_REDACTION` (same three modes as `DISAGREEMENT_FIELD_REDACTION`).
 The branch-scope narrowing is structural, not a masking mode: even with `"off"`, off-branch scraped fields (customer name/email/address, unrelated custom fields) are absent from the doc entirely, not merely redacted.
 The text fields describe the RULE, not the customer, and are truncated to 500 chars.
+
+  **`eval_capsule` (schema_version 1) is the replay half of the row.** `field_values` alone cannot reproduce the evaluation: `_redact_fields` drops every underscore-prefixed key, so `_prior` (the entire basis of ISCHANGED/PRIORVALUE) and `_field_types` (which gate the type-aware NULLVALUE/ISNULL and percent-scaling paths) never reached the doc, and `is_new` was never recorded at all - and PRIORVALUE/ISCHANGED are among the most common `unsupported_function` values, so the LARGEST stratum of this log was also the least replayable.
+`{is_new, prior, field_types, schema_version}`: `prior` is narrowed to the branch's fields and passes through the **same** mask as `field_values` (the shared `_mask` helper - keep them from drifting, or the capsule becomes a way to read around the configured redaction), and `field_types` carries Describe **schema** names (`"Currency"`, `"Percent"`), not customer data.
+`is_new` is threaded down from `describe_triggered_branches`. Same fire-and-forget writer, same TTL, same call-site try/except. Consumed by `tools/eval` (below).
 
   The write is wrapped in its own `try/except` at the call site (same discipline as cascades): an observability failure must never alter or block the branch list returned to the user.
 `ensure_llm_fallback_indexes()` is wired into BOTH `__main__.py` and `wsgi.py`.
@@ -328,7 +338,35 @@ The product's correctness *is* "does our evaluator match Salesforce?", so the re
   - **Cannot cover**: objects other than `SBQQ__Quote__c` (without extending `config.OBJECT_TYPE`), and ISNEW()-gated branches (replay always uses an existing record).
 - **`tools/triage`** - *diagnose logged disagreements.* Drains the untriaged backlog in `storage/disagreements`: re-evaluates quopilot (auto-closes if a fix already landed), guards change-detection cases that can't be reproduced from a redacted record, pattern-matches known bug classes (`patterns.py`), and only then escalates to an LLM (Sonnet 4.6) for a proposed root cause + fix. **Diagnosis only** - never writes tests or re-saves to SF. `.venv/bin/python -m tools.triage.runner`.
 
-**What the in-repo unittest suite (`tests/`) covers**: the formula engine's known SF quirks, pricing traces, `$`-globals hydration, feature-flag gating, OAuth login-env wiring, the encrypted OAuth state-cookie round-trip (`tests/test_oauth_state_cookie.py`), disagreement logging, the Redis degrade-to-memory fallback (`tests/test_cache_redis_fallback.py`), the fail-loud `evaluation_status` degraded contract (`tests/test_failloud_degraded.py`), the operational reseed sweep (`tests/test_reseed_purge.py`), and the strict real-`org_id` requirement (`tests/test_org_required.py`: `_ns`/`get_org_auth` raise on a falsy org, service-JWT/`_global` tooling gone) - all hermetic, no SF/network. **What it cannot**: actual Salesforce divergence (that's the `tools/` oracles' job) and the live extension↔backend↔SF round trip (manual, against a real org + the DepletedUranium extension).
+### LLM explanation eval (`tools/eval/`)
+
+A **fourth** offline harness, but with a different oracle: not Salesforce, **our own rule engine**.
+The most important question about an LLM explanation - *"if the rep does what the fix says, does the rule stop firing?"* - is a programmatic assertion, because we can apply the proposed field change to the record and re-evaluate.
+So is *"did it invent a field?"*, *"did it leak `__c`?"* and *"is it shaped like a why plus a fix?"*.
+That deterministic layer carries ~90% of the signal at zero marginal cost, and it is **all that is built**.
+
+**Four checks** (`checks/`), all in-process - no SF, no Mongo, no Anthropic:
+`fix_verify.py` (C1: parse the fix into a field edit, apply, re-evaluate), `grounded.py` (C2: invented field / invented value), `lint.py` (C3: formula vocabulary, Salesforce Ids, PII patterns), `shape.py` (C4: why + imperative fix, length bounds, no markdown).
+
+- **C1 has three tiers.** Tier A is an anchored grammar over `describer._fix_for_condition`'s **closed** set of sentence shapes (the LLM prompt feeds that text in, so LLM fixes frequently echo it). **Tier B (LLM structured extraction) is deliberately NOT built** - it needs an Anthropic call, which would break the `--checks-only` zero-network promise that lets the golden subset gate CI; `parse_fix` is the seam. **Tier C = `fix_unparseable`, its own bucket**, excluded from `fix_verified_rate`'s denominator - never a silent pass and never a fail, the same discipline `tools/sweep` applies to GAP/SF_ERROR. Folding it either way would let a phrasing regression launder itself into a correctness number.
+- **The oracle is self-referential and the docs say so.** The engine that decided the rule fired is the engine that decides the fix resolves it. A **failed** verification is unambiguously bad; a **passed** one is "consistent with our model of Salesforce". Cross-checking a `fix_verified` sample through `tools/replay` (real dev-org save) is the mitigation and stays manual.
+- **`engine.py` is READ-ONLY on the AST** (`parse_formula` is `lru_cache`-shared process-wide). Fixes land on a `copy.deepcopy` of the **record**; `_prior` is deliberately left alone, because an ISCHANGED-driven branch being hard to fix is a real property worth measuring.
+
+**Dataset.** `extract.py` turns `llm_fallback_events` into an immutable `dataset/v{N}/` (`cases.jsonl` 80% + `holdout.jsonl` 20% + `manifest.json`; seeded shuffle so a case can't drift across the split). The rule's **formula is stored in the case**, so a dataset survives the org editing the rule. Privacy: values arrive already branch-scoped, extraction narrows to branch fields then re-applies `privacy.mask_record`, and `org_id`/`salesforce_user_id`/`record_id` are dropped - `dataset.assert_clean` enforces that on **write and read**. Extracted versions are **gitignored** (`.gitignore` ignores `tools/eval/dataset/*` and re-includes only `golden/`), so a new version is private by default. Rows predating `eval_capsule` get a narrow derived prior, are tagged `capsule: "reconstructed"`, and their verdicts are reported **separately, never blended into the headline**. A case that doesn't reproduce its own fire is a **dataset defect**, dropped at extraction.
+
+**The golden CI gate.** `dataset/golden/` is ~40 committed synthetic PII-free cases, each with an `expect` block pinning what the checkers must conclude. `python -m tools.eval.runner --dataset golden --checks-only --mode score-logged` runs in CI **after `mypy`** - sub-second, no network, no credentials. It asserts **the checkers still work**, not that the model is good: its quality metrics are informational (`gates_apply: false` in the manifest), since a fixture full of deliberately bad explanations makes a meaningless model gate. `expect.deterministic_fix_op` re-runs `_fix_for_condition` on the case's own branch and asserts Tier A still parses its output - that is the coupling that makes a `describer.py` change explain itself (verified: breaking the `Uncheck` branch, or the lint's `__c` rule, turns the run red).
+
+**Run modes.** `--mode generate` (default) calls `_llm_explain_branch` itself, so it measures the *current* code; it is also the only mode that observes `target_field` at all, so score-logged honestly reports `n/a`.
+It sees that value only **after** production has nulled an out-of-branch choice, so it can report `missing` but never `invented` - a hallucinated target and an absent one are indistinguishable from outside `_llm_explain_branch`, and telling them apart is a follow-up needing production to expose a `target_field_coerced` flag.
+`--mode score-logged` scores `logged_llm` for free. `--checks-only` **errors** rather than silently downgrading a `generate` request.
+Model choice is **not a knob**: `config.MODEL_UNDER_TEST` is a report label for the model `_llm_explain_branch` hardcodes, and there is deliberately no `--model` override because one would name a model the run never called; swapping models is a follow-up needing `_llm_explain_branch` to accept a model parameter.
+Generate mode opens each run under a **fresh** `__qp_eval__<uuid>` org namespace and clears the in-process L1 `_llm_cache` once - the L2 key is `sha256(description + field_values)` and carries neither prompt nor model, so a stable namespace would replay the previous run's answers and silently turn the regression gate into a history report. The per-run namespaces are TTL-bounded.
+
+**Not built (separate follow-on units, nothing here depends on them):** the **LLM judge** for clarity/understandability (pairwise, stronger model, gated on a measured judge-vs-human kappa threshold - there is deliberately no `judge/` directory), and **online scoring** (`llm_eval_scores` collection, `/api/admin/explanation-quality`, the "Explanation quality" dashboard panel).
+
+Note `tools/eval/dataset.py` (module) and `tools/eval/dataset/` (data dir) share a name. That resolves correctly today - a real module wins over a namespace package - but do **not** add an `__init__.py` under `dataset/`.
+
+**What the in-repo unittest suite (`tests/`) covers**: the formula engine's known SF quirks, pricing traces, `$`-globals hydration, feature-flag gating, OAuth login-env wiring, the encrypted OAuth state-cookie round-trip (`tests/test_oauth_state_cookie.py`), disagreement logging, the Redis degrade-to-memory fallback (`tests/test_cache_redis_fallback.py`), the fail-loud `evaluation_status` degraded contract (`tests/test_failloud_degraded.py`), the operational reseed sweep (`tests/test_reseed_purge.py`), and the strict real-`org_id` requirement (`tests/test_org_required.py`: `_ns`/`get_org_auth` raise on a falsy org, service-JWT/`_global` tooling gone), and the eval harness (`tests/test_eval_harness.py`: every golden case replays from its capsule, 35 hand-labeled fix sentences that C1 must agree with, the zero-network promise, and the non-zero exit on a regression) - all hermetic, no SF/network. **What it cannot**: actual Salesforce divergence (that's the `tools/` oracles' job) and the live extension↔backend↔SF round trip (manual, against a real org + the DepletedUranium extension).
 
 ## Conventions
 
@@ -348,8 +386,8 @@ The product's correctness *is* "does our evaluator match Salesforce?", so the re
 Recorded so they aren't repeated:
 
 - **`server.py` and `rules/formula.py` are no longer single files.** They are the `server/` (blueprints) and `rules/formula/` packages. The `README.md` and older docs/commit messages still say `formula.py` / `server.py`; trust the package layout. `formula/__init__.py` preserves the flat import path, so `from quopilot.rules.formula import evaluate` still works.
-- **A linter/type-checker *is* wired up now.** Earlier notes said "no linter." It's ruff + mypy + a unittest job in CI - run all three before pushing, not just the tests.
-- **`tools/` is not application code and not in the request path.** It's offline SF-oracle test tooling; don't import from it in `quopilot/`, and don't expect it to run in CI (it needs a live dev org).
+- **A linter/type-checker *is* wired up now.** Earlier notes said "no linter." It's ruff + mypy + the hermetic eval golden subset + a unittest job in CI - run them all before pushing, not just the tests.
+- **`tools/` is not application code and not in the request path.** It's offline oracle test tooling; don't import from it in `quopilot/`. It stays out of CI (it needs a live dev org / Mongo / an Anthropic key) with **one deliberate carve-out**: the hermetic `tools/eval` golden subset, which is synthetic, network-free and credential-free (see *LLM explanation eval*).
 - **The rule-change watcher does not run by default** (`start_watcher()` is commented out in `__main__.py`). Don't assume caches self-refresh on rule edits via polling - they refresh via webhook, TTL, or manual sync.
 - **The cold-cache ordering trap is real and still open** (see *Request pipeline*): if rules aren't synced before `_prepare_evaluation_context`, `_attach_persisted_state` returns early and every PRIORVALUE/ISCHANGED rule silently evaluates False. Warmup (`server/deps.py`) and the explicit `_get_cached_rules` mitigate it, but the hoist-into-prep is still pending.
 - **Backend response-shape changes usually need a renderer change in the companion extension** (`../DepletedUranium`). New `cause`/`source` tags, error fields, or `skipped_rules` shapes are silently dropped if the overlay renderer doesn't handle them - grep both repos.

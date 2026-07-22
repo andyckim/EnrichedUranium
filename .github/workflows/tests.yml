@@ -30,6 +30,15 @@ jobs:
       - name: Type-check (mypy)
         run: mypy quopilot/
 
+      # tools/ is offline oracle tooling and stays out of CI — the full eval
+      # needs Mongo and an Anthropic key. This one carve-out is hermetic: the
+      # committed synthetic golden set, deterministic checks only, no network,
+      # sub-second. It asserts the CHECKERS still work, so a change to
+      # describer.py / _fix_for_condition / the lint tables has to explain
+      # itself. See tools/eval/dataset/golden/README.md.
+      - name: LLM-explanation eval (golden subset, hermetic)
+        run: python -m tools.eval.runner --dataset golden --checks-only --mode score-logged --no-report
+
       - name: Unit tests
         # -t . imports modules as `tests.<name>`, so tests/__init__.py runs and
         # seeds placeholder env for config (the suite is hermetic; no real creds

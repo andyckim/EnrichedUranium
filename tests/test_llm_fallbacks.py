@@ -185,6 +185,85 @@ class WriterDocShapeTests(unittest.TestCase):
         mock.assert_not_called()
 
 
+class EvalCapsuleTests(unittest.TestCase):
+    """The replay capsule: branch-scoped, same masking as field_values.
+
+    Without it a PRIORVALUE/ISCHANGED row can't be replayed at all — _prior and
+    _field_types are underscore-prefixed and _redact_fields drops them. These
+    tests pin both halves: the capsule carries what replay needs, and it never
+    becomes a side channel around the redaction the main path applies.
+    """
+
+    def _capsule(self, **kwargs):
+        with patch('quopilot.config.LLM_FALLBACK_FIELD_REDACTION', 'rule-fields'), \
+                patch('quopilot.storage.llm_fallbacks._writer.submit') as mock:
+            record_llm_fallback(
+                org_id='org1', rule_name='R', branch_index=1, reason='too_deep',
+                branch_node=_DEEP_NODE, **kwargs,
+            )
+        return mock.call_args.args[1]['eval_capsule']
+
+    def test_capsule_carries_prior_types_and_is_new(self):
+        capsule = self._capsule(
+            record=_record(_prior={'Amount': 40},
+                           _field_types={'Amount': 'currency'}),
+            is_new=False,
+        )
+        self.assertEqual(capsule, {
+            'is_new': False,
+            'prior': {'Amount': 40},
+            'field_types': {'Amount': 'currency'},
+            'schema_version': 1,
+        })
+
+    def test_capsule_is_branch_scoped(self):
+        # Off-branch priors and types are absent entirely, not merely masked —
+        # the same structural narrowing field_values gets.
+        capsule = self._capsule(
+            record=_record(_prior={'Amount': 40, 'Customer_Email__c': 'bob@acme.com'},
+                           _field_types={'Amount': 'currency',
+                                         'Customer_Email__c': 'email'}),
+            is_new=True,
+        )
+        self.assertEqual(capsule['prior'], {'Amount': 40})
+        self.assertEqual(capsule['field_types'], {'Amount': 'currency'})
+        self.assertNotIn('bob@acme.com', repr(capsule))
+
+    def test_prior_uses_the_same_mask_as_field_values(self):
+        # A static allowlist that excludes Amount must redact it in BOTH places,
+        # or the capsule would be a way to read around the configured policy.
+        with patch('quopilot.config.LLM_FALLBACK_FIELD_REDACTION', 'Other__c'), \
+                patch('quopilot.storage.llm_fallbacks._writer.submit') as mock:
+            record_llm_fallback(
+                org_id='org1', rule_name='R', branch_index=1, reason='too_deep',
+                branch_node=_DEEP_NODE,
+                record=_record(_prior={'Amount': 40}), is_new=False,
+            )
+        doc = mock.call_args.args[1]
+        self.assertEqual(doc['field_values'], {'Amount': '<redacted:type=int>'})
+        self.assertEqual(doc['eval_capsule']['prior'], {'Amount': '<redacted:type=int>'})
+
+    def test_missing_metadata_degrades_to_empty(self):
+        capsule = self._capsule(record=_record(), is_new=None)
+        self.assertEqual(capsule['prior'], {})
+        self.assertEqual(capsule['field_types'], {})
+        self.assertIsNone(capsule['is_new'])
+
+    def test_non_dict_metadata_does_not_raise(self):
+        capsule = self._capsule(record=_record(_prior='corrupt', _field_types=7),
+                                is_new=True)
+        self.assertEqual(capsule['prior'], {})
+        self.assertEqual(capsule['field_types'], {})
+
+    def test_is_new_is_threaded_from_the_describer(self):
+        with patch('quopilot.config.ANTHROPIC_API_KEY', ''), \
+                patch('quopilot.storage.llm_fallbacks._writer.submit') as mock:
+            describe_triggered_branches(
+                _DEEP_FORMULA, _record(), False, None, org_id='org1', rule_name='R',
+            )
+        self.assertIs(mock.call_args.args[1]['eval_capsule']['is_new'], False)
+
+
 class LlmStatusDerivationTests(unittest.TestCase):
     """A None llm_result is ambiguous — the status splits 'off' from 'broken'."""
 
