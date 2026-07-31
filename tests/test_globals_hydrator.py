@@ -1,13 +1,16 @@
-"""Phase 3: request-time hydration of record['_globals'] from $-references.
+"""Request-time hydration of record['_globals'] from $-references.
 
-V1 scope: $Setup (3-tier user → profile → org-default) and $User (Id, ProfileId,
-UserType from UserInfo). $Profile / $Permission / $CustomMetadata defer to 3b.
+Scope: $Setup (3-tier user → profile → org-default), $User (the four UserInfo
+claims directly, any other field via one SOQL) and $Profile ({Id, Name}).
+$Permission / $CustomMetadata are deliberately not implemented — they fail loud
+instead; see tests/test_unsupported_globals.py.
 
-Failure mode: silent null + WARN log + diagnostic row. The 3VL evaluator
-already handles None in NOT/AND/OR per SF semantics, so a fetch miss makes the
-referenced path null → the surrounding rule typically resolves to null/false →
-rule doesn't fire. Fail-safe: same effect as the admin having intentionally
-flipped the bypass to true.
+Failure mode: null value + WARN log, and — this is the part that changed — a
+REPORTED failure. attach_globals returns {'unsupported', 'failed_families'} and
+validation.py turns a non-empty failed_families into
+`degraded_reason: "globals_unavailable"`. The 3VL evaluator still propagates the
+None, but a transient SOQL failure no longer looks like an admin having
+intentionally flipped the bypass to true.
 
 These tests mock get_org_auth + requests.get so they don't need a live SF org.
 """
@@ -78,6 +81,7 @@ def _reset_hydrator_caches():
     one test doesn't leak a fetched UserInfo into the next."""
     from quopilot.rules import globals_hydrator
     globals_hydrator._user_globals_cache.clear()
+    globals_hydrator._profile_cache.clear()
     globals_hydrator._setup_values_cache.clear()
     globals_hydrator._setup_field_types_cache.clear()
 
@@ -131,9 +135,9 @@ class FamilyGroupingTests(unittest.TestCase):
 
 
 class UserHydrationTests(unittest.TestCase):
-    """$User.{Id,ProfileId,UserType} resolved from /services/oauth2/userinfo.
-    Other $User fields are NOT supported in V1 — they resolve to None and
-    propagate through 3VL."""
+    """$User.{Id,ProfileId,UserType,OrganizationId} come straight off
+    /services/oauth2/userinfo. Any OTHER $User field goes through the SOQL
+    fallback — see ArbitraryUserFieldTests."""
 
     def setUp(self):
         _seed_index("User.ProfileId", "User.UserType")
@@ -257,6 +261,171 @@ class ProfileIdSoqlFallbackTests(unittest.TestCase):
         self.assertIsNone(cached["ProfileId"])
         # User id is still set — partial hydration is the design intent.
         self.assertEqual(cached["Id"], USER_ID)
+
+
+class ArbitraryUserFieldTests(unittest.TestCase):
+    """UserInfo carries only the four _USERINFO_TO_SF claims, so $User.Email and
+    friends used to resolve to a PRESENT key holding None — indistinguishable
+    from a real null to the evaluator, and invisible to a family-level allowlist
+    (sub-gap 1a). They now come from one SOQL against User, merged into the same
+    per-org cache entry."""
+
+    def setUp(self):
+        _seed_index("User.Email", "User.UserType")
+        _reset_hydrator_caches()
+
+    def test_non_projected_field_resolves_via_soql(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(),
+                                _soql_records({"Email": "rep@example.com"})]):
+            status = attach_globals(rec, ORG, OBJ)
+
+        self.assertEqual(rec["_globals"]["User"]["Email"], "rep@example.com")
+        # UserType came free with UserInfo — the SOQL only asks for what's missing.
+        self.assertEqual(rec["_globals"]["User"]["UserType"], "STANDARD")
+        self.assertEqual(status, {"unsupported": [], "failed_families": []})
+
+    def test_soql_asks_only_for_the_missing_fields(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(),
+                                _soql_records({"Email": "rep@example.com"})]) as rg:
+            attach_globals({}, ORG, OBJ)
+
+        soql = rg.call_args_list[1].kwargs["params"]["q"]
+        self.assertEqual(soql, f"SELECT Email FROM User WHERE Id = '{USER_ID}'")
+
+    def test_fetched_field_is_cached_across_calls(self):
+        from quopilot.rules import globals_hydrator
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(),
+                                _soql_records({"Email": "rep@example.com"})]) as rg:
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+
+        # Second request adds no round-trip: the SOQL result was merged into the
+        # cached UserInfo entry, so at most one extra call per token cycle.
+        self.assertEqual(rg.call_count, 2)
+        self.assertEqual(globals_hydrator._user_globals_cache[ORG]["data"]["Email"],
+                         "rep@example.com")
+
+    def test_soql_failure_is_reported_not_silently_null(self):
+        # The whole point: a fetch that FAILED must not look like a field that is
+        # genuinely null, or a transient SOQL error silently rewrites the rule.
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _mock_resp(500, {"error": "boom"})]):
+            status = attach_globals(rec, ORG, OBJ)
+
+        self.assertIsNone(rec["_globals"]["User"]["Email"])
+        self.assertEqual(status["failed_families"], ["User"])
+
+    def test_a_genuinely_null_field_is_not_a_failure(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _soql_records({"Email": None})]):
+            status = attach_globals(rec, ORG, OBJ)
+
+        self.assertIsNone(rec["_globals"]["User"]["Email"])
+        self.assertEqual(status["failed_families"], [])
+
+
+class ProfileHydrationTests(unittest.TestCase):
+    """$Profile.{Id, Name}. Id is free — it IS the ProfileId $User resolves.
+    Name costs one SOQL per profile per token cycle.
+
+    Why it matters: `$Profile.Name != "System Administrator"` against an
+    unresolved path collapses to a DEFINITE True, so the rule fires for every
+    user including the admins Salesforce would exempt."""
+
+    def setUp(self):
+        _seed_index("Profile.Name", "Profile.Id")
+        _reset_hydrator_caches()
+
+    @staticmethod
+    def _profile_row(name="System Administrator"):
+        return _soql_records({"Name": name})
+
+    def test_name_and_id_resolve(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), self._profile_row()]) as rg:
+            status = attach_globals(rec, ORG, OBJ)
+
+        self.assertEqual(rec["_globals"]["Profile"]["Name"], "System Administrator")
+        self.assertEqual(rec["_globals"]["Profile"]["Id"], PROFILE_ID)
+        self.assertEqual(status, {"unsupported": [], "failed_families": []})
+        soql = rg.call_args_list[1].kwargs["params"]["q"]
+        self.assertEqual(soql, f"SELECT Name FROM Profile WHERE Id = '{PROFILE_ID}'")
+
+    def test_profile_is_cached_across_calls(self):
+        from quopilot.rules import globals_hydrator
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), self._profile_row()]) as rg:
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+            globals_hydrator.attach_globals({}, ORG, OBJ)
+        self.assertEqual(rg.call_count, 2)
+
+    def test_profile_query_failure_is_reported(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), _mock_resp(500, {"error": "boom"})]):
+            status = attach_globals(rec, ORG, OBJ)
+
+        self.assertIsNone(rec["_globals"]["Profile"]["Name"])
+        self.assertEqual(status["failed_families"], ["Profile"])
+
+    def test_no_profile_id_is_reported_not_silently_null(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        userinfo_no_profile = _mock_resp(200, {
+            "user_id": USER_ID, "organization_id": ORG_DEFAULT_ID,
+            "user_type": "STANDARD",
+        })
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[userinfo_no_profile,
+                                _mock_resp(500, {"error": "boom"})]):   # ProfileId fallback fails
+            status = attach_globals({}, ORG, OBJ)
+
+        # Both the User fallback and the Profile lookup it feeds are reported.
+        self.assertEqual(status["failed_families"], ["User", "Profile"])
+
+    def test_profile_gate_evaluates_correctly_once_hydrated(self):
+        # The end-to-end point of implementing $Profile: the admin bypass works.
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {"SBQQ__Discount__c": 60}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[_userinfo(), self._profile_row()]):
+            attach_globals(rec, ORG, OBJ)
+
+        ast = parse_formula(
+            'AND($Profile.Name != "System Administrator", SBQQ__Discount__c > 50)')
+        self.assertIs(evaluate(ast, rec), False)   # admin is exempt
 
 
 class SetupThreeTierTests(unittest.TestCase):

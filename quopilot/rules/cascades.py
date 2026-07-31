@@ -29,6 +29,7 @@ import time
 import requests
 
 from quopilot.rules.formula import get_validation_error_details
+from quopilot.rules.globals_hydrator import attach_globals, unsupported_global_paths
 from quopilot.salesforce.api import API_VERSION, fetch_record
 from quopilot.salesforce.auth import get_org_auth
 from quopilot.storage import cache
@@ -307,7 +308,22 @@ def evaluate_cascades(record, object_type, org_id, label_map=None):
     if not simulated:
         return []
 
+    # The sibling is evaluated by the same rules as the user's own record, so it
+    # needs the same $-globals. Without this every $-reference on the cascade
+    # path resolves to None — including the fully-supported $Setup/$User — so a
+    # bypass-wrapped rule could never be reported as a cascade. Best-effort by
+    # this module's contract: attach_globals never raises and its status is not
+    # propagated, so a globals failure here logs WARN and leaves the main
+    # response's own (independently hydrated) markers alone.
+    attach_globals(simulated, org_id, object_type)
+
     rules = cache.load_validation_rules(object_type, org_id=org_id) or []
+    # Same exclusion the main path makes (validation._partition_unevaluatable_rules,
+    # inlined here to avoid importing validation back into a module it imports): a
+    # rule whose $-globals we can't resolve must produce neither a fire nor a pass,
+    # and on this path a bogus fire would be reported against a SIBLING record the
+    # rep isn't even editing.
+    rules = [r for r in rules if not unsupported_global_paths(r.get("global_refs") or [])]
     if not rules:
         return []
 

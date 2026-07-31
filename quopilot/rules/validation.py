@@ -34,7 +34,7 @@ from quopilot.rules.formula import (
     get_validation_error_details,
     parse_formula,
 )
-from quopilot.rules.globals_hydrator import attach_globals
+from quopilot.rules.globals_hydrator import attach_globals, unsupported_global_paths
 from quopilot.salesforce.api import API_VERSION, fetch_record
 from quopilot.salesforce.auth import get_org_auth
 from quopilot.storage import cache
@@ -383,6 +383,14 @@ class EvalContext:
     # Threaded to the degraded decision so a failed metadata sync surfaces as
     # `sync_failed` instead of masquerading as an empty (but reachable) namespace.
     meta_sync: Optional[str] = None
+    # What globals_hydrator.attach_globals reported for this build:
+    # {'unsupported': [dotted paths], 'failed_families': [family names]}. Set by
+    # _prepare_evaluation_context; drives `globals_unavailable`.
+    globals_status: Optional[dict] = None
+    # Rules excluded from evaluation because they reference a $-global we cannot
+    # resolve: [{'rule': name, 'paths': [...]}]. Set by _load_eval_context; drives
+    # `unsupported_global_ref` + `unchecked_rules`.
+    unevaluatable_rules: Optional[list] = None
 
 
 def payload_to_record(payload):
@@ -441,7 +449,7 @@ def _prepare_evaluation_context(payload, org_id):
     # can resolve bypass-wrapped rules instead of seeing a missing _globals dict
     # and propagating None through everything. No-op when load_global_ref_index
     # returns empty (the fast path for orgs without $-refs).
-    attach_globals(record, org_id, object_type)
+    globals_status = attach_globals(record, org_id, object_type)
 
     return EvalContext(
         object_type=object_type,
@@ -451,16 +459,23 @@ def _prepare_evaluation_context(payload, org_id):
         api_to_label=api_to_label,
         is_new=record_id is None,
         meta_sync=meta_sync,
+        globals_status=globals_status,
     )
 
 
-def _load_or_evaluate_errors(ctx, error_messages, org_id, salesforce_user_id=None):
+def _load_or_evaluate_errors(ctx, evaluatable_rules, error_messages, org_id,
+                             salesforce_user_id=None):
     """Three-tier resolution: eval cache → message-index lookup → full scan.
 
     On a fresh evaluation, fills in field labels and writes non-empty results
     to the eval cache. Empty results are NOT cached — a single bad evaluation
     (transient hydration miss, formula bug) would otherwise poison the cache
     for the full TTL window.
+
+    `evaluatable_rules` is the partitioned set from `_load_eval_context` — rules
+    referencing an unresolvable $-global are already excluded and must never be
+    reintroduced here, which is why the message-index shortcut is re-partitioned
+    below rather than trusted (it is a separate cache facet keyed by error text).
 
     Returns (errors, rules) where rules is None on cache hit (we don't have
     the rule list to report). Caller uses len(rules) for explanation rule_count
@@ -484,13 +499,15 @@ def _load_or_evaluate_errors(ctx, error_messages, org_id, salesforce_user_id=Non
     # reported; falls through to a full scan when SF text drifts or no message is
     # present (e.g., on the health-check path).
     candidate_rules = cache.load_rules_by_messages(ctx.object_type, error_messages, org_id=org_id)
+    candidate_rules, _ = _partition_unevaluatable_rules(candidate_rules)
     if candidate_rules:
         log.info("Message-index hit: %d rule(s) for (org=%s)", len(candidate_rules), org_id or "global")
         rules = candidate_rules
     else:
         # Degraded/could-not-sync was already decided upstream in the entry
-        # point; here we only need the rules (a warm cache hit by now).
-        rules, _ = _get_cached_rules(ctx.object_type, org_id=org_id)
+        # point, which also handed us the evaluatable partition — reuse it
+        # rather than re-loading (and re-widening) the rule set here.
+        rules = evaluatable_rules
 
     log.debug("Evaluating %d validation rule(s) against record", len(rules))
     errors = get_validation_error_details(
@@ -737,8 +754,21 @@ def report_save_completed(*, org_id, object_type, record_id,
 #                `object_type`. The companion extension renders a "couldn't fully
 #                check this quote - retry/reconnect" notice off this marker
 #                (renderer change is a follow-up PR; this PR defines the contract).
-# The marker carries ONLY a reason code + object type — never customer field
-# values or secrets.
+#
+# TWO KINDS OF "degraded", and the difference is visible in the body:
+#   TOTAL   — the four reasons above. Built by _degraded_explain_result /
+#             _degraded_health_result, which force `errors: []` / `failing: []`
+#             because nothing was evaluated.
+#   PARTIAL — `unsupported_global_ref` | `globals_unavailable`. The namespace
+#             loaded and most rules WERE evaluated; only the rules touching an
+#             unresolvable $-global were skipped. These responses keep every
+#             error we did find and add `unchecked_rules` (rule NAMES only).
+#             Discarding real findings to signal partial coverage would be a net
+#             trust loss, and the markers stay purely additive for a renderer
+#             that doesn't read them yet. See _apply_partial_degradation.
+#
+# The marker carries ONLY a reason code + object type (+ rule names for
+# `unchecked_rules`) — never customer field values, $-paths, or secrets.
 EVALUATION_OK = "ok"
 EVALUATION_DEGRADED = "degraded"
 
@@ -747,6 +777,11 @@ DEGRADED_NO_ORG = "no_org"                        # request carried no real org 
 DEGRADED_NO_RULES = "no_rules_synced"             # namespace empty: no rules AND no field metadata
 DEGRADED_UNRESOLVED_FIELDS = "unresolved_fields"  # field metadata missing: formula fields can't resolve
 DEGRADED_SYNC_FAILED = "sync_failed"              # the request-time lazy sync raised (could-not-sync)
+# The two PARTIAL-coverage reasons: the namespace loaded fine and most rules were
+# evaluated, but the $-globals story means the answer isn't complete. Unlike the
+# four above, these come with the errors we DID find (see _apply_partial_degradation).
+DEGRADED_UNSUPPORTED_GLOBAL = "unsupported_global_ref"  # rule uses a $-path we can't resolve at all
+DEGRADED_GLOBALS_UNAVAILABLE = "globals_unavailable"    # a supported $-family failed to hydrate (retryable)
 
 _DEGRADED_EXPLANATION = (
     "Couldn't fully check this quote - its validation rules or field metadata "
@@ -787,6 +822,89 @@ def _degraded_reason(rules, label_map, rules_sync=None, meta_sync=None):
     if not label_map:
         return DEGRADED_NO_RULES if not rules else DEGRADED_UNRESOLVED_FIELDS
     return None
+
+
+def _partition_unevaluatable_rules(rules):
+    """Split cached rules into (evaluatable, skipped) on whether every $-global
+    they reference is one globals_hydrator can actually resolve.
+
+    `skipped` is [{'rule': name, 'paths': [...]}, ...] in input order. Pure — it
+    reads each rule's sync-time `global_refs` and touches no cache and no
+    Salesforce, so it is per-rule rather than per-object: one rule mentioning
+    $Permission must not blind us to the other thirty-nine on the object.
+
+    Excluding these rules from evaluation is load-bearing, not cosmetic. An
+    unresolved $-path evaluates to None, and 3VL then produces BOTH failure
+    modes: `AND(NOT($Permission.X), cond)` collapses to None so the rule
+    silently never fires (a green quote that should be red), while
+    `$Profile.Name != "System Administrator"` collapses to a definite True so
+    the rule fires for everyone (including the admins SF would exempt). An
+    unevaluatable rule must produce neither a fire nor a pass — only a
+    `degraded` marker that names it.
+    """
+    evaluatable, skipped = [], []
+    for rule in rules or []:
+        paths = unsupported_global_paths(rule.get("global_refs") or [])
+        if paths:
+            skipped.append({'rule': rule.get('name'), 'paths': paths})
+        else:
+            evaluatable.append(rule)
+    return evaluatable, skipped
+
+
+def _partial_degraded_reason(ctx):
+    """Reason code for a PARTIAL-coverage request — we evaluated most rules, but
+    the $-globals mean the answer isn't complete. None when coverage was full.
+
+    A hydration FAILURE dominates an unsupported path, for the same reason
+    `sync_failed` dominates in `_degraded_reason`: the rules we DID evaluate saw
+    nulls they shouldn't have, so the answer we're about to return is itself
+    untrustworthy — and unlike "we never built this family", retrying fixes it.
+    `unchecked_rules` is still attached either way, so naming the retryable
+    reason costs no information.
+    """
+    if (ctx.globals_status or {}).get('failed_families'):
+        return DEGRADED_GLOBALS_UNAVAILABLE
+    if ctx.unevaluatable_rules:
+        return DEGRADED_UNSUPPORTED_GLOBAL
+    return None
+
+
+def _apply_partial_degradation(result, ctx, org_id, health=False):
+    """Stamp the fail-loud markers onto an otherwise-normal result when coverage
+    was partial, WITHOUT discarding the errors we did find. Returns `result`.
+
+    Deliberate deviation from `_degraded_explain_result` / `_degraded_health_result`,
+    which force `errors: []` / `failing: []`: there, "degraded" means we evaluated
+    NOTHING. Here we evaluated most rules successfully, and throwing those real
+    findings away to signal partial coverage would be a net trust loss. It is also
+    safe for a renderer that ignores `evaluation_status` — it keeps showing
+    everything it shows today, and the markers are purely additive.
+
+    `unchecked_rules` carries rule NAMES only. Rule names are org metadata already
+    emitted in error_events; the $-paths and every field value stay out, same
+    discipline as the existing markers.
+    """
+    reason = _partial_degraded_reason(ctx)
+    if not reason:
+        return result
+
+    result['evaluation_status'] = EVALUATION_DEGRADED
+    result['degraded_reason'] = reason
+    result['object_type'] = ctx.object_type
+    if ctx.unevaluatable_rules:
+        result['unchecked_rules'] = [s['rule'] for s in ctx.unevaluatable_rules]
+    if health:
+        # Never read 'green' on a partial check: a rule we couldn't evaluate may
+        # be the one that fires on save.
+        result['status'] = 'red' if result.get('failing') else 'unknown'
+
+    log.warning(
+        "Partially degraded %s: reason=%s unchecked=%d failed_families=%s (org=%s)",
+        ctx.object_type, reason, len(ctx.unevaluatable_rules or []),
+        (ctx.globals_status or {}).get('failed_families') or [], org_id,
+    )
+    return result
 
 
 def _degraded_explain_result(object_type, reason):
@@ -839,9 +957,16 @@ def _load_eval_context(payload, object_type, org_id, salesforce_user_id,
     """Shared prologue for /api/explain and /api/quote-health: load rules FIRST,
     then build the evaluation context, then decide the degraded outcome.
 
-    Returns (ctx, rules, None) when the request can be evaluated, or
+    Returns (ctx, evaluatable_rules, None) when the request can be evaluated, or
     (None, None, degraded_result) when it cannot (empty namespace /
     could-not-sync).
+
+    The rules handed back are the EVALUATABLE partition: any rule referencing a
+    $-global `globals_hydrator` can't resolve is dropped here (and recorded on
+    `ctx.unevaluatable_rules`) so it can produce neither a fire nor a pass. That
+    exclusion is what kills the `$Profile.Name != "…"` false positive; see
+    `_partition_unevaluatable_rules`. Callers turn the leftovers into the
+    `unsupported_global_ref` marker via `_apply_partial_degradation`.
 
     Rules are loaded BEFORE the context is built so the lazy sync populates
     prior_field_index / formula_field_index / global_ref_index before
@@ -867,7 +992,17 @@ def _load_eval_context(payload, object_type, org_id, salesforce_user_id,
                     endpoint_label, object_type, degraded, org_id)
         return None, None, degraded_body(object_type, degraded)
 
-    return ctx, rules, None
+    evaluatable, skipped = _partition_unevaluatable_rules(rules)
+    ctx.unevaluatable_rules = skipped
+    if skipped:
+        log.warning(
+            "%s: %d of %d rule(s) on %s reference an unresolvable $-global and were "
+            "NOT evaluated (org=%s): %s",
+            endpoint_label, len(skipped), len(rules), object_type, org_id,
+            [s['rule'] for s in skipped],
+        )
+
+    return ctx, evaluatable, None
 
 
 def process_payload(payload, org_id=None, salesforce_user_id=None):
@@ -911,13 +1046,14 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     # cold-cache ordering (lazy sync populates the field indexes before hydration
     # runs) in lock-step with the health path, and fails loud when the namespace
     # could not be loaded — an empty load means "couldn't check", not "all clear".
-    ctx, _, degraded_result = _load_eval_context(
+    ctx, evaluatable_rules, degraded_result = _load_eval_context(
         payload, object_type, org_id, salesforce_user_id,
         error_messages, _degraded_explain_result, "/api/explain")
     if degraded_result is not None:
         return degraded_result
 
-    errors, rules = _load_or_evaluate_errors(ctx, error_messages, org_id, salesforce_user_id)
+    errors, rules = _load_or_evaluate_errors(
+        ctx, evaluatable_rules, error_messages, org_id, salesforce_user_id)
     rule_count = len(rules) if rules is not None else len(errors)
 
     # Cascade detection runs every request — sibling state changes asynchronously,
@@ -997,11 +1133,11 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     log.info("Validation analysis complete: %d triggered rule(s) for %s/%s",
              len(errors), ctx.object_type, ctx.record_id)
 
-    return {
+    return _apply_partial_degradation({
         'evaluation_status': EVALUATION_OK,
         'explanation': explanation,
         'errors': errors,
-    }
+    }, ctx, org_id)
 
 
 def _health_will_sync(object_type, org_id):
@@ -1084,12 +1220,15 @@ def _evaluate_health(ctx, rules, org_id, salesforce_user_id):
         salesforce_user_id=salesforce_user_id,
     )
 
-    return {
+    # Partial-coverage markers land here (not in process_health_payload) so the
+    # streaming twin, which shares this helper, carries them on its single
+    # terminal `result` event without a new phase or any stream-side change.
+    return _apply_partial_degradation({
         'evaluation_status': EVALUATION_OK,
         'status': status,
         'failing': failing,
         'at_risk': at_risk,
-    }
+    }, ctx, org_id, health=True)
 
 
 def process_health_payload(payload, org_id=None, salesforce_user_id=None):

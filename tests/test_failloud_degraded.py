@@ -442,13 +442,19 @@ class ColdCacheOrderingHydratesTests(unittest.TestCase):
 
         def _spy_attach(record, org_id, object_type):
             seen["index"] = cache.load_global_ref_index(object_type, org_id=org_id)
+            # attach_globals returns a hydration status the pipeline reads (a
+            # bare mock would look like a failed family and degrade the result).
+            return {"unsupported": [], "failed_families": []}
 
         sr, sm = self._cold_sync([global_rule])
         with sr, sm, patch.object(validation, "attach_globals", side_effect=_spy_attach):
-            process_payload(self._payload(), org_id=self.org, salesforce_user_id="005X")
+            result = process_payload(self._payload(), org_id=self.org, salesforce_user_id="005X")
 
         self.assertTrue(seen.get("index"))
         self.assertIn("Setup.Bypass__c.Bypass_Validation__c", seen["index"])
+        # $Setup is a supported family that hydrated cleanly — a rule using it is
+        # evaluated normally, not skipped as an unresolvable $-global.
+        self.assertEqual(result["evaluation_status"], "ok")
 
     def test_warm_path_unchanged_single_sync_identical_bodies(self):
         # No behavior change on a warm cache: two consecutive requests produce
