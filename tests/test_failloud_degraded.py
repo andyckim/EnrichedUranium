@@ -20,6 +20,7 @@ These tests pin the contract end-to-end (the empty namespace is modeled directly
 at the cache layer, as the confirmed proof repro did).
 """
 
+import copy
 import unittest
 from unittest.mock import patch
 
@@ -455,10 +456,11 @@ class ColdCacheOrderingHydratesTests(unittest.TestCase):
         sr, sm = self._cold_sync([self._VALUE_RULE, self._CHANGE_RULE])
         with sr as sync_mock, sm:
             first = process_payload(self._payload(), org_id=self.org, salesforce_user_id="005X")
+            baseline = copy.deepcopy(first)
             second = process_payload(self._payload(), org_id=self.org, salesforce_user_id="005X")
             sync_calls = sync_mock.call_count
 
-        self.assertEqual(first, second)
+        self.assertEqual(second, baseline)
         self.assertEqual(sync_calls, 1)
 
 

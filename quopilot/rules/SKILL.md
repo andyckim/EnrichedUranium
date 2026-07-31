@@ -41,13 +41,16 @@ Same pattern as `product.py` / `pricing.py`. **Sync** (`sync_validation_rules`, 
 
 ```
 process_payload(payload, org_id, salesforce_user_id)
-  ├─ _prepare_evaluation_context(payload, org_id)  → EvalContext
-  │     ├─ _get_cached_label_map         (label→API, lazy-syncs on miss)
-  │     ├─ cache.load_field_types        (API→type; stashed on record['_field_types'])
-  │     ├─ payload_to_record             (label-keyed record + Id + attributes)
-  │     ├─ mirror label keys → API-name keys
-  │     ├─ _attach_persisted_state       (record['_prior'] + off-layout hydration)  [SF GET]
-  │     └─ attach_globals                ($User/$Setup → record['_globals'])         [SF GET]
+  ├─ _load_eval_context(...)             → (ctx, rules, degraded_result)
+  │     ├─ _get_cached_rules             (rules FIRST — the lazy sync populates the field indexes)
+  │     ├─ _prepare_evaluation_context(payload, org_id)  → EvalContext
+  │     │     ├─ _get_cached_label_map         (label→API, lazy-syncs on miss)
+  │     │     ├─ cache.load_field_types        (API→type; stashed on record['_field_types'])
+  │     │     ├─ payload_to_record             (label-keyed record + Id + attributes)
+  │     │     ├─ mirror label keys → API-name keys
+  │     │     ├─ _attach_persisted_state       (record['_prior'] + off-layout hydration)  [SF GET]
+  │     │     └─ attach_globals                ($User/$Setup → record['_globals'])         [SF GET]
+  │     └─ _degraded_reason              (fail-loud gate: short-circuits to a degraded marker)
   ├─ _load_or_evaluate_errors(ctx, error_messages, org_id)  → (errors, rules)
   │     ├─ eval-cache lookup (_get_cached_eval)
   │     ├─ message-index lookup (cache.load_rules_by_messages) → else full scan (_get_cached_rules)
@@ -64,7 +67,7 @@ process_payload(payload, org_id, salesforce_user_id)
 returns {'evaluation_status': 'ok', 'explanation': str, 'errors': [...]}
 ```
 
-Before `_prepare_evaluation_context` runs, `process_payload` applies the **fail-loud "could not evaluate" gate** (see below): a falsy `org_id`, or an empty org namespace, short-circuits to a `degraded` marker instead of a silent empty `errors`.
+`process_payload` short-circuits a falsy `org_id` to a `degraded` marker before anything else. The rest of the **fail-loud "could not evaluate" gate** (see below) lives inside `_load_eval_context`, which loads the rules first, then builds the context, then decides degraded — so an empty org namespace returns a `degraded` marker instead of a silent empty `errors`.
 
 ### EvalContext (`@dataclass`)
 

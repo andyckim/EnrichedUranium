@@ -910,7 +910,7 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     # cold-cache ordering (lazy sync populates the field indexes before hydration
     # runs) in lock-step with the health path, and fails loud when the namespace
     # could not be loaded — an empty load means "couldn't check", not "all clear".
-    ctx, rules, degraded_result = _load_eval_context(
+    ctx, _, degraded_result = _load_eval_context(
         payload, object_type, org_id, salesforce_user_id,
         error_messages, _degraded_explain_result, "/api/explain")
     if degraded_result is not None:
