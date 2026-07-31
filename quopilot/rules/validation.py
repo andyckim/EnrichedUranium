@@ -875,9 +875,10 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     record, and return the validation error explanation. Reads validation rules
     and field metadata from the cache.
 
-    Pipeline: prepare context → load/evaluate errors → merge cascades → filter
-    by SF text → diagnostic-on-disagreement → mark unfixable → render → metrics
-    → record events → unmatched fallback.
+    Pipeline: load rules → prepare context (both via `_load_eval_context`) →
+    load/evaluate errors → merge cascades → filter by SF text →
+    diagnostic-on-disagreement → mark unfixable → render → metrics → record
+    events → unmatched fallback.
 
     salesforce_user_id is recorded against each error event for the admin
     "top reps" aggregation; pass None when unauthenticated (events drop on the

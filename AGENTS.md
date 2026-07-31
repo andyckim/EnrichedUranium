@@ -159,7 +159,7 @@ Sync (rules/validation.py, rules/product.py, rules/pricing.py) hits Salesforce v
 
 ### Request pipeline (rules/validation.py)
 
-`process_payload` is the `/api/explain` endpoint; `process_health_payload` is the proactive `/api/quote-health` check; `report_save_completed` (`/api/save-completed`) closes the false-positive feedback loop. Both eval endpoints share `_prepare_evaluation_context` (label map + field_types, payload→record with label→API mirroring, persisted-state + `$`-globals hydration), then resolve errors three-tier (eval cache → message-index → full scan), merge cascades, filter by SF text, log disagreements, mark unfixable, render, and emit metrics/events.
+`process_payload` is the `/api/explain` endpoint; `process_health_payload` is the proactive `/api/quote-health` check; `report_save_completed` (`/api/save-completed`) closes the false-positive feedback loop. Both eval endpoints share the `_load_eval_context` prologue - load the rules FIRST (so the lazy sync populates the field indexes), then build the evaluation context via `_prepare_evaluation_context` (label map + field_types, payload→record with label→API mirroring, persisted-state + `$`-globals hydration), then decide degraded - and then resolve errors three-tier (eval cache → message-index → full scan), merge cascades, filter by SF text, log disagreements, mark unfixable, render, and emit metrics/events.
 
 **This pipeline has its own deep-dive skill** — see `quopilot/rules/SKILL.md` (full call graph, the three in-process caches, hydration/unfixable tagging, the FN/FP disagreement machinery, the `_record_fingerprint` skip-set rules, and the cold-cache ordering trap). Read it before editing `validation.py`, the explain/health endpoints, or the eval/prior/health caches.
 
