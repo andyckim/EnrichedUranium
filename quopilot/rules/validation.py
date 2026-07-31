@@ -834,14 +834,51 @@ def _emit_degraded_diagnostic(ctx, rules, error_messages, org_id, salesforce_use
                     reason, org_id, exc_info=True)
 
 
+def _load_eval_context(payload, object_type, org_id, salesforce_user_id,
+                       error_messages, degraded_body, endpoint_label):
+    """Shared prologue for /api/explain and /api/quote-health: load rules FIRST,
+    then build the evaluation context, then decide the degraded outcome.
+
+    Returns (ctx, rules, None) when the request can be evaluated, or
+    (None, None, degraded_result) when it cannot (empty namespace /
+    could-not-sync).
+
+    Rules are loaded BEFORE the context is built so the lazy sync populates
+    prior_field_index / formula_field_index / global_ref_index before
+    _prepare_evaluation_context runs _attach_persisted_state and attach_globals.
+    Reversing these two makes every PRIORVALUE/ISCHANGED rule silently evaluate
+    False on a cold namespace (and skips $-globals hydration entirely) — a silent
+    partial miss that reports evaluation_status: "ok". Sharing this prologue
+    between the two eval endpoints is the whole point of the helper: it makes the
+    ordering structurally impossible to get right in one path but wrong in the
+    other.
+
+    `degraded_body(object_type, reason)` builds the endpoint-specific degraded
+    response; `error_messages` is threaded into the FN diagnostic (empty set for
+    health, the SF-reported set for explain).
+    """
+    rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
+    ctx = _prepare_evaluation_context(payload, org_id)
+
+    degraded = _degraded_reason(rules, ctx.label_map, rules_sync, ctx.meta_sync)
+    if degraded:
+        _emit_degraded_diagnostic(ctx, rules, error_messages, org_id, salesforce_user_id, degraded)
+        log.warning("Degraded %s: could not evaluate %s (reason=%s, org=%s)",
+                    endpoint_label, object_type, degraded, org_id)
+        return None, None, degraded_body(object_type, degraded)
+
+    return ctx, rules, None
+
+
 def process_payload(payload, org_id=None, salesforce_user_id=None):
     """Take a content.js validation-error payload, convert it to a Salesforce
     record, and return the validation error explanation. Reads validation rules
     and field metadata from the cache.
 
-    Pipeline: prepare context → load/evaluate errors → merge cascades → filter
-    by SF text → diagnostic-on-disagreement → mark unfixable → render → metrics
-    → record events → unmatched fallback.
+    Pipeline: load rules → prepare context (both via `_load_eval_context`) →
+    load/evaluate errors → merge cascades → filter by SF text →
+    diagnostic-on-disagreement → mark unfixable → render → metrics → record
+    events → unmatched fallback.
 
     salesforce_user_id is recorded against each error event for the admin
     "top reps" aggregation; pass None when unauthenticated (events drop on the
@@ -870,20 +907,15 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
         log.warning("Degraded /api/explain: no org for %s — cache access requires a real org", object_type)
         return _degraded_explain_result(object_type, DEGRADED_NO_ORG)
 
-    ctx = _prepare_evaluation_context(payload, org_id)
-
-    # Fail loud when we could not actually load this org's rules / field
-    # metadata: an empty load means the empty error list is "couldn't check",
-    # not "all clear". The request-time sync is authoritative — a could-not-sync
-    # (SYNC_FAILED) becomes a precise `sync_failed` degraded marker instead of a
-    # raw 500, and a genuine 0-rules object stays `ok`.
-    rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
-    degraded = _degraded_reason(rules, ctx.label_map, rules_sync, ctx.meta_sync)
-    if degraded:
-        _emit_degraded_diagnostic(ctx, rules, error_messages, org_id, salesforce_user_id, degraded)
-        log.warning("Degraded /api/explain: could not evaluate %s (reason=%s, org=%s)",
-                    object_type, degraded, org_id)
-        return _degraded_explain_result(object_type, degraded)
+    # Load rules FIRST, then build the context: the shared prologue keeps the
+    # cold-cache ordering (lazy sync populates the field indexes before hydration
+    # runs) in lock-step with the health path, and fails loud when the namespace
+    # could not be loaded — an empty load means "couldn't check", not "all clear".
+    ctx, _, degraded_result = _load_eval_context(
+        payload, object_type, org_id, salesforce_user_id,
+        error_messages, _degraded_explain_result, "/api/explain")
+    if degraded_result is not None:
+        return degraded_result
 
     errors, rules = _load_or_evaluate_errors(ctx, error_messages, org_id, salesforce_user_id)
     rule_count = len(rules) if rules is not None else len(errors)
@@ -998,22 +1030,13 @@ def _load_health_context(payload, object_type, org_id, salesforce_user_id):
     Rules are loaded BEFORE the context is built so the lazy sync populates the
     prior/formula field indexes before `_attach_persisted_state` runs (the
     cold-cache ordering fix). The lazy sync — the single Salesforce round-trip a
-    cold request makes — happens here, exactly once.
+    cold request makes — happens here, exactly once. The ordering + fail-loud
+    logic is shared with /api/explain via `_load_eval_context`; health passes an
+    empty error-message set (it has no SF errorMessages payload).
     """
-    rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
-    ctx = _prepare_evaluation_context(payload, org_id)
-
-    # An empty namespace makes health return a false 'green' (all-clear) — the
-    # health-check twin of the /api/explain false negative. Fail loud instead;
-    # a could-not-sync surfaces as `sync_failed` (authoritative request-time sync).
-    degraded = _degraded_reason(rules, ctx.label_map, rules_sync, ctx.meta_sync)
-    if degraded:
-        _emit_degraded_diagnostic(ctx, rules, set(), org_id, salesforce_user_id, degraded)
-        log.warning("Degraded /api/quote-health: could not evaluate %s (reason=%s, org=%s)",
-                    object_type, degraded, org_id)
-        return None, None, _degraded_health_result(object_type, degraded)
-
-    return ctx, rules, None
+    return _load_eval_context(
+        payload, object_type, org_id, salesforce_user_id,
+        set(), _degraded_health_result, "/api/quote-health")
 
 
 def _evaluate_health(ctx, rules, org_id, salesforce_user_id):

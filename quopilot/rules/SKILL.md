@@ -41,13 +41,16 @@ Same pattern as `product.py` / `pricing.py`. **Sync** (`sync_validation_rules`, 
 
 ```
 process_payload(payload, org_id, salesforce_user_id)
-  ├─ _prepare_evaluation_context(payload, org_id)  → EvalContext
-  │     ├─ _get_cached_label_map         (label→API, lazy-syncs on miss)
-  │     ├─ cache.load_field_types        (API→type; stashed on record['_field_types'])
-  │     ├─ payload_to_record             (label-keyed record + Id + attributes)
-  │     ├─ mirror label keys → API-name keys
-  │     ├─ _attach_persisted_state       (record['_prior'] + off-layout hydration)  [SF GET]
-  │     └─ attach_globals                ($User/$Setup → record['_globals'])         [SF GET]
+  ├─ _load_eval_context(...)             → (ctx, rules, degraded_result)
+  │     ├─ _get_cached_rules             (rules FIRST — the lazy sync populates the field indexes)
+  │     ├─ _prepare_evaluation_context(payload, org_id)  → EvalContext
+  │     │     ├─ _get_cached_label_map         (label→API, lazy-syncs on miss)
+  │     │     ├─ cache.load_field_types        (API→type; stashed on record['_field_types'])
+  │     │     ├─ payload_to_record             (label-keyed record + Id + attributes)
+  │     │     ├─ mirror label keys → API-name keys
+  │     │     ├─ _attach_persisted_state       (record['_prior'] + off-layout hydration)  [SF GET]
+  │     │     └─ attach_globals                ($User/$Setup → record['_globals'])         [SF GET]
+  │     └─ _degraded_reason              (fail-loud gate: short-circuits to a degraded marker)
   ├─ _load_or_evaluate_errors(ctx, error_messages, org_id)  → (errors, rules)
   │     ├─ eval-cache lookup (_get_cached_eval)
   │     ├─ message-index lookup (cache.load_rules_by_messages) → else full scan (_get_cached_rules)
@@ -64,7 +67,7 @@ process_payload(payload, org_id, salesforce_user_id)
 returns {'evaluation_status': 'ok', 'explanation': str, 'errors': [...]}
 ```
 
-Before `_prepare_evaluation_context` runs, `process_payload` applies the **fail-loud "could not evaluate" gate** (see below): a falsy `org_id`, or an empty org namespace, short-circuits to a `degraded` marker instead of a silent empty `errors`.
+`process_payload` short-circuits a falsy `org_id` to a `degraded` marker before anything else. The rest of the **fail-loud "could not evaluate" gate** (see below) lives inside `_load_eval_context`, which loads the rules first, then builds the context, then decides degraded — so an empty org namespace returns a `degraded` marker instead of a silent empty `errors`.
 
 ### EvalContext (`@dataclass`)
 
@@ -199,7 +202,7 @@ When `error_messages and not errors and rules`, `_log_evaluator_disagreement_dia
 
 ## Gotchas & ordering traps
 
-- **Cold-cache prior-state trap (still open).** `_attach_persisted_state` reads `prior_field_index` / `formula_field_index`, which are populated by `sync_validation_rules`. On a cold cache (first request post-restart, before any sync), it returns early and `record['_prior']` is never set — so **every PRIORVALUE/ISCHANGED rule silently evaluates False**. Today `_get_cached_rules` (lazy sync) and warmup (`server/deps._ensure_org_warmup`) mitigate it, but `_prepare_evaluation_context` does hydration *before* `_load_or_evaluate_errors` runs `_get_cached_rules`. If you reorder the pipeline, ensure rules are synced before context prep, or hydration silently no-ops. Hoisting the sync into prep is the pending fix.
+- **Cold-cache prior-state trap (closed; keep the invariant).** `_attach_persisted_state` reads `prior_field_index` / `formula_field_index`, and `attach_globals` reads `global_ref_index`, all populated by `sync_validation_rules` → `store_validation_rules`. If the context is built *before* the rules are loaded on a cold namespace, hydration returns early, `record['_prior']` / `record['_globals']` are never set, and **every PRIORVALUE/ISCHANGED rule silently evaluates False** while `$`-globals go unhydrated — a silent partial miss reporting `evaluation_status: "ok"`. Both eval endpoints now go through the shared prologue `_load_eval_context` (used by `process_payload` and, via `_load_health_context`, by the health path), which loads rules FIRST, then builds the context, then decides the degraded outcome. **Invariant: never build the evaluation context before the rules are loaded; use `_load_eval_context` rather than open-coding the order.** Regression cover: `tests/test_failloud_degraded.ColdCacheOrderingHydratesTests` (fails on the reversed order).
 - **Don't blanket-coerce text-typed `None` to `""` at ingress.** It looks harmless but breaks RPAD/LPAD/REVERSE-style formulas that depend on null propagation through the function chain (e.g. the Bill To City branch of `Comprehensive_Quote_Stress_Test`). The text-no-null divergence is handled narrowly in the evaluator's type-aware NULLVALUE branch instead, using `record['_field_types']`.
 - **Cascade errors must stay out of the eval cache.** They're appended after `_set_cached_eval`. If you move the cache write later, you'll cache sibling-state-dependent errors keyed by a fingerprint that doesn't include sibling state.
 - **Underscore-prefixed record keys are request-scope only** (`_prior`, `_hydrated_fields`, `_field_types`, `_globals`). They must never round-trip back to Salesforce. New metadata keys that shouldn't change cache identity must be added to `_record_fingerprint`'s skip set.
