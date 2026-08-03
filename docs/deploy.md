@@ -102,6 +102,28 @@ https://<app-name>.fly.dev/api/auth/callback
 Plus your custom domain once that's set up (step 7). Salesforce allows
 multiple callback URLs, separated by newlines.
 
+### User-record visibility (required for `$`-global rules)
+
+`$User` / `$Profile` references in validation rules resolve the **requesting
+rep**, which means the org's stored credentials must be able to
+`SELECT Id, ProfileId, UserType FROM User WHERE Id = '<that rep>'`.
+
+That query runs under whichever user most recently OAuth'd for the org, so an
+org where the **User** object's org-wide default is **Private**, or where FLS on
+`ProfileId` / `UserType` is restricted for the connected app's profile, returns
+zero rows for reps outside that user's visibility.
+
+The symptom is diagnosable from the response, not just the logs: those reps'
+`/api/explain` and `/api/quote-health` calls come back with
+`evaluation_status: "degraded"` and `degraded_reason: "globals_unavailable"`
+(retried at most once per 60s per rep). This is deliberate — answering with
+someone else's identity, or with a silent null, would be worse than saying we
+couldn't check. Fix it in Salesforce by granting the connected app's profile
+"View All Users" (or widening the User OWD), not by loosening the backend.
+
+Orgs whose rules use no `$`-references are unaffected: hydration no-ops when the
+global-ref index is empty.
+
 ## 5. First deploy
 
 ```bash
@@ -192,6 +214,9 @@ left to purge.)
 - [ ] `SF_TOKEN_ENC_KEY` is set as a Fly secret (a fresh `Fernet.generate_key()`,
       not the dev default) - refresh tokens are stored plaintext without it
 - [ ] The Connected App's callback URL matches `SF_OAUTH_REDIRECT_URI`
+- [ ] If any validation rule uses `$User` / `$Profile` / `$Setup`, the connected
+      app's profile can read other users' `User` rows (see step 4) - otherwise
+      those reps get `degraded_reason: "globals_unavailable"`
 - [ ] Sentry (or equivalent) is wired up — currently a TODO in the punch list
 - [ ] CORS allowlist excludes `*` — currently still open in the punch list
 - [ ] The Chrome extension is pointed at `https://<app-name>.fly.dev`, not

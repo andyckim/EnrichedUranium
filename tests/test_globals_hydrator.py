@@ -258,12 +258,14 @@ class ProfileIdSoqlFallbackTests(unittest.TestCase):
                        _mock_resp(500, {"error": "boom"}),
                        _soql_records(),
                    ]):
-            globals_hydrator.attach_globals({}, ORG, OBJ)
+            status = globals_hydrator.attach_globals({}, ORG, OBJ)
 
-        cached = globals_hydrator._user_globals_cache[(ORG, None)]["data"]
-        self.assertIsNone(cached["ProfileId"])
-        # User id is still set — partial hydration is the design intent.
-        self.assertEqual(cached["Id"], USER_ID)
+        # The failure is reported, and — the part that matters — it is NOT
+        # cached: pinning ProfileId=None for the ~2h token cycle would make every
+        # later request cache-hit and report ok, silently dropping $Setup's
+        # profile tier. See CredentialHolderFailureIsNotCachedTests.
+        self.assertIn("User", status["failed_families"])
+        self.assertNotIn((ORG, None), globals_hydrator._user_globals_cache)
 
 
 class ArbitraryUserFieldTests(unittest.TestCase):
@@ -863,9 +865,10 @@ class RequestingRepIdentityTests(unittest.TestCase):
             return rg.call_count
 
         self.assertEqual(_run(self.REP_A, self.PROFILE_A), 4)
-        # Rep B: only its own User SOQL — the org Id, the $Setup rows and the
-        # Describe are all already cached.
-        self.assertEqual(_run(self.REP_B, self.PROFILE_B), 1)
+        # Rep B: its own User SOQL plus its own $Setup rows (those are keyed by
+        # SetupOwnerId, so they cannot be shared — see SetupOwnerScopedCacheTests).
+        # The org Id and the Describe ARE shared, so neither re-fetches.
+        self.assertEqual(_run(self.REP_B, self.PROFILE_B), 2)
         self.assertEqual(globals_hydrator._org_default_cache[ORG]["id"], ORG_DEFAULT_ID)
 
     def test_missing_rep_id_falls_back_to_the_credential_holder_loudly(self):
@@ -977,13 +980,15 @@ class NegativeCacheTests(unittest.TestCase):
 
 
 class SetupFieldSetCacheTests(unittest.TestCase):
-    """The $Setup row cache is keyed by (org, setting_type) but its rows only
-    carry the fields the fetch asked for. Hydration is driven by the per-OBJECT-
-    TYPE global_ref_index, so SBQQ__Quote__c and SBQQ__QuoteLine__c can reference
+    """FIELD dimension of the $Setup row cache. Its rows only carry the fields
+    the fetch asked for. Hydration is driven by the per-OBJECT-TYPE
+    global_ref_index, so SBQQ__Quote__c and SBQQ__QuoteLine__c can reference
     different fields of the same Bypass__c setting inside the 300s TTL. Serving
     the cached rows anyway reads as "no row at any tier": a silent None, or a
     wrong False for a boolean whose row actually exists — under
-    evaluation_status "ok", because the fetch itself succeeded."""
+    evaluation_status "ok", because the fetch itself succeeded.
+
+    The OWNER dimension is the other half; see SetupOwnerScopedCacheTests."""
 
     OTHER_OBJ = "SBQQ__QuoteLine__c"
     REP = "005000000000AAA"
@@ -1052,7 +1057,8 @@ class SetupFieldSetCacheTests(unittest.TestCase):
 
         # Converged: the first object type is now served entirely from cache.
         from quopilot.rules import globals_hydrator
-        entry = globals_hydrator._setup_values_cache[(ORG, "Bypass__c")]
+        entry = globals_hydrator._setup_values_cache[
+            (ORG, "Bypass__c", (self.REP, PROFILE_ID, ORG_DEFAULT_ID))]
         self.assertEqual(entry["fields"],
                          {"Bypass_Validation__c", "Bypass_Pricing__c"})
         _, _, rg2 = self._hydrate(OBJ, [])
@@ -1080,6 +1086,217 @@ class SetupFieldSetCacheTests(unittest.TestCase):
                            "Bypass_Pricing__c": True}),
         ])
         self.assertIs(second["Bypass_Pricing__c"], True)
+
+
+class SetupOwnerScopedCacheTests(unittest.TestCase):
+    """OWNER dimension of the $Setup row cache — a regression the identity fix
+    itself introduced.
+
+    $Setup resolves three tiers by SetupOwnerId, and once $User resolves the
+    REQUESTING REP those ids differ per rep. An org-scoped key serves rep A's
+    rows to rep B: `_resolve_tier` looks up B's own ids, finds nothing, and falls
+    through to the org default. Both directions are silent under
+    evaluation_status "ok", because the fetch succeeded — hence both are pinned
+    here. (Before the identity fix the ids were the credential holder's and thus
+    constant per org, which is exactly what made the org-scoped key sound.)"""
+
+    REP_A = "005000000000AAA"
+    REP_B = "005000000000BBB"
+    PROFILE_A = "00e00000000AAAA"
+    PROFILE_B = "00e00000000BBBB"
+
+    RULE = "AND(NOT($Setup.Bypass__c.Bypass_Validation__c), SBQQ__Discount__c > 50)"
+
+    def setUp(self):
+        _seed_index("Setup.Bypass__c.Bypass_Validation__c")
+        _reset_hydrator_caches()
+
+    def _hydrate(self, rep, profile_id, responses):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {"SBQQ__Discount__c": 60}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[
+                       _soql_records({"Id": rep, "ProfileId": profile_id,
+                                      "UserType": "STANDARD"}),
+                   ] + responses) as rg:
+            status = attach_globals(rec, ORG, OBJ, sf_user_id=rep)
+        return rec, status, rg
+
+    def _warm_rep_a(self, *setup_rows):
+        """Rep A goes first and populates every shared cache (org Id, Describe)
+        plus its OWN $Setup rows."""
+        return self._hydrate(self.REP_A, self.PROFILE_A, [
+            _mock_resp(200, {"organization_id": ORG_DEFAULT_ID}),
+            _soql_records(*setup_rows),
+            _describe(("Bypass_Validation__c", "boolean")),
+        ])
+
+    def test_rep_b_is_not_served_rep_as_rows(self):
+        # False-positive direction: A has no bypass row, B has a user-level one.
+        # Reading A's cached rows would drop B's bypass and fire the rule on a
+        # rep Salesforce exempts.
+        self._warm_rep_a({"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False})
+
+        rec, status, rg = self._hydrate(self.REP_B, self.PROFILE_B, [
+            _soql_records({"SetupOwnerId": self.REP_B, "Bypass_Validation__c": True},
+                          {"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False}),
+        ])
+
+        # B's own SOQL ran (org Id + Describe were cache hits, the rows were not).
+        self.assertEqual(rg.call_count, 2)
+        self.assertIn(f"'{self.REP_B}'", rg.call_args_list[1].kwargs["params"]["q"])
+        self.assertIs(
+            rec["_globals"]["Setup"]["Bypass__c"]["Bypass_Validation__c"], True)
+        self.assertEqual(status["failed_families"], [])
+        # The point of the bypass: the rule must NOT fire for B.
+        self.assertIs(evaluate(parse_formula(self.RULE), rec, is_new=False), False)
+
+    def test_rep_b_own_row_overrides_a_cached_org_default(self):
+        # False-negative mirror: org default true (cached from A), B's own row
+        # false. Reading A's rows would bypass a rep Salesforce does NOT exempt.
+        self._warm_rep_a({"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": True})
+
+        rec, _, _ = self._hydrate(self.REP_B, self.PROFILE_B, [
+            _soql_records({"SetupOwnerId": self.REP_B, "Bypass_Validation__c": False},
+                          {"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": True}),
+        ])
+
+        self.assertIs(
+            rec["_globals"]["Setup"]["Bypass__c"]["Bypass_Validation__c"], False)
+        self.assertIs(evaluate(parse_formula(self.RULE), rec, is_new=False), True)
+
+    def test_the_same_rep_still_hits_the_cache(self):
+        # The scoping must not defeat caching: a second request from the SAME rep
+        # re-uses the rows and issues no $Setup query at all.
+        self._warm_rep_a({"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False})
+        _, _, rg = self._hydrate(self.REP_A, self.PROFILE_A, [])
+        self.assertEqual(rg.call_count, 0)   # $User is cached too
+
+    def test_the_cache_key_carries_the_owner_ids(self):
+        self._warm_rep_a({"SetupOwnerId": ORG_DEFAULT_ID, "Bypass_Validation__c": False})
+        from quopilot.rules import globals_hydrator
+        self.assertIn(
+            (ORG, "Bypass__c", (self.REP_A, self.PROFILE_A, ORG_DEFAULT_ID)),
+            globals_hydrator._setup_values_cache)
+
+    def test_one_reps_failure_does_not_suppress_another_reps_fetch(self):
+        # The negative-cache key is owner-scoped for the same reason. A's $Setup
+        # query 500s; B must still get its own round-trip rather than inherit
+        # A's 60s backoff.
+        self._hydrate(self.REP_A, self.PROFILE_A, [
+            _mock_resp(200, {"organization_id": ORG_DEFAULT_ID}),
+            _mock_resp(500, {"error": "boom"}),
+        ])
+
+        rec, status, rg = self._hydrate(self.REP_B, self.PROFILE_B, [
+            _soql_records({"SetupOwnerId": self.REP_B, "Bypass_Validation__c": True}),
+            _describe(("Bypass_Validation__c", "boolean")),
+        ])
+
+        self.assertEqual(rg.call_count, 3)   # $User + $Setup rows + Describe
+        self.assertIs(
+            rec["_globals"]["Setup"]["Bypass__c"]["Bypass_Validation__c"], True)
+        self.assertEqual(status["failed_families"], [])
+
+
+class OrganizationIdIsNotAUserFieldTests(unittest.TestCase):
+    """$User.OrganizationId resolves from the per-org UserInfo cache, never from
+    a SOQL against User — OrganizationId is not a column there, so asking for it
+    400s the whole SELECT. `_hydrate_user` strips it from its own query; the
+    _extend_user_fields call has to strip it too, or the request pays a doomed
+    round-trip and degrades with a spurious `globals_unavailable` (self-correcting
+    only after the value lands in the cached dict — easy to miss by hand)."""
+
+    REP = "005000000000AAA"
+
+    def setUp(self):
+        _seed_index("User.OrganizationId")
+        _reset_hydrator_caches()
+
+    def test_resolves_without_querying_user_for_it(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[
+                       _soql_records({"Id": self.REP, "ProfileId": PROFILE_ID,
+                                      "UserType": "STANDARD"}),
+                       _mock_resp(200, {"organization_id": ORG_DEFAULT_ID}),
+                   ]) as rg:
+            status = attach_globals(rec, ORG, OBJ, sf_user_id=self.REP)
+
+        self.assertEqual(rec["_globals"]["User"]["OrganizationId"], ORG_DEFAULT_ID)
+        self.assertEqual(status["failed_families"], [])
+        # Exactly two calls: the rep's User SOQL and the org-Id UserInfo. No
+        # third, doomed `SELECT OrganizationId FROM User`.
+        self.assertEqual(rg.call_count, 2)
+        queries = [c.kwargs.get("params", {}).get("q", "") for c in rg.call_args_list]
+        self.assertFalse(any("OrganizationId" in q for q in queries))
+
+
+class CredentialHolderFailureIsNotCachedTests(unittest.TestCase):
+    """The credential-holder fallback must follow the same rule as the rep path:
+    never cache a failed fetch for the full token cycle. Caching a failed
+    ProfileId fallback pins ProfileId=None for ~1h55m, and every later call
+    cache-hits and reports ok=True — so $Setup's profile tier silently drops out
+    under an otherwise-clean status."""
+
+    def setUp(self):
+        _seed_index("Setup.Bypass__c.Bypass_Validation__c")
+        _reset_hydrator_caches()
+
+    @staticmethod
+    def _userinfo_without_profile():
+        return _mock_resp(200, {
+            "user_id": USER_ID,
+            "organization_id": ORG_DEFAULT_ID,
+            "user_type": "STANDARD",
+        })
+
+    def test_failed_profileid_fallback_is_not_cached(self):
+        from quopilot.rules import globals_hydrator
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[self._userinfo_without_profile(),
+                                _mock_resp(500, {"error": "boom"}),
+                                _soql_records(),
+                                _describe(("Bypass_Validation__c", "boolean"))]):
+            first = globals_hydrator.attach_globals({}, ORG, OBJ)
+
+        self.assertEqual(first["failed_families"], ["User"])
+        self.assertNotIn((ORG, None), globals_hydrator._user_globals_cache)
+
+        # The next request must still report the failure rather than serve the
+        # pinned ProfileId=None as a clean answer.
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[self._userinfo_without_profile(),
+                                _soql_records(),
+                                _describe(("Bypass_Validation__c", "boolean"))]):
+            second = globals_hydrator.attach_globals({}, ORG, OBJ)
+
+        self.assertEqual(second["failed_families"], ["User"])
+
+    def test_a_successful_fallback_is_still_cached(self):
+        from quopilot.rules import globals_hydrator
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[self._userinfo_without_profile(),
+                                _soql_records({"ProfileId": PROFILE_ID}),
+                                _soql_records(),
+                                _describe(("Bypass_Validation__c", "boolean"))]):
+            status = globals_hydrator.attach_globals({}, ORG, OBJ)
+
+        self.assertEqual(status["failed_families"], [])
+        self.assertEqual(
+            globals_hydrator._user_globals_cache[(ORG, None)]["data"]["ProfileId"],
+            PROFILE_ID)
 
 
 if __name__ == "__main__":

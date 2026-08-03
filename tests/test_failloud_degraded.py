@@ -66,8 +66,8 @@ class NoOrgTokenRejectedTests(unittest.TestCase):
         patch("quopilot.server.explain._check_subscription", return_value=None).start()
         self.addCleanup(patch.stopall)
 
-    def _headers(self, org_id):
-        return {"Authorization": "Bearer " + mint_session_token("005TEST", org_id)}
+    def _headers(self, org_id, sf_user_id="005TEST"):
+        return {"Authorization": "Bearer " + mint_session_token(sf_user_id, org_id)}
 
     def test_explain_no_org_token_is_401_no_org(self):
         r = self.client.post("/api/explain", json=_payload(), headers=self._headers(None))
@@ -87,6 +87,39 @@ class NoOrgTokenRejectedTests(unittest.TestCase):
         r = self.client.post("/api/explain", json=_payload(), headers=self._headers("00DREAL"))
         self.assertEqual(r.status_code, 200)
         self.explain.assert_called_once()
+
+    def test_null_sub_claim_is_401_no_user(self):
+        # Same argument one level down: $User/$Profile resolve the requesting rep
+        # off `sub`, and globals_hydrator reads a falsy sf_user_id as "off the
+        # request path" and falls back to the org's CREDENTIAL HOLDER — someone
+        # else's identity, served under evaluation_status "ok". Driven through a
+        # stubbed verifier because the JWT layer already refuses to decode a
+        # null-`sub` token (see below); this pins the gate's own contract.
+        with patch("quopilot.server.verify_session_token",
+                   return_value={"sf_user_id": None, "org_id": "00DREAL"}):
+            r = self.client.post("/api/explain", json=_payload(),
+                                 headers={"Authorization": "Bearer stub"})
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.get_json(), {"error": "no_user"})
+        self.explain.assert_not_called()
+
+    def test_null_sub_claim_is_401_no_user_on_sync_too(self):
+        with patch("quopilot.server.verify_session_token",
+                   return_value={"sf_user_id": None, "org_id": "00DREAL"}):
+            r = self.client.post("/api/sync-validation-rules",
+                                 headers={"Authorization": "Bearer stub"})
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.get_json(), {"error": "no_user"})
+        self.sync.assert_not_called()
+
+    def test_a_minted_null_sub_token_does_not_even_verify(self):
+        # The outer layer of the same defense: `sub` must be a string, so the
+        # codec rejects it before the gate ever sees the claims.
+        r = self.client.post("/api/explain", json=_payload(),
+                             headers=self._headers("00DREAL", sf_user_id=None))
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.get_json(), {"error": "unauthenticated"})
+        self.explain.assert_not_called()
 
 
 class DegradedOnEmptyNamespaceTests(unittest.TestCase):

@@ -355,14 +355,17 @@ def _hydrate_user(org_id, sf_user_id, requested_fields=(), need_org_default=Fals
         )
         return _hydrate_credential_holder(org_id, requested_fields)
 
+    # OrganizationId is not a column on User — asking SOQL for it 400s the whole
+    # SELECT. It is resolved from the per-org UserInfo cache below instead, so it
+    # stays out of every User query, including _extend_user_fields'.
+    soql_fields = [f for f in requested_fields if f != "OrganizationId"]
+
     key = (org_id, sf_user_id)
     cached = _user_globals_cache.get(key)
     if cached and time.time() - cached["ts"] < _USER_TTL:
         data, ok = cached["data"], True
     else:
-        wanted = set(_BASE_USER_FIELDS) | {
-            f for f in requested_fields if f != "OrganizationId"
-        }
+        wanted = set(_BASE_USER_FIELDS) | set(soql_fields)
         fetched, ok = _fetch_user_fields(org_id, sf_user_id, sorted(wanted))
         # The token's `sub` is Salesforce-verified, so Id is known even when the
         # query fails — that keeps the $Setup user tier resolvable.
@@ -379,7 +382,7 @@ def _hydrate_user(org_id, sf_user_id, requested_fields=(), need_org_default=Fals
         # field the first fetch didn't need). A base fetch that just failed has
         # already been reported and negative-cached; re-asking for a subset of
         # the same SELECT only doubles the latency.
-        data, ok = _extend_user_fields(org_id, data, requested_fields)
+        data, ok = _extend_user_fields(org_id, data, soql_fields)
 
     if need_org_default or "OrganizationId" in requested_fields:
         org_default, org_ok = _hydrate_org_default_id(org_id)
@@ -426,9 +429,14 @@ def _hydrate_credential_holder(org_id, requested_fields) -> tuple:
         extra, ok = _fetch_user_fields(org_id, data["Id"], ["ProfileId"])
         data.update(extra)
 
-    _user_globals_cache[key] = {"data": data, "ts": time.time()}
-    data, extend_ok = _extend_user_fields(org_id, data, requested_fields)
-    return data, (ok and extend_ok)
+    if ok:
+        # Same rule as the rep path: never cache a failed fetch for the full
+        # token cycle. Caching it here would pin ProfileId=None for ~2h, and
+        # every later call would cache-hit and report ok=True, so $Setup's
+        # profile tier would silently drop out under a clean status.
+        _user_globals_cache[key] = {"data": data, "ts": time.time()}
+        data, ok = _extend_user_fields(org_id, data, requested_fields)
+    return data, ok
 
 
 def _hydrate_org_default_id(org_id) -> tuple:
@@ -696,22 +704,36 @@ def _hydrate_setup(org_id, setup_paths, user_data) -> tuple:
 
 def _load_setup_rows(org_id, setting_type, fields,
                      user_id, profile_id, org_default_id):
-    """Return {SetupOwnerId -> {field -> value}} for the three tiers, with
-    a per-(org_id, setting_type) cache. Returns None on fetch failure so the
-    caller can omit the type. Returns {} when SF returns zero rows — a real
-    "no records exist" answer, not an error.
+    """Return {SetupOwnerId -> {field -> value}} for the three tiers. Returns
+    None on fetch failure so the caller can omit the type. Returns {} when SF
+    returns zero rows — a real "no records exist" answer, not an error.
 
-    The entry records WHICH fields its rows were projected from, and a request
-    for a field outside that set is a MISS. The cache key can't be per-field
+    The cache is scoped on TWO dimensions, and both are load-bearing:
+
+    OWNER. The key carries the three SetupOwnerIds, because since `$User`
+    resolves the REQUESTING REP those ids differ per rep. An org-scoped key
+    would serve rep A's rows to rep B: `_resolve_tier` looks up B's own ids,
+    finds nothing in A's rows, and falls through to the org default — so a rep
+    with a user-level `Bypass__c` row loses their bypass (a false positive), and
+    the mirror case (org default true, the rep's own row false) is a silent
+    false negative. Both under evaluation_status "ok", because the fetch
+    succeeded. `org_default_id` is in the key too: it is constant per org while
+    UserInfo is healthy, but it is None when that fetch failed, and an entry
+    queried WITHOUT the org tier must not later be served as if it had one.
+
+    FIELD. The entry records which fields its rows were projected from, and a
+    request for a field outside that set is a MISS. The key can't be per-field
     (that would fragment one query per field), but serving rows that never
-    carried the requested column reads as "no row at any tier": a silent None,
-    or a wrong False for a boolean whose row actually exists — under
-    evaluation_status "ok", because the fetch itself succeeded. Reachable
-    because hydration is driven by the per-OBJECT-TYPE global_ref_index, so
-    SBQQ__Quote__c and SBQQ__QuoteLine__c can reference different fields of the
-    same Bypass__c setting inside one TTL window. The re-fetch asks for the
-    UNION, so the field set only ever grows and the entry converges."""
-    key = (org_id, setting_type)
+    carried the requested column reads the same way as a missing owner row: a
+    silent None, or a wrong False for a boolean whose row actually exists.
+    Reachable because hydration is driven by the per-OBJECT-TYPE
+    global_ref_index, so SBQQ__Quote__c and SBQQ__QuoteLine__c can reference
+    different fields of the same Bypass__c setting inside one TTL window. The
+    re-fetch asks for the UNION, so the field set only ever grows and the entry
+    converges."""
+    owners = (user_id, profile_id, org_default_id)
+    key = (org_id, setting_type, owners)
+    fail_key = ("setup-rows", org_id, setting_type, owners)
     wanted = set(fields)
     cached = _setup_values_cache.get(key)
     if cached and time.time() - cached["ts"] < _SETUP_TTL:
@@ -719,12 +741,12 @@ def _load_setup_rows(org_id, setting_type, fields,
             return cached["rows"]
         wanted |= cached["fields"]
 
-    if _recently_failed(("setup-rows", org_id, setting_type)):
+    if _recently_failed(fail_key):
         log.warning("Skipping $Setup query (org=%s, type=%s) — it failed within "
                     "the last %ds", org_id, setting_type, _NEGATIVE_TTL)
         return None
 
-    owner_ids = [oid for oid in (user_id, profile_id, org_default_id) if oid]
+    owner_ids = [oid for oid in owners if oid]
     in_list = ", ".join(f"'{oid}'" for oid in owner_ids)
     field_list = ", ".join(["SetupOwnerId"] + sorted(wanted))
     soql = (
@@ -747,7 +769,7 @@ def _load_setup_rows(org_id, setting_type, fields,
             "$Setup fetch failed (org=%s, type=%s): %s",
             org_id or "global", setting_type, e,
         )
-        _record_failure(("setup-rows", org_id, setting_type))
+        _record_failure(fail_key)
         return None
 
     if resp.status_code != 200:
@@ -755,7 +777,7 @@ def _load_setup_rows(org_id, setting_type, fields,
             "$Setup HTTP %d (org=%s, type=%s): %s",
             resp.status_code, org_id or "global", setting_type, resp.text[:200],
         )
-        _record_failure(("setup-rows", org_id, setting_type))
+        _record_failure(fail_key)
         return None
 
     rows = {}
