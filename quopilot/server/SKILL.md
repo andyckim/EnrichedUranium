@@ -70,6 +70,8 @@ The session-token gate (above) is the baseline for every `/api/*` route that isn
 ### `sync.py` — `/api`
 `/sync-validation-rules` (also refreshes field_metadata + field_types; optional `?objectType=`), `/sync-product-rules`, `/sync-pricing-rules`. **Public by design** (no subscription gate): an admin force-resyncs from curl/CLI, and lazy warmup covers the common case. Product/pricing are feature-flagged (404). Each resolves org and delegates to the matching `sync_*` function.
 
+`/resync` is the **rep-facing** counterpart to those ops routes - same underlying validation-rule + field-metadata sync, but it takes **no client input** (org = the verified `g.org_id`; any body ignored), covers the org's whole cached object set (falling back to `SYNC_OBJECT_TYPES` when cold), and is **rate-limited to once per `RULE_POLL_INTERVAL` per org** via the shared `cache.acquire_cooldown`/`release_cooldown` marker. Bearer gate only - **no admin flag**. Returns `synced` / `rate_limited` (429) / `sync_failed`, each with `next_available_in`; only a successful sync arms the cooldown, and a rate-limit-store failure fails **open**. Full contract in the project `CLAUDE.md` ("`POST /api/resync`").
+
 ### `feedback.py` — `/api`
 - `/report-error` → `jira.create_jira_ticket` (escalate an unfixable error). The escalation is attributed to the **verified** `_resolve_sf_user_id()` (`g.sf_user_id`), never a client-supplied body `salesforce_id` — otherwise an authenticated caller could poison another user's escalations list (which is read by `salesforce_id`).
 - `/save-completed` → `validation.report_save_completed` (the **false-positive** detector: correlates a clean save against the last health-check prediction; see the rules skill). Returns `{logged: bool, ...}`.
@@ -106,6 +108,7 @@ A server-rendered HTML dashboard (Chart.js via CDN). **Single-string template, n
 | POST | `/api/explain-product-error` | explain | token+sub, flag→404 | `product.process_product_error` |
 | POST | `/api/explain-pricing` | explain | token+sub, flag→404 | `pricing.process_pricing_payload` |
 | POST | `/api/sync-validation-rules` | sync | token | `validation.sync_validation_rules` + `sync_field_metadata` |
+| POST | `/api/resync` | sync | token, rate-limited/org | `validation.sync_validation_rules` + `sync_field_metadata` |
 | POST | `/api/sync-product-rules` | sync | token, flag→404 | `product.sync_product_rules` |
 | POST | `/api/sync-pricing-rules` | sync | token, flag→404 | `pricing.sync_pricing_rules` |
 | POST | `/api/report-error` | feedback | token | `jira.create_jira_ticket` |
@@ -148,6 +151,7 @@ A server-rendered HTML dashboard (Chart.js via CDN). **Single-string template, n
 - `tests/test_failloud_degraded.py` — the null-`org` → 401 `no_org` and null-`sub` → 401 `no_user` gate rejections (and the mirrored request-time degraded contract in the pipeline).
 - `tests/test_oauth_callback_token.py` — the callback mints a verifiable session token (pinned target origin) and `/api/auth/refresh` reissues / 401s.
 - `tests/test_escalations_authz.py` — the `/api/escalations` IDOR regression (token identity wins over `?salesforce_id`).
+- `tests/test_resync.py` - the `/api/resync` contract: the three response shapes, the per-org cooldown (armed only on success, released on failure, real expiry), auth (401 / no admin / OPTIONS 204), and the rate-limit-store outage degradations.
 - Most other handlers are still exercised manually against a running server + the DepletedUranium extension. Response-shape changes usually need a matching renderer change in `../DepletedUranium/src/content/overlay-renderer.js` — grep both repos.
 
 ## See also

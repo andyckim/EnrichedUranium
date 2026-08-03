@@ -105,8 +105,11 @@ This is the Quopilot **backend** (Flask). It pairs with `../DepletedUranium`, th
 .venv/bin/ruff check .
 .venv/bin/mypy quopilot/
 
-# Run all tests
-.venv/bin/python -m unittest discover tests -v
+# Run all tests. The `-t .` matters: it imports modules as `tests.<name>` so
+# tests/__init__.py runs and seeds the placeholder env config.py requires.
+# A bare `discover tests` sets top_level_dir=tests, skips that, and every test
+# errors with "Required environment variable SF_CLIENT_ID is not set".
+.venv/bin/python -m unittest discover -s tests -t . -v
 
 # Run a single test file / class / method
 .venv/bin/python -m unittest tests.test_formula -v
@@ -124,6 +127,12 @@ This is the Quopilot **backend** (Flask). It pairs with `../DepletedUranium`, th
 curl -X POST 'http://localhost:5001/api/sync-validation-rules?objectType=SBQQ__Quote__c'
 curl -X POST 'http://localhost:5001/api/sync-product-rules'
 curl -X POST 'http://localhost:5001/api/sync-pricing-rules'
+
+# The rep-facing counterpart: resync THIS org's validation rules + field
+# metadata. Takes no arguments (org comes from the token) and is rate-limited to
+# once per RULE_POLL_INTERVAL per org.
+curl -X POST -H "Authorization: Bearer $SESSION_TOKEN" \
+  http://localhost:5001/api/resync
 
 # Wipe the in-process eval/prior caches (diagnostic; does NOT clear
 # field_metadata/field_types/validation_rules in Redis or Mongo).
@@ -156,6 +165,32 @@ Sync (rules/validation.py, rules/product.py, rules/pricing.py) hits Salesforce v
 `server.py` is now a package: `server/__init__.py:create_app()` registers one thin blueprint per domain (explain, sync, feedback, auth, webhooks, admin, admin_dashboard, system). Blueprints handle routing/sanitization/auth only and delegate all logic to `rules/`, `storage/`, `salesforce/`, `jira.py`, `subscription.py`. The product surface is `POST /api/explain` (+ `quote-health`, `explain-product-error`, `explain-pricing`); the rest are sync, feedback/escalation, OAuth, webhook, admin-dashboard, and `/metrics`.
 
 **The HTTP layer has its own deep-dive skill** — see `quopilot/server/SKILL.md` (the app factory + CORS/Private-Network-Access ordering trap, the cross-cutting request helpers in `deps.py` — `_resolve_org_id` / `_check_subscription` / lazy warmup, the four auth models, the full route table with per-endpoint contracts, the OAuth sandbox-vs-prod endpoint-pinning invariant, and feature-flag 404 gating). Read it before adding/changing an endpoint or touching auth, org resolution, or warmup.
+
+#### `POST /api/resync` - user-initiated "resync now" (rate-limited)
+
+The manual escape hatch for the **rule-freshness gap**: ValidationRule is metadata, so an admin editing a rule in the Setup UI produces no push event.
+The cache is otherwise refreshed only by TTL expiry, `/api/webhook/rule-change`, or the background watcher - which **does not run by default** (`start_watcher()` is commented out in `__main__.py`).
+A rep who just had an admin fix a rule can force the refresh instead of waiting out the TTL.
+Lives in `server/sync.py` alongside the ops `sync-*` routes; the DepletedUranium button is a separate PR implementing this contract.
+
+- **Auth: the standard bearer gate only** - any logged-in user, **no admin flag** and no subscription gate. The org is the caller's own verified `g.org_id`.
+- **No client input at all.** Any request body is ignored, so there is nothing to sanitize and no way to aim it at another tenant. `OPTIONS` → 204.
+- **Scope: validation rules + field metadata only.** Both facets are synced for every object type in `cache.get_cached_object_types(org_id)`, falling back to `config.SYNC_OBJECT_TYPES` when the org has nothing cached yet (a cold org). Product/pricing rules stay on their own ops endpoints.
+- **Rate limit: once per `RULE_POLL_INTERVAL` seconds, per org.** The two are deliberately the same knob - a manual resync exists to close the window before the next scheduled poll, so "you may resync again once a poll would have run anyway" is the natural limit. `RULE_POLL_INTERVAL=0` means *watcher disabled*, NOT *no rate limit*: a non-positive/unparseable value falls back to 300s rather than leaving the endpoint unlimited.
+
+Responses - every one carries `next_available_in` (seconds until the next resync is allowed) so the extension can render a countdown / disabled button:
+
+| Status | Body |
+|---|---|
+| 200 | `{"status": "synced", "synced_objects": [...], "next_available_in": <window>}` |
+| 429 | `{"status": "rate_limited", "next_available_in": <seconds remaining>}` |
+| 200 | `{"status": "sync_failed", "next_available_in": 0}` |
+
+**Only a SUCCESSFUL sync arms the cooldown.** The slot is claimed up front (so two workers can't both sync) and **released** if the sync raises, so a transient SF/creds failure doesn't lock the rep out for a full window - `next_available_in: 0` means "retry now". Mirroring the fail-loud spirit elsewhere in the codebase, a partial or failed refresh is reported as `sync_failed`, never as `synced`.
+
+**The cooldown marker is a shared store, and losing it is non-fatal.** `storage/cache.py:acquire_cooldown` / `release_cooldown` claim a per-org, TTL-bounded slot via Redis `SET <ns>:cooldown:resync <ts> NX EX <window>` - atomic, and namespaced per org exactly like every other cache key (`_ns` raises on a falsy org). It reuses the same `_try_redis` degrade-to-memory machinery as the rest of the cache, so a Redis outage downgrades a cross-worker limit to a per-worker one instead of failing the request; `release_cooldown` clears **both** stores unconditionally, because Redis may have recovered between the acquire and the release. On top of that the endpoint **fails open** if the rate-limit store raises at all: an extra SF sync is a far better outcome than a 500 on the button that exists to unblock people.
+
+**Seam for the watcher PR:** when the background rule-change watcher is eventually enabled, a scheduled poll should also arm/reset this same marker (`acquire_cooldown("resync", org_id, window)`), so "the cooldown resets after every scheduled poll" holds literally. Today the marker is set by a successful manual resync only.
 
 ### Request pipeline (rules/validation.py)
 
@@ -384,7 +419,7 @@ Note the companion extension (`DepletedUranium`) must include `objectType` in th
 
 ### Rule-change watcher (rules/watcher.py)
 
-ValidationRule is metadata and can't fire Flows/Outbound Messaging, so cache freshness relies on polling: a background thread queries the Tooling API for `LastModifiedDate` changes per org every `RULE_POLL_INTERVAL` seconds (default 300; `0` disables), intersects changed objects with what's cached, and re-syncs only those. **Currently not started** - `start_watcher()` is commented out in `__main__.py`; cache freshness in practice comes from the `/api/webhook/rule-change` endpoint, TTL expiry, and manual sync.
+ValidationRule is metadata and can't fire Flows/Outbound Messaging, so cache freshness relies on polling: a background thread queries the Tooling API for `LastModifiedDate` changes per org every `RULE_POLL_INTERVAL` seconds (default 300; `0` disables), intersects changed objects with what's cached, and re-syncs only those. **Currently not started** - `start_watcher()` is commented out in `__main__.py`; cache freshness in practice comes from the `/api/webhook/rule-change` endpoint, TTL expiry, and manual sync - including the rep-facing `POST /api/resync`, whose rate-limit window is this same `RULE_POLL_INTERVAL`. **When the watcher is enabled, a scheduled poll should also arm/reset the `resync` cooldown marker** (`cache.acquire_cooldown("resync", org_id, window)`) so the two stay coupled rather than letting a poll and a manual resync double-sync the same org.
 
 ### End-to-end & conformance testing
 
@@ -424,7 +459,7 @@ Generate mode opens each run under a **fresh** `__qp_eval__<uuid>` org namespace
 
 Note `tools/eval/dataset.py` (module) and `tools/eval/dataset/` (data dir) share a name. That resolves correctly today - a real module wins over a namespace package - but do **not** add an `__init__.py` under `dataset/`.
 
-**What the in-repo unittest suite (`tests/`) covers**: the formula engine's known SF quirks, pricing traces, `$`-globals hydration, feature-flag gating, OAuth login-env wiring, the encrypted OAuth state-cookie round-trip (`tests/test_oauth_state_cookie.py`), disagreement logging, the Redis degrade-to-memory fallback (`tests/test_cache_redis_fallback.py`), the fail-loud `evaluation_status` degraded contract (`tests/test_failloud_degraded.py`), the unsupported-`$`-global partial-coverage contract (`tests/test_unsupported_globals.py`: the pure coverage classifier + rule partition, the anti-false-positive and anti-false-negative pins, `globals_unavailable` vs `unsupported_global_ref`, the no-`$`-refs no-regression gate, the streaming twin, and cascade sibling hydration), the operational reseed sweep (`tests/test_reseed_purge.py`), and the strict real-`org_id` requirement (`tests/test_org_required.py`: `_ns`/`get_org_auth` raise on a falsy org, service-JWT/`_global` tooling gone), and the eval harness (`tests/test_eval_harness.py`: every golden case replays from its capsule, 35 hand-labeled fix sentences that C1 must agree with, the zero-network promise, and the non-zero exit on a regression) - all hermetic, no SF/network. **What it cannot**: actual Salesforce divergence (that's the `tools/` oracles' job) and the live extension↔backend↔SF round trip (manual, against a real org + the DepletedUranium extension).
+**What the in-repo unittest suite (`tests/`) covers**: the formula engine's known SF quirks, pricing traces, `$`-globals hydration, feature-flag gating, OAuth login-env wiring, the encrypted OAuth state-cookie round-trip (`tests/test_oauth_state_cookie.py`), disagreement logging, the Redis degrade-to-memory fallback (`tests/test_cache_redis_fallback.py`), the fail-loud `evaluation_status` degraded contract (`tests/test_failloud_degraded.py`), the unsupported-`$`-global partial-coverage contract (`tests/test_unsupported_globals.py`: the pure coverage classifier + rule partition, the anti-false-positive and anti-false-negative pins, `globals_unavailable` vs `unsupported_global_ref`, the no-`$`-refs no-regression gate, the streaming twin, and cascade sibling hydration), the operational reseed sweep (`tests/test_reseed_purge.py`), the `/api/resync` contract + its per-org cooldown (`tests/test_resync.py`), and the strict real-`org_id` requirement (`tests/test_org_required.py`: `_ns`/`get_org_auth` raise on a falsy org, service-JWT/`_global` tooling gone), and the eval harness (`tests/test_eval_harness.py`: every golden case replays from its capsule, 35 hand-labeled fix sentences that C1 must agree with, the zero-network promise, and the non-zero exit on a regression) - all hermetic, no SF/network. **What it cannot**: actual Salesforce divergence (that's the `tools/` oracles' job) and the live extension↔backend↔SF round trip (manual, against a real org + the DepletedUranium extension).
 
 ## Conventions
 

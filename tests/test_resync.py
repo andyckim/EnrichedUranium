@@ -1,0 +1,293 @@
+"""Contract tests for POST /api/resync - the user-initiated "resync now" escape
+hatch for the rule-freshness gap.
+
+An admin editing a ValidationRule in the Setup UI emits no push event, so the
+cache only refreshes on TTL expiry / the webhook / the (disabled) watcher poll.
+This endpoint lets a logged-in rep force the refresh, rate-limited to once per
+RULE_POLL_INTERVAL per org so the button can't be turned into a Tooling-API
+hammer.
+
+The contract the DepletedUranium extension implements against:
+    200 {"status": "synced", "synced_objects": [...], "next_available_in": N}
+    429 {"status": "rate_limited", "next_available_in": N}
+    200 {"status": "sync_failed", "next_available_in": 0}
+
+Hermetic: the Salesforce syncs are patched out, the cooldown store is the
+in-process fallback (CACHE_BACKEND defaults to memory), and every test uses a
+unique org id so the process-global cooldown/cache namespaces can't leak between
+tests.
+"""
+
+import time
+import unittest
+from unittest.mock import patch
+
+from quopilot import config
+from quopilot.salesforce.session_token import mint_session_token
+from quopilot.server import create_app
+
+_WINDOW = int(config.RULE_POLL_INTERVAL)
+_LABEL_MAP = {"Discount": "SBQQ__Discount__c"}
+
+
+def _headers(org_id, sf_user_id="005TEST"):
+    return {"Authorization": "Bearer " + mint_session_token(sf_user_id, org_id)}
+
+
+class ResyncTestBase(unittest.TestCase):
+    def setUp(self):
+        self.client = create_app().test_client()
+        self.sync_rules = patch("quopilot.server.sync.sync_validation_rules", return_value=1).start()
+        self.sync_meta = patch("quopilot.server.sync.sync_field_metadata", return_value=1).start()
+        self.addCleanup(patch.stopall)
+
+    def _org(self, suffix=""):
+        """A per-test org id: the cooldown marker and the cache namespace are
+        both process-global, so sharing one across tests would make ordering
+        significant."""
+        return "00Dresync_" + self._testMethodName + suffix
+
+    def _warm(self, org_id, object_type="SBQQ__Quote__c"):
+        """Give the org a cached object type so get_cached_object_types drives
+        the resync (rather than the SYNC_OBJECT_TYPES cold-org fallback)."""
+        from quopilot.storage import cache
+        cache.store_field_metadata(object_type, _LABEL_MAP, org_id=org_id)
+        return object_type
+
+    def _resync(self, org_id, **kwargs):
+        return self.client.post("/api/resync", headers=_headers(org_id), **kwargs)
+
+
+class ResyncHappyPathTests(ResyncTestBase):
+    def test_first_call_syncs_and_reports_the_window(self):
+        org = self._org()
+        obj = self._warm(org)
+
+        r = self._resync(org)
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json(), {
+            "status": "synced",
+            "synced_objects": [obj],
+            "next_available_in": _WINDOW,
+        })
+        self.sync_rules.assert_called_once_with(obj, org_id=org)
+        self.sync_meta.assert_called_once_with(obj, org_id=org)
+
+    def test_cold_org_falls_back_to_configured_object_types(self):
+        # Nothing cached for this org yet, so there is no per-org object list to
+        # refresh - resync the configured default set instead of no-oping.
+        org = self._org()
+
+        r = self._resync(org)
+
+        body = r.get_json()
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(body["status"], "synced")
+        self.assertEqual(body["synced_objects"], list(config.SYNC_OBJECT_TYPES))
+        self.assertTrue(body["synced_objects"])
+
+    def test_request_body_is_ignored(self):
+        # The endpoint takes no client input - a body (even a hostile one naming
+        # another org) must not change what gets synced.
+        org = self._org()
+        obj = self._warm(org)
+
+        r = self._resync(org, json={"organizationId": "00Devil", "objectType": "Account"})
+
+        self.assertEqual(r.get_json()["synced_objects"], [obj])
+        self.sync_rules.assert_called_once_with(obj, org_id=org)
+
+
+class ResyncRateLimitTests(ResyncTestBase):
+    def test_second_call_within_window_is_rate_limited_and_does_not_sync(self):
+        org = self._org()
+        self._warm(org)
+
+        self.assertEqual(self._resync(org).status_code, 200)
+        calls_after_first = self.sync_rules.call_count
+
+        r = self._resync(org)
+
+        self.assertEqual(r.status_code, 429)
+        body = r.get_json()
+        self.assertEqual(body["status"], "rate_limited")
+        self.assertGreater(body["next_available_in"], 0)
+        self.assertLessEqual(body["next_available_in"], _WINDOW)
+        # The whole point: the second call must not reach Salesforce.
+        self.assertEqual(self.sync_rules.call_count, calls_after_first)
+        self.assertEqual(self.sync_meta.call_count, calls_after_first)
+
+    def test_allowed_again_after_the_window_elapses(self):
+        org = self._org()
+        self._warm(org)
+
+        # Shrink the window to 1s and wait it out - this exercises the real
+        # marker expiry rather than mocking the clock.
+        with patch.object(config, "RULE_POLL_INTERVAL", "1"):
+            self.assertEqual(self._resync(org).status_code, 200)
+            self.assertEqual(self._resync(org).status_code, 429)
+            time.sleep(1.05)
+            second = self._resync(org)
+
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.get_json()["status"], "synced")
+        self.assertEqual(self.sync_rules.call_count, 2)
+
+    def test_rate_limit_is_per_org(self):
+        org_a, org_b = self._org("_a"), self._org("_b")
+        obj_a, obj_b = self._warm(org_a), self._warm(org_b, "SBQQ__QuoteLine__c")
+
+        self.assertEqual(self._resync(org_a).status_code, 200)
+        # Org A holding the cooldown must not spend org B's allowance.
+        r_b = self._resync(org_b)
+
+        self.assertEqual(r_b.status_code, 200)
+        self.assertEqual(r_b.get_json()["synced_objects"], [obj_b])
+        # ...and org A is still limited.
+        self.assertEqual(self._resync(org_a).status_code, 429)
+        self.sync_rules.assert_any_call(obj_a, org_id=org_a)
+        self.sync_rules.assert_any_call(obj_b, org_id=org_b)
+
+
+class ResyncSyncFailureTests(ResyncTestBase):
+    def test_sync_failure_reports_sync_failed_and_does_not_arm_the_cooldown(self):
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = RuntimeError("No stored credentials for org")
+
+        r = self._resync(org)
+
+        # Fail loud: never "synced" when it wasn't.
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json(), {"status": "sync_failed", "next_available_in": 0})
+
+        # A failed sync must not cost the rep a full cooldown window - retry now.
+        self.sync_rules.side_effect = None
+        retry = self._resync(org)
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(retry.get_json()["status"], "synced")
+
+    def test_field_metadata_failure_also_fails_loud(self):
+        # The second facet failing is the same contract as the first: a partial
+        # refresh is not a refresh.
+        org = self._org()
+        self._warm(org)
+        self.sync_meta.side_effect = RuntimeError("Describe failed (401)")
+
+        self.assertEqual(self._resync(org).get_json()["status"], "sync_failed")
+
+
+class ResyncAuthTests(ResyncTestBase):
+    def test_no_bearer_is_401_and_never_syncs(self):
+        r = self.client.post("/api/resync")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.get_json(), {"error": "unauthenticated"})
+        self.sync_rules.assert_not_called()
+
+    def test_null_org_token_is_401_no_org(self):
+        r = self.client.post("/api/resync", headers=_headers(None))
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.get_json(), {"error": "no_org"})
+        self.sync_rules.assert_not_called()
+
+    def test_options_preflight_is_204(self):
+        r = self.client.open("/api/resync", method="OPTIONS")
+        self.assertEqual(r.status_code, 204)
+        self.sync_rules.assert_not_called()
+
+    def test_no_admin_required(self):
+        # A plain rep - a user id with no Mongo record and no is_admin flag -
+        # succeeds. (An admin guard would have to reach Mongo, which is not
+        # available in this hermetic suite, so a 200 here also proves none runs.)
+        org = self._org()
+        obj = self._warm(org)
+
+        r = self.client.post("/api/resync", headers=_headers(org, sf_user_id="005NOTANADMIN"))
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["synced_objects"], [obj])
+
+
+class ResyncRateLimitStoreOutageTests(ResyncTestBase):
+    """The rate limiter is not the feature. A shared-store (Redis) failure must
+    degrade - never 500 the button that exists to unblock a rep."""
+
+    def test_acquire_failure_fails_open_and_still_syncs(self):
+        org = self._org()
+        obj = self._warm(org)
+
+        with patch("quopilot.server.sync.cache.acquire_cooldown",
+                   side_effect=RuntimeError("redis is gone")):
+            r = self._resync(org)
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "synced")
+        self.sync_rules.assert_called_once_with(obj, org_id=org)
+
+    def test_release_failure_on_a_failed_sync_still_returns_sync_failed(self):
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = RuntimeError("SF unreachable")
+
+        with patch("quopilot.server.sync.cache.release_cooldown",
+                   side_effect=RuntimeError("redis is gone")):
+            r = self._resync(org)
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json(), {"status": "sync_failed", "next_available_in": 0})
+
+    def test_redis_backend_outage_degrades_to_per_worker_limiting(self):
+        # Under the redis backend with Redis unreachable, acquire_cooldown must
+        # fall through to the in-process marker: the request still succeeds and
+        # the limit still holds (per worker) rather than disappearing.
+        from quopilot.storage import cache
+
+        org = self._org()
+        self._warm(org)
+
+        # The outage flips cache's process-global health flag; restore it so this
+        # test can't leave a 30s "Redis is down" window across the rest of the
+        # suite (tests/test_cache_redis_fallback.py asserts on that flag).
+        def _restore_redis_health():
+            cache._redis_healthy = True
+            cache._redis_down_since = 0.0
+        self.addCleanup(_restore_redis_health)
+
+        with patch.object(cache, "_BACKEND", "redis"), \
+             patch.object(cache, "_get_redis", side_effect=OSError("connection refused")):
+            first = self._resync(org)
+            second = self._resync(org)
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.get_json()["status"], "synced")
+        self.assertEqual(second.status_code, 429)
+
+
+class CooldownPrimitiveTests(unittest.TestCase):
+    """Direct cover for the storage primitive, independent of the endpoint."""
+
+    def test_acquire_then_release_re_allows_immediately(self):
+        from quopilot.storage import cache
+
+        org = "00Dcooldown_primitive"
+        acquired, remaining = cache.acquire_cooldown("resync", org, 300)
+        self.assertTrue(acquired)
+        self.assertEqual(remaining, 300)
+
+        blocked, retry_after = cache.acquire_cooldown("resync", org, 300)
+        self.assertFalse(blocked)
+        self.assertGreaterEqual(retry_after, 1)
+
+        cache.release_cooldown("resync", org)
+        self.assertTrue(cache.acquire_cooldown("resync", org, 300)[0])
+
+    def test_a_falsy_org_raises_like_every_other_cache_access(self):
+        from quopilot.storage import cache
+
+        with self.assertRaises(ValueError):
+            cache.acquire_cooldown("resync", None, 300)
+
+
+if __name__ == "__main__":
+    unittest.main()

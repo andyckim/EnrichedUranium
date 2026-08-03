@@ -23,6 +23,7 @@ at the cache boundary (_ns) rather than resolving to a shared drawer.
 
 import json
 import logging
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -241,6 +242,68 @@ def _l1_evict(*keys):
         for key in keys:
             _l1.pop(key, None)
             _l1_ts.pop(key, None)
+
+
+# ── Per-org cooldown markers ──
+# A TTL-bounded "this org already did X recently" flag, used to rate-limit
+# user-initiated actions (today: POST /api/resync). It lives here rather than in
+# its own module because this is where the shared store already is: the Redis
+# client, the org namespacing (_ns), and the degrade-to-memory machinery
+# (_try_redis) are all reused verbatim, so a Redis outage downgrades a
+# cross-worker limit to a per-worker one instead of failing the request.
+#
+# Redis is the shared path (SET NX EX = atomically claim, so two gunicorn
+# workers can't both pass the gate); the in-process dict is the fallback and the
+# only path under the memory/mongodb backends.
+
+_cooldowns: dict[str, float] = {}  # cooldown key -> monotonic deadline
+_cooldown_lock = threading.Lock()
+
+
+def _cooldown_key(name, org_id):
+    return _redis_key(org_id, "cooldown", name)
+
+
+def acquire_cooldown(name, org_id, ttl_seconds):
+    """Atomically claim the `name` cooldown slot for an org.
+
+    Returns (acquired, next_available_in). acquired=True means the caller now
+    holds the slot for ttl_seconds and may do the work; False means someone
+    already holds it and next_available_in is the whole seconds remaining
+    (always >= 1, so a caller never renders a "retry in 0s").
+
+    Never raises a Redis error - on a Redis failure the claim degrades to this
+    worker's in-process marker (see _try_redis).
+    """
+    key = _cooldown_key(name, org_id)
+    if _BACKEND == "redis":
+        ok, result = _try_redis(_redis_acquire_cooldown, key, ttl_seconds)
+        if ok:
+            return result
+        # Redis down: fall through to the per-worker in-memory marker.
+    now = time.monotonic()
+    with _cooldown_lock:
+        deadline = _cooldowns.get(key, 0.0)
+        if deadline > now:
+            return (False, max(1, math.ceil(deadline - now)))
+        _cooldowns[key] = now + ttl_seconds
+        return (True, ttl_seconds)
+
+
+def release_cooldown(name, org_id):
+    """Drop a cooldown slot claimed by acquire_cooldown, re-allowing the action
+    immediately. Used when the work the slot was claimed for FAILED, so a failure
+    doesn't cost the caller a full window.
+
+    Clears BOTH stores unconditionally: if Redis was down at acquire time the
+    marker lives in memory, and Redis may have recovered by now - popping only
+    the store the current backend prefers would leave the other one armed.
+    """
+    key = _cooldown_key(name, org_id)
+    if _BACKEND == "redis":
+        _try_redis(_redis_release_cooldown, key)
+    with _cooldown_lock:
+        _cooldowns.pop(key, None)
 
 
 # ── Product rules ──
@@ -866,6 +929,21 @@ def _redis_load_llm_explanation(cache_key, org_id):
     r = _get_redis()
     data = r.get(_redis_key(org_id, "llm_explanation", cache_key))
     return json.loads(data) if data else None
+
+
+def _redis_acquire_cooldown(key, ttl_seconds):
+    r = _get_redis()
+    if r.set(key, str(int(time.time())), nx=True, ex=ttl_seconds):
+        return (True, ttl_seconds)
+    # Someone else holds it. TTL is -2 (key vanished between the SET and here)
+    # or -1 (no expiry, impossible for a key we only ever set with ex=) - treat
+    # either as "retry in a second" rather than reporting a negative countdown.
+    ttl = r.ttl(key)
+    return (False, ttl if ttl and ttl > 0 else 1)
+
+
+def _redis_release_cooldown(key):
+    _get_redis().delete(key)
 
 
 def _redis_store_llm_explanation(cache_key, explanation, org_id):
