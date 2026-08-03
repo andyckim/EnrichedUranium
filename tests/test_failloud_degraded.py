@@ -440,7 +440,7 @@ class ColdCacheOrderingHydratesTests(unittest.TestCase):
         })
         seen = {}
 
-        def _spy_attach(record, org_id, object_type):
+        def _spy_attach(record, org_id, object_type, sf_user_id=None):
             seen["index"] = cache.load_global_ref_index(object_type, org_id=org_id)
             # attach_globals returns a hydration status the pipeline reads (a
             # bare mock would look like a failed family and degrade the result).

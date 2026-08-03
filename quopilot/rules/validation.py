@@ -416,7 +416,7 @@ def payload_to_record(payload):
     return record
 
 
-def _prepare_evaluation_context(payload, org_id):
+def _prepare_evaluation_context(payload, org_id, salesforce_user_id=None):
     """Build the EvalContext shared by both endpoints: load the field-label map,
     convert the payload into a record dict, mirror label-keyed entries onto their
     API-name keys, stash the cached field_types map onto the record so the
@@ -445,11 +445,15 @@ def _prepare_evaluation_context(payload, org_id):
         record['_field_types'] = field_types
 
     _attach_persisted_state(record, object_type, record_id, org_id)
-    # Hydrate $-references ($Setup / $User in V1) so 3VL operators in formula.py
-    # can resolve bypass-wrapped rules instead of seeing a missing _globals dict
-    # and propagating None through everything. No-op when load_global_ref_index
-    # returns empty (the fast path for orgs without $-refs).
-    globals_status = attach_globals(record, org_id, object_type)
+    # Hydrate $-references ($Setup / $User / $Profile) so 3VL operators in
+    # formula.py can resolve bypass-wrapped rules instead of seeing a missing
+    # _globals dict and propagating None through everything. No-op when
+    # load_global_ref_index returns empty (the fast path for orgs without $-refs).
+    # salesforce_user_id is the VERIFIED requesting rep (g.sf_user_id): $User and
+    # $Profile must resolve THEM, not the org's credential holder, or a
+    # `$Profile.Name != "System Administrator"` gate answers for the wrong person.
+    globals_status = attach_globals(record, org_id, object_type,
+                                    sf_user_id=salesforce_user_id)
 
     return EvalContext(
         object_type=object_type,
@@ -983,7 +987,7 @@ def _load_eval_context(payload, object_type, org_id, salesforce_user_id,
     health, the SF-reported set for explain).
     """
     rules, rules_sync = _get_cached_rules(object_type, org_id=org_id)
-    ctx = _prepare_evaluation_context(payload, org_id)
+    ctx = _prepare_evaluation_context(payload, org_id, salesforce_user_id)
 
     degraded = _degraded_reason(rules, ctx.label_map, rules_sync, ctx.meta_sync)
     if degraded:
@@ -1059,7 +1063,9 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     # Cascade detection runs every request — sibling state changes asynchronously,
     # so cascade errors must never enter the (record-fingerprint-keyed) eval cache.
     # Appended after the cache write so the cache only holds direct errors.
-    cascade_errors = evaluate_cascades(ctx.record, ctx.object_type, org_id, label_map=ctx.api_to_label)
+    cascade_errors = evaluate_cascades(ctx.record, ctx.object_type, org_id,
+                                       label_map=ctx.api_to_label,
+                                       sf_user_id=salesforce_user_id)
     if cascade_errors:
         errors = list(errors) + cascade_errors
 
@@ -1070,7 +1076,16 @@ def process_payload(payload, org_id=None, salesforce_user_id=None):
     # SF flagged something but our evaluator + cascade detection produced
     # nothing — investigate why we disagree before falling through to the
     # unmatched-message fallback.
-    if error_messages and not errors and rules:
+    #
+    # Not when the miss is a rule we DELIBERATELY declined to evaluate: the
+    # response already names it via evaluation_status: degraded + unchecked_rules,
+    # so it is neither silent nor an engine bug, and tools/triage drains this
+    # collection AS engine bugs. `globals_unavailable` is deliberately NOT
+    # suppressed — a hydration failure is a real evaluator-side miss worth
+    # triaging — and it dominates in _partial_degraded_reason, so a request that
+    # hits both still logs.
+    if (error_messages and not errors and rules
+            and _partial_degraded_reason(ctx) != DEGRADED_UNSUPPORTED_GLOBAL):
         _log_evaluator_disagreement_diagnostic(
             ctx.record, rules, error_messages, ctx.is_new,
             org_id=org_id,
@@ -1200,7 +1215,9 @@ def _evaluate_health(ctx, rules, org_id, salesforce_user_id):
     # so cascade errors must never enter the (record-fingerprint-keyed) eval cache.
     # Appended after _mark_unfixable_errors so cascade errors keep their own
     # `cause` tag instead of being tagged with the user-record's hydration metadata.
-    cascade_errors = evaluate_cascades(ctx.record, ctx.object_type, org_id, label_map=ctx.api_to_label)
+    cascade_errors = evaluate_cascades(ctx.record, ctx.object_type, org_id,
+                                       label_map=ctx.api_to_label,
+                                       sf_user_id=salesforce_user_id)
     if cascade_errors:
         failing = list(failing) + cascade_errors
 

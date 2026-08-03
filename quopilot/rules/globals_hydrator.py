@@ -1,14 +1,30 @@
 """Request-time hydration of record['_globals'] for $-references.
 
 Supported families (see SUPPORTED_GLOBALS, the single source of truth):
-    $User.<any field>                 — the four /services/oauth2/userinfo claims
-                                        directly, anything else via one SOQL
-                                        against User
+    $User.<any field>                 — one SOQL against User for the REQUESTING
+                                        rep (Id / ProfileId / UserType and any
+                                        other referenced field, folded into the
+                                        same SELECT)
     $Setup.X__c.Field                 — three-tier SOQL on the hierarchical
                                         custom setting (user → profile → org-default,
                                         first non-null per field wins)
     $Profile.{Id, Name}               — Id is the ProfileId $User already resolves;
                                         Name costs one SOQL against Profile
+
+IDENTITY: $User / $Profile resolve the REQUESTING REP, not the org's credential
+holder. `org_credentials` stores ONE refresh token per organization_id (last
+OAuth wins), so /services/oauth2/userinfo describes whoever most recently logged
+in — using its user_id / profile_id claims as "the running user" would hand every
+rep in the org another user's identity. `$Profile.Name != "System Administrator"`
+would then resolve False for everyone whenever the credential holder happens to
+be an admin, and the rule would fire for NO ONE: a silent false negative, the
+exact direction this module exists to kill. Callers therefore pass the verified
+`sf_user_id` (server/deps.py `g.sf_user_id`, minted from a Salesforce-verified
+login) down from validation._prepare_evaluation_context and cascades.
+UserInfo is still used, but only for `organization_id` — org-scoped and
+identity-independent — cached per ORG and shared by every rep. Omitting
+`sf_user_id` falls back to the credential holder with a WARN; that is expected
+only off the request path (tools/replay/verify_bypass.py), never on a request.
 
 Wired into the request pipeline by validation._prepare_evaluation_context,
 parallel to _attach_persisted_state. Reads the per-object index built at sync
@@ -37,17 +53,34 @@ never fires. That is a green quote produced by a transient SOQL failure, which
 is exactly what the fail-loud contract exists to prevent.
 
 Caches (in-process, per worker):
-    user_globals: keyed by org_id, TTL ~1h55m (token lifetime). One UserInfo
-        call per user per refresh-token cycle, plus at most one SOQL for
-        whatever fields UserInfo doesn't carry (merged into the same entry).
+    user_globals: keyed by (org_id, sf_user_id), TTL ~1h55m (token lifetime).
+        One SOQL per REP per refresh-token cycle covering Id/ProfileId/UserType
+        plus whatever extra $User fields the org's rules reference; a field
+        first referenced later is merged into the same entry by
+        _extend_user_fields. The key MUST carry sf_user_id — sharing one entry
+        across reps is the identity bug described above.
+    org_default: keyed by org_id, TTL ~1h55m. The org's 18-char Id (the
+        org-default SetupOwnerId tier), from UserInfo. Org-scoped, so one call
+        per org per token cycle amortized across every rep.
     profile: keyed by (org_id, profile_id), TTL ~1h55m. One SOQL per profile
-        per token cycle for $Profile.Name.
+        per token cycle for $Profile.Name. Keyed by profile rather than by rep
+        on purpose: two reps on the same profile SHOULD share it.
     setup_values: keyed by (org_id, setting_type), TTL 300s. Stores the raw
         3-row query result keyed by SetupOwnerId so the per-field tier
-        resolution stays in Python.
+        resolution stays in Python, alongside the SET OF FIELDS that fetch
+        asked for — a later request for a different field of the same setting
+        must MISS rather than read a row that never carried it.
     setup_field_types: keyed by (org_id, setting_type), TTL 300s. Stores the
         Describe field-type map for the custom-setting object so unset-field
         boolean-vs-null defaulting adds no per-request Describe round-trip.
+    negative: keyed per failed fetch, TTL 60s. A permanently-broken $-ref (a
+        field the connected app lacks FLS on, a field that doesn't exist on
+        User in that org, a relationship-style path) would otherwise reissue
+        its SOQL on EVERY request — and cascades.py hydrates too, so /api/explain
+        would pay it twice. The negative entry suppresses the round-trip only;
+        the caller still gets ok=False and still degrades with
+        `globals_unavailable`, and the 60s window keeps transient failures
+        self-healing.
 
 $Permission and $CustomMetadata (and the whole open set — $Organization,
 $Label, $System, $Api, $Site, $RecordType, ...) are NOT implemented. They are
@@ -74,15 +107,43 @@ log = logging.getLogger("quopilot.rules.globals_hydrator")
 # the refresh window.
 _USER_TTL = 6900   # 1h55m
 _SETUP_TTL = 300   # 5 min
+_NEGATIVE_TTL = 60   # backoff window for a fetch that just failed
 
-# {org_id -> {"data": {Id, ProfileId, UserType, OrganizationId, ...}, "ts": float}}
+# {(org_id, sf_user_id) -> {"data": {Id, ProfileId, UserType, ...}, "ts": float}}
 _user_globals_cache: dict = {}
+# {org_id -> {"id": org's 18-char Id, "ts": float}}
+_org_default_cache: dict = {}
 # {(org_id, profile_id) -> {"data": {Id, Name}, "ts": float}}
 _profile_cache: dict = {}
-# {(org_id, setting_type) -> {"rows": {SetupOwnerId -> {field -> value}}, "ts": float}}
+# {(org_id, setting_type) -> {"rows": {SetupOwnerId -> {field -> value}},
+#                             "fields": {field, ...}, "ts": float}}
 _setup_values_cache: dict = {}
 # {(org_id, setting_type) -> {"types": {field -> Describe type}, "ts": float}}
 _setup_field_types_cache: dict = {}
+# {opaque fetch key -> ts of the failure}. See _recently_failed.
+_negative_cache: dict = {}
+
+
+def _recently_failed(key) -> bool:
+    """True when this exact fetch failed inside the last _NEGATIVE_TTL seconds.
+
+    Bounds a PERMANENT failure (missing field, no FLS, malformed $-path) to one
+    round-trip per minute instead of one per request, without turning a
+    TRANSIENT failure into a lasting outage. It never suppresses the fail-loud
+    signal: every caller that consults it still returns ok=False, so the
+    response still degrades with `globals_unavailable`.
+    """
+    ts = _negative_cache.get(key)
+    if ts is None:
+        return False
+    if time.time() - ts < _NEGATIVE_TTL:
+        return True
+    _negative_cache.pop(key, None)
+    return False
+
+
+def _record_failure(key) -> None:
+    _negative_cache[key] = time.time()
 
 # UserInfo JSON keys -> SF $User field names. V1 covers the three most-common
 # Setup-hierarchy resolution inputs. Anything else stays None.
@@ -156,10 +217,16 @@ def _group_by_family(dotted_paths):
     return dict(out)
 
 
-def attach_globals(record, org_id, object_type) -> dict:
+def attach_globals(record, org_id, object_type, sf_user_id=None) -> dict:
     """Populate record['_globals'] with values for every $-reference any rule
     on object_type makes. Mutates record in place. No-op when the index is
     empty. Never raises.
+
+    `sf_user_id` is the VERIFIED Salesforce user id of the rep making the
+    request (`g.sf_user_id`, minted at the OAuth callback). $User and $Profile
+    resolve against it — see the module docstring's IDENTITY note for why the
+    org's credential holder is the wrong answer. Omitting it is supported only
+    off the request path and logs a WARN.
 
     Returns a status dict the caller uses to fail loud:
         {'unsupported': [dotted paths this module cannot resolve],
@@ -173,7 +240,7 @@ def attach_globals(record, org_id, object_type) -> dict:
     """
     status: dict = {"unsupported": [], "failed_families": []}
     try:
-        _attach_globals(record, org_id, object_type, status)
+        _attach_globals(record, org_id, object_type, sf_user_id, status)
     except Exception:
         # The hydrator's contract is that it never raises into the request
         # pipeline (and cascades.py relies on it too). An unexpected failure is
@@ -185,7 +252,7 @@ def attach_globals(record, org_id, object_type) -> dict:
     return status
 
 
-def _attach_globals(record, org_id, object_type, status):
+def _attach_globals(record, org_id, object_type, sf_user_id, status):
     """The body of attach_globals; see its docstring. Split out so the
     never-raises guarantee is one wrapper rather than a try in every branch."""
     paths = cache.load_global_ref_index(object_type, org_id=org_id)
@@ -219,7 +286,14 @@ def _attach_globals(record, org_id, object_type, status):
     needs_user = bool({"User", "Setup", "Profile"} & set(by_family))
     if needs_user:
         requested = sorted({p.split(".", 1)[1] for p in by_family.get("User", ())})
-        user_data, user_ok = _hydrate_user(org_id, requested)
+        # The org-default SetupOwnerId tier is the only consumer of the org's own
+        # Id, so an org referencing $User/$Profile but no $Setup skips that fetch
+        # entirely — same "don't pay for a value nobody reads" rule that keeps a
+        # pointless failure from being mislabeled globals_unavailable.
+        user_data, user_ok = _hydrate_user(
+            org_id, sf_user_id, requested,
+            need_org_default="Setup" in by_family,
+        )
         if not user_ok:
             status["failed_families"].append("User")
 
@@ -249,8 +323,14 @@ def _attach_globals(record, org_id, object_type, status):
 
 # ── $User ──
 
-def _hydrate_user(org_id, requested_fields=()) -> tuple:
-    """Fetch (or return cached) $User values for the running user.
+# The identity fields every dependent path needs: Id and ProfileId feed the
+# $Setup user/profile tiers, ProfileId also feeds $Profile. Fetched together
+# with whatever extra $User fields the org references so the rep costs ONE SOQL.
+_BASE_USER_FIELDS = ("Id", "ProfileId", "UserType")
+
+
+def _hydrate_user(org_id, sf_user_id, requested_fields=(), need_org_default=False) -> tuple:
+    """Fetch (or return cached) $User values for the REQUESTING REP.
 
     Returns (data, ok). `data` is keyed by SF $User field names; `ok` is False
     when a fetch actually failed, so the caller can degrade with
@@ -258,40 +338,83 @@ def _hydrate_user(org_id, requested_fields=()) -> tuple:
     apart from real ones. On failure `data` is whatever we did manage to
     resolve (possibly {}) — partial hydration is the design intent.
 
-    `requested_fields` are the $User fields the org's rules actually reference.
-    The four UserInfo claims come back directly; anything else costs one SOQL,
-    merged into the same cache entry (see _extend_user_fields).
+    One SOQL against User per rep per token cycle: `_BASE_USER_FIELDS` and every
+    field in `requested_fields` go into the same SELECT. `OrganizationId` is not
+    a User field — it is org-scoped and comes from the per-org UserInfo cache,
+    and only when `need_org_default` says the $Setup org-default tier needs it.
+
+    `sf_user_id` missing means we are off the request path (tools/replay); we
+    fall back to the org's credential holder, loudly.
     """
-    cached = _user_globals_cache.get(org_id)
+    if not sf_user_id:
+        log.warning(
+            "No verified Salesforce user id for org=%s — falling back to the org's "
+            "CREDENTIAL HOLDER for $User/$Profile. Expected only off the request "
+            "path (tools/replay); on a request this resolves another rep's identity.",
+            org_id,
+        )
+        return _hydrate_credential_holder(org_id, requested_fields)
+
+    key = (org_id, sf_user_id)
+    cached = _user_globals_cache.get(key)
+    if cached and time.time() - cached["ts"] < _USER_TTL:
+        data, ok = cached["data"], True
+    else:
+        wanted = set(_BASE_USER_FIELDS) | {
+            f for f in requested_fields if f != "OrganizationId"
+        }
+        fetched, ok = _fetch_user_fields(org_id, sf_user_id, sorted(wanted))
+        # The token's `sub` is Salesforce-verified, so Id is known even when the
+        # query fails — that keeps the $Setup user tier resolvable.
+        data = dict.fromkeys(_BASE_USER_FIELDS)
+        data.update(fetched)
+        data["Id"] = data.get("Id") or sf_user_id
+        if ok:
+            # Never cache a failed fetch for the full token cycle — that would
+            # pin ProfileId=None for ~2h. The 60s negative cache bounds retries.
+            _user_globals_cache[key] = {"data": data, "ts": time.time()}
+
+    if ok:
+        # Only worth asking on a cache hit (a later object type referencing a
+        # field the first fetch didn't need). A base fetch that just failed has
+        # already been reported and negative-cached; re-asking for a subset of
+        # the same SELECT only doubles the latency.
+        data, ok = _extend_user_fields(org_id, data, requested_fields)
+
+    if need_org_default or "OrganizationId" in requested_fields:
+        org_default, org_ok = _hydrate_org_default_id(org_id)
+        data["OrganizationId"] = org_default
+        ok = ok and org_ok
+
+    return data, ok
+
+
+def _hydrate_credential_holder(org_id, requested_fields) -> tuple:
+    """Legacy identity path: resolve $User from /services/oauth2/userinfo, i.e.
+    whoever most recently OAuth'd for this org. Correct ONLY when there is no
+    requesting rep (the offline tools/replay harness). Kept working, not silent —
+    _hydrate_user logs the fallback before calling here. OrganizationId comes
+    free with the UserInfo claims on this path, so there is no separate fetch."""
+    key = (org_id, None)
+    cached = _user_globals_cache.get(key)
     if cached and time.time() - cached["ts"] < _USER_TTL:
         return _extend_user_fields(org_id, cached["data"], requested_fields)
 
-    try:
-        access_token, instance_url = get_org_auth(org_id)
-        url = f"{instance_url}/services/oauth2/userinfo"
-        resp = requests.get(
-            url,
-            headers={"Authorization": f"Bearer {access_token}"},
-            timeout=30,
-        )
-    except Exception as e:
-        log.warning("UserInfo fetch failed for org=%s: %s", org_id or "global", e)
+    info, ok = _fetch_userinfo(org_id)
+    if not ok:
         return {}, False
 
-    if resp.status_code != 200:
-        log.warning(
-            "UserInfo HTTP %d for org=%s: %s",
-            resp.status_code, org_id or "global", resp.text[:200],
-        )
-        return {}, False
-
-    info = resp.json() or {}
     data = {
         sf_name: info.get(json_key)
         for json_key, sf_name in _USERINFO_TO_SF.items()
     }
+    if not data.get("Id"):
+        # HTTP 200 with no user_id (or a null body). Every $User field is None,
+        # which is indistinguishable from a real null to the evaluator — report
+        # it rather than serve silent nulls under evaluation_status: "ok".
+        log.warning("UserInfo returned no user_id for org=%s — $User resolves to null", org_id)
+        return data, False
 
-    ok = True
     # UserInfo never returns profile_id (see _USERINFO_TO_SF docstring). Without
     # ProfileId we can't query the profile tier of $Setup hierarchical custom
     # settings (nor resolve $Profile at all), so a bypass-wrapped rule whose only
@@ -299,54 +422,121 @@ def _hydrate_user(org_id, requested_fields=()) -> tuple:
     # silently doesn't fire — exactly the SF/quopilot disagreement
     # verify_bypass.py surfaced. The fallback is one extra SOQL per token-cycle
     # (~2h), then cached.
-    if data.get("Id") and not data.get("ProfileId"):
-        extra, ok = _fetch_user_fields(access_token, instance_url, data["Id"], ["ProfileId"])
+    if not data.get("ProfileId"):
+        extra, ok = _fetch_user_fields(org_id, data["Id"], ["ProfileId"])
         data.update(extra)
 
-    _user_globals_cache[org_id] = {"data": data, "ts": time.time()}
+    _user_globals_cache[key] = {"data": data, "ts": time.time()}
     data, extend_ok = _extend_user_fields(org_id, data, requested_fields)
     return data, (ok and extend_ok)
 
 
+def _hydrate_org_default_id(org_id) -> tuple:
+    """The org's own 18-char Id — the org-default SetupOwnerId tier.
+
+    Org-scoped and identity-independent, so it is cached per ORG and shared by
+    every rep: one UserInfo call per org per token cycle, not per rep. This is
+    the ONLY thing UserInfo is still trusted for; its user_id / profile_id /
+    user_type claims describe the credential holder and must never be read as
+    the requesting rep's values. Returns (org_default_id, ok)."""
+    cached = _org_default_cache.get(org_id)
+    if cached and time.time() - cached["ts"] < _USER_TTL:
+        return cached["id"], True
+
+    info, ok = _fetch_userinfo(org_id)
+    if not ok:
+        return None, False
+
+    org_default = info.get("organization_id")
+    if not org_default:
+        log.warning("UserInfo returned no organization_id for org=%s — the $Setup "
+                    "org-default tier cannot be resolved", org_id)
+        _record_failure(("userinfo", org_id))
+        return None, False
+
+    _org_default_cache[org_id] = {"id": org_default, "ts": time.time()}
+    return org_default, True
+
+
+def _fetch_userinfo(org_id) -> tuple:
+    """GET /services/oauth2/userinfo for the org's stored credentials.
+    Returns (claims, ok)."""
+    if _recently_failed(("userinfo", org_id)):
+        log.warning("Skipping UserInfo for org=%s — it failed within the last %ds",
+                    org_id, _NEGATIVE_TTL)
+        return {}, False
+
+    try:
+        access_token, instance_url = get_org_auth(org_id)
+        resp = requests.get(
+            f"{instance_url}/services/oauth2/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=30,
+        )
+    except Exception as e:
+        log.warning("UserInfo fetch failed for org=%s: %s", org_id, e)
+        _record_failure(("userinfo", org_id))
+        return {}, False
+
+    if resp.status_code != 200:
+        log.warning("UserInfo HTTP %d for org=%s: %s",
+                    resp.status_code, org_id, resp.text[:200])
+        _record_failure(("userinfo", org_id))
+        return {}, False
+
+    return resp.json() or {}, True
+
+
 def _extend_user_fields(org_id, data, requested_fields) -> tuple:
-    """Fill any requested $User field the UserInfo projection didn't supply
-    ($User.Email, $User.ManagerId, a custom field, ...) with one SOQL against
-    User, merged in place into the cached dict so it costs at most one extra
-    round-trip per token cycle. Returns (data, ok)."""
+    """Fill any requested $User field the first fetch didn't supply — an org whose
+    SBQQ__QuoteLine__c rules reference $User.ManagerId after its Quote rules only
+    needed $User.Email — with one SOQL against User, merged in place into the
+    cached dict so it costs at most one extra round-trip per token cycle.
+    Returns (data, ok)."""
     missing = sorted({f for f in requested_fields if f not in data})
     if not missing:
         return data, True
 
     if not data.get("Id"):
         log.warning("Cannot resolve $User fields %s without a user Id (org=%s)",
-                    missing, org_id or "global")
+                    missing, org_id)
         return data, False
 
-    try:
-        access_token, instance_url = get_org_auth(org_id)
-    except Exception as e:
-        log.warning("Auth failed resolving $User fields %s (org=%s): %s",
-                    missing, org_id or "global", e)
-        return data, False
-
-    extra, ok = _fetch_user_fields(access_token, instance_url, data["Id"], missing)
+    extra, ok = _fetch_user_fields(org_id, data["Id"], missing)
     data.update(extra)
     return data, ok
 
 
-def _fetch_user_fields(access_token, instance_url, user_id, fields) -> tuple:
-    """One SOQL against User for the given field API names.
+def _fetch_user_fields(org_id, user_id, fields) -> tuple:
+    """One SOQL against User for the given field API names, scoped to `user_id`.
 
     Returns ({field: value}, ok). `ok` is False only when the CALL failed —
     a field that came back null is a real null and returns ok=True, because 3VL
     is supposed to propagate that. Conflating the two is what made a transient
     SOQL failure look like an intentional bypass.
 
-    Generalized from the ProfileId-only fallback: UserInfo carries just the four
-    _USERINFO_TO_SF claims, so every other $User field lands here.
+    Negative-cached per (org, user, field set): a field that doesn't exist on
+    User in this org, or one the connected app has no FLS for, fails the same
+    way forever, and re-issuing a timeout=15 SOQL on every request (twice, once
+    for the cascade sibling) is tens of seconds of hot-path latency for an answer
+    we already have.
     """
     wanted = sorted(set(fields))
     field_list = ", ".join(wanted)
+    fail_key = ("user-fields", org_id, user_id, tuple(wanted))
+    if _recently_failed(fail_key):
+        log.warning("Skipping $User SOQL (user=%s, fields=%s) — it failed within "
+                    "the last %ds", user_id, field_list, _NEGATIVE_TTL)
+        return {}, False
+
+    try:
+        access_token, instance_url = get_org_auth(org_id)
+    except Exception as e:
+        log.warning("Auth failed resolving $User fields %s (org=%s): %s",
+                    field_list, org_id, e)
+        _record_failure(fail_key)
+        return {}, False
+
     try:
         url = f"{instance_url}/services/data/{API_VERSION}/query/"
         resp = requests.get(
@@ -358,6 +548,7 @@ def _fetch_user_fields(access_token, instance_url, user_id, fields) -> tuple:
         )
     except Exception as e:
         log.warning("$User SOQL failed (user=%s, fields=%s): %s", user_id, field_list, e)
+        _record_failure(fail_key)
         return {}, False
 
     if resp.status_code != 200:
@@ -365,11 +556,13 @@ def _fetch_user_fields(access_token, instance_url, user_id, fields) -> tuple:
             "$User SOQL HTTP %d (user=%s, fields=%s): %s",
             resp.status_code, user_id, field_list, resp.text[:200],
         )
+        _record_failure(fail_key)
         return {}, False
 
     records = (resp.json() or {}).get("records", [])
     if not records:
         log.warning("$User SOQL returned no row (user=%s, fields=%s)", user_id, field_list)
+        _record_failure(fail_key)
         return {}, False
     return {f: records[0].get(f) for f in wanted}, True
 
@@ -395,6 +588,11 @@ def _hydrate_profile(org_id, profile_id) -> tuple:
     if cached and time.time() - cached["ts"] < _USER_TTL:
         return cached["data"], True
 
+    if _recently_failed(key):
+        log.warning("Skipping $Profile query (org=%s, profile=%s) — it failed "
+                    "within the last %ds", org_id, profile_id, _NEGATIVE_TTL)
+        return {}, False
+
     try:
         access_token, instance_url = get_org_auth(org_id)
         url = f"{instance_url}/services/data/{API_VERSION}/query/"
@@ -408,17 +606,20 @@ def _hydrate_profile(org_id, profile_id) -> tuple:
     except Exception as e:
         log.warning("$Profile fetch failed (org=%s, profile=%s): %s",
                     org_id or "global", profile_id, e)
+        _record_failure(key)
         return {}, False
 
     if resp.status_code != 200:
         log.warning("$Profile HTTP %d (org=%s, profile=%s): %s",
                     resp.status_code, org_id or "global", profile_id, resp.text[:200])
+        _record_failure(key)
         return {}, False
 
     records = (resp.json() or {}).get("records", [])
     if not records:
         log.warning("$Profile query returned no row (org=%s, profile=%s)",
                     org_id or "global", profile_id)
+        _record_failure(key)
         return {}, False
 
     data = {"Id": profile_id, "Name": records[0].get("Name")}
@@ -498,15 +699,34 @@ def _load_setup_rows(org_id, setting_type, fields,
     """Return {SetupOwnerId -> {field -> value}} for the three tiers, with
     a per-(org_id, setting_type) cache. Returns None on fetch failure so the
     caller can omit the type. Returns {} when SF returns zero rows — a real
-    "no records exist" answer, not an error."""
+    "no records exist" answer, not an error.
+
+    The entry records WHICH fields its rows were projected from, and a request
+    for a field outside that set is a MISS. The cache key can't be per-field
+    (that would fragment one query per field), but serving rows that never
+    carried the requested column reads as "no row at any tier": a silent None,
+    or a wrong False for a boolean whose row actually exists — under
+    evaluation_status "ok", because the fetch itself succeeded. Reachable
+    because hydration is driven by the per-OBJECT-TYPE global_ref_index, so
+    SBQQ__Quote__c and SBQQ__QuoteLine__c can reference different fields of the
+    same Bypass__c setting inside one TTL window. The re-fetch asks for the
+    UNION, so the field set only ever grows and the entry converges."""
     key = (org_id, setting_type)
+    wanted = set(fields)
     cached = _setup_values_cache.get(key)
     if cached and time.time() - cached["ts"] < _SETUP_TTL:
-        return cached["rows"]
+        if wanted <= cached["fields"]:
+            return cached["rows"]
+        wanted |= cached["fields"]
+
+    if _recently_failed(("setup-rows", org_id, setting_type)):
+        log.warning("Skipping $Setup query (org=%s, type=%s) — it failed within "
+                    "the last %ds", org_id, setting_type, _NEGATIVE_TTL)
+        return None
 
     owner_ids = [oid for oid in (user_id, profile_id, org_default_id) if oid]
     in_list = ", ".join(f"'{oid}'" for oid in owner_ids)
-    field_list = ", ".join(["SetupOwnerId"] + sorted(fields))
+    field_list = ", ".join(["SetupOwnerId"] + sorted(wanted))
     soql = (
         f"SELECT {field_list} FROM {setting_type} "
         f"WHERE SetupOwnerId IN ({in_list})"
@@ -527,6 +747,7 @@ def _load_setup_rows(org_id, setting_type, fields,
             "$Setup fetch failed (org=%s, type=%s): %s",
             org_id or "global", setting_type, e,
         )
+        _record_failure(("setup-rows", org_id, setting_type))
         return None
 
     if resp.status_code != 200:
@@ -534,6 +755,7 @@ def _load_setup_rows(org_id, setting_type, fields,
             "$Setup HTTP %d (org=%s, type=%s): %s",
             resp.status_code, org_id or "global", setting_type, resp.text[:200],
         )
+        _record_failure(("setup-rows", org_id, setting_type))
         return None
 
     rows = {}
@@ -541,9 +763,9 @@ def _load_setup_rows(org_id, setting_type, fields,
         owner = record.get("SetupOwnerId")
         if not owner:
             continue
-        rows[owner] = {f: record.get(f) for f in fields}
+        rows[owner] = {f: record.get(f) for f in wanted}
 
-    _setup_values_cache[key] = {"rows": rows, "ts": time.time()}
+    _setup_values_cache[key] = {"rows": rows, "fields": wanted, "ts": time.time()}
     return rows
 
 
@@ -557,6 +779,9 @@ def _load_setting_field_types(org_id, setting_type):
     cached = _setup_field_types_cache.get(key)
     if cached and time.time() - cached["ts"] < _SETUP_TTL:
         return cached["types"]
+
+    if _recently_failed(("setup-describe", org_id, setting_type)):
+        return {}
 
     try:
         access_token, instance_url = get_org_auth(org_id)
@@ -575,6 +800,7 @@ def _load_setting_field_types(org_id, setting_type):
             "$Setup Describe failed (org=%s, type=%s): %s — unset fields stay None",
             org_id or "global", setting_type, e,
         )
+        _record_failure(("setup-describe", org_id, setting_type))
         return {}
 
     if resp.status_code != 200:
@@ -582,6 +808,7 @@ def _load_setting_field_types(org_id, setting_type):
             "$Setup Describe HTTP %d (org=%s, type=%s): %s — unset fields stay None",
             resp.status_code, org_id or "global", setting_type, resp.text[:200],
         )
+        _record_failure(("setup-describe", org_id, setting_type))
         return {}
 
     types = {}

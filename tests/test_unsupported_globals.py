@@ -268,6 +268,58 @@ class UnsupportedGlobalDegradesButKeepsFindingsTests(unittest.TestCase):
         self.assertNotIn("paths", result)
 
 
+class DeliberateExclusionIsNotAFalseNegativeTests(unittest.TestCase):
+    """`disagreements` is a backlog of ENGINE bugs — tools/triage drains it as
+    such, and a `false_negative` there means "SF errored, we found nothing, and
+    nobody knew". A rule we deliberately declined to evaluate is neither silent
+    (the response says `unsupported_global_ref` + names it in `unchecked_rules`)
+    nor a bug, so logging it dilutes the signal the collection exists to carry.
+
+    `globals_unavailable` is deliberately NOT suppressed: a hydration failure IS
+    a real evaluator-side miss worth triaging."""
+
+    def setUp(self):
+        self.org = "00Dunsupported_fn"
+        _warm(self.org, [_RULE_PLAIN, _RULE_PERM])
+
+    def _log_calls(self, error_messages, org=None):
+        with _no_sf_calls(), \
+             patch("quopilot.rules.validation._log_evaluator_disagreement_diagnostic") as fn:
+            process_payload(_payload(error_messages=error_messages),
+                            org_id=org or self.org, salesforce_user_id="005X")
+        return fn.call_args_list
+
+    def test_no_row_when_the_only_miss_is_an_excluded_rule(self):
+        # SF reported the $Permission rule's message; we found nothing because we
+        # deliberately never evaluated it.
+        self.assertEqual(self._log_calls([_PERM_MSG]), [])
+
+    def test_an_ordinary_miss_with_full_coverage_still_logs(self):
+        # The guard this must not weaken: SF errored, every rule was evaluated,
+        # and we still found nothing. That IS a silent engine-side miss.
+        org = "00Dunsupported_fn_covered"
+        _warm(org, [_RULE_PLAIN])
+        with _no_sf_calls(), \
+             patch("quopilot.rules.validation._log_evaluator_disagreement_diagnostic") as fn:
+            result = process_payload(_payload(discount="10", error_messages=[_PLAIN_MSG]),
+                                     org_id=org, salesforce_user_id="005X")
+
+        self.assertEqual(result["evaluation_status"], "ok")
+        self.assertEqual(len(fn.call_args_list), 1)
+
+    def test_a_hydration_failure_still_logs(self):
+        org = "00Dunsupported_fn_unavailable"
+        _warm(org, [_RULE_PLAIN, _RULE_SETUP, _RULE_PERM])
+        with patch.object(globals_hydrator, "get_org_auth",
+                          side_effect=ConnectionError("dns")), \
+             patch("quopilot.rules.validation._log_evaluator_disagreement_diagnostic") as fn:
+            result = process_payload(_payload(discount="10", error_messages=[_SETUP_MSG]),
+                                     org_id=org, salesforce_user_id="005X")
+
+        self.assertEqual(result["degraded_reason"], "globals_unavailable")
+        self.assertEqual(len(fn.call_args_list), 1)
+
+
 class HealthNeverReadsGreenOnPartialCoverageTests(unittest.TestCase):
     """When the ONLY rules on the object are unevaluatable, there is nothing to
     fail — but 'green' would be a lie. It must read 'unknown'."""
@@ -403,9 +455,13 @@ class GlobalsUnavailableIsDistinctTests(unittest.TestCase):
     def setUp(self):
         self.org = "00Dglobals_unavailable"
         _warm(self.org, [_RULE_PLAIN, _RULE_SETUP])
-        globals_hydrator._user_globals_cache.pop(self.org, None)
-        globals_hydrator._setup_values_cache.pop((self.org, "Bypass__c"), None)
-        globals_hydrator._setup_field_types_cache.pop((self.org, "Bypass__c"), None)
+        for c in (globals_hydrator._user_globals_cache,
+                  globals_hydrator._org_default_cache,
+                  globals_hydrator._profile_cache,
+                  globals_hydrator._setup_values_cache,
+                  globals_hydrator._setup_field_types_cache,
+                  globals_hydrator._negative_cache):
+            c.clear()
 
     @staticmethod
     def _resp(status=200, body=None):
@@ -416,10 +472,12 @@ class GlobalsUnavailableIsDistinctTests(unittest.TestCase):
         return m
 
     def _setup_soql_fails(self):
-        """UserInfo succeeds; the $Setup rows query 500s."""
+        """The rep's $User SOQL and the org-Id UserInfo both succeed; the
+        $Setup rows query 500s."""
         return patch("quopilot.rules.globals_hydrator.requests.get", side_effect=[
-            self._resp(200, {"user_id": "005X", "profile_id": "00eX",
-                             "organization_id": "00DX", "user_type": "STANDARD"}),
+            self._resp(200, {"records": [{"Id": "005X", "ProfileId": "00eX",
+                                          "UserType": "STANDARD"}]}),
+            self._resp(200, {"organization_id": "00DX"}),
             self._resp(500, {"error": "boom"}),
         ])
 
@@ -519,10 +577,19 @@ class CascadeSiblingGetsGlobalsTests(unittest.TestCase):
     def test_attach_globals_is_called_with_the_sibling_record(self):
         with patch.object(cascades, "attach_globals") as ag:
             cascades.evaluate_cascades(self._trigger(), OBJ, self.org)
-        ag.assert_called_once_with(self.sibling, self.org, OBJ)
+        ag.assert_called_once_with(self.sibling, self.org, OBJ, sf_user_id=None)
+
+    def test_sibling_hydrates_under_the_requesting_rep(self):
+        # The sibling is evaluated by the same $-gated rules as the main record,
+        # so it must resolve the SAME rep's $User/$Profile. Threading a different
+        # identity here would let a bypass apply on one path and not the other.
+        with patch.object(cascades, "attach_globals") as ag:
+            cascades.evaluate_cascades(self._trigger(), OBJ, self.org,
+                                       sf_user_id="005REP")
+        ag.assert_called_once_with(self.sibling, self.org, OBJ, sf_user_id="005REP")
 
     def test_sibling_record_receives_globals(self):
-        def _fake(record, org_id, object_type):
+        def _fake(record, org_id, object_type, sf_user_id=None):
             record["_globals"] = {"Setup": {"Bypass__c": {"Bypass_Validation__c": False}}}
             return {"unsupported": [], "failed_families": []}
 

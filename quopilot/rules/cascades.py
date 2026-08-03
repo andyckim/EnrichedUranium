@@ -253,7 +253,7 @@ def _build_simulated_sibling(sibling_id, object_type, org_id):
     return simulated
 
 
-def evaluate_cascades(record, object_type, org_id, label_map=None):
+def evaluate_cascades(record, object_type, org_id, label_map=None, sf_user_id=None):
     """Detect any side-effect cascades the upcoming save would trigger and
     return validation errors that would fire on the affected related records.
 
@@ -315,7 +315,11 @@ def evaluate_cascades(record, object_type, org_id, label_map=None):
     # this module's contract: attach_globals never raises and its status is not
     # propagated, so a globals failure here logs WARN and leaves the main
     # response's own (independently hydrated) markers alone.
-    attach_globals(simulated, org_id, object_type)
+    #
+    # sf_user_id is the same verified rep the main record hydrated under: the
+    # sibling is evaluated by the same $-gated rules, so resolving it against a
+    # different identity would let a bypass apply on one path and not the other.
+    attach_globals(simulated, org_id, object_type, sf_user_id=sf_user_id)
 
     rules = cache.load_validation_rules(object_type, org_id=org_id) or []
     # Same exclusion the main path makes (validation._partition_unevaluatable_rules,

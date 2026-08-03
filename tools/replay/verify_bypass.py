@@ -164,6 +164,12 @@ def _quopilot_fires(after_fields, before_fields=None):
 
     globals_hydrator._user_globals_cache.clear()
     globals_hydrator._setup_values_cache.clear()
+    # A 60s failure backoff would otherwise make a later iteration reuse an
+    # earlier one's failure instead of re-reading the bypass state.
+    globals_hydrator._negative_cache.clear()
+    # No sf_user_id off the request path: the hydrator falls back to the org's
+    # credential holder (with a WARN), which IS the right identity here — the
+    # harness authenticates as that user.
     globals_hydrator.attach_globals(record, config.ORG_ID, config.OBJECT_TYPE)
 
     fired = set()
