@@ -76,6 +76,16 @@ _RULE_PROFILE_FIELD = {
     "error_message": _PROFILE_MSG,
     "global_refs": ["Profile.UserLicenseId"],
 }
+# A relationship-style $User path. $User covers arbitrary FIELDS, not traversal:
+# the SELECT is valid SOQL but SF returns a nested record, so the flat read is
+# None with ok=True — a silent null that no failure report would ever mention.
+_MANAGER_MSG = "Discount over 50% needs your manager's sign-off."
+_RULE_USER_TRAVERSAL = {
+    "name": "Manager_Gated",
+    "formula": 'AND($User.Manager.Email != "vp@example.com", SBQQ__Discount__c > 50)',
+    "error_message": _MANAGER_MSG,
+    "global_refs": ["User.Manager.Email"],
+}
 # $Setup IS supported — this rule is evaluatable. It exists to exercise the
 # hydration-FAILURE path (globals_unavailable), which is a different thing.
 _RULE_SETUP = {
@@ -153,6 +163,21 @@ class UnsupportedGlobalPathsTests(unittest.TestCase):
         # else through the SOQL fallback (_extend_user_fields). A fetch that then
         # FAILS is reported via failed_families, never as a silent null.
         self.assertEqual(unsupported_global_paths(["User.Email", "User.ManagerId"]), [])
+
+    def test_relationship_style_user_path_is_unsupported(self):
+        # A dotted $User field segment is NOT covered by the arbitrary-field
+        # SOQL: `SELECT Manager.Email FROM User WHERE Id = '…'` is valid SOQL and
+        # Salesforce answers 200 with a NESTED {"Manager": {"Email": …}} record,
+        # so the flat `records[0].get("Manager.Email")` is None and the fetch
+        # reports ok=True — a silent null under evaluation_status "ok". Excluding
+        # the rule is the only honest answer: neither a fire nor a pass.
+        self.assertEqual(unsupported_global_paths(["User.Manager.Email"]),
+                         ["User.Manager.Email"])
+        # A family with no field segment at all resolves nothing either.
+        self.assertEqual(unsupported_global_paths(["User"]), ["User"])
+        # $Setup's legitimately 3-segment paths keep working.
+        self.assertEqual(
+            unsupported_global_paths(["Setup.Bypass__c.Bypass_Validation__c"]), [])
 
     def test_field_granularity_within_a_partially_supported_family(self):
         # Sub-gap 1a, at the level that matters: $Profile is a "supported" family,
@@ -380,6 +405,43 @@ class AntiFalsePositivePinTests(unittest.TestCase):
         self.assertNotIn("Profile_Field_Gated", _rule_names(result["failing"]))
         self.assertEqual(_rule_names(result["failing"]), ["Max_Discount"])
         self.assertEqual(result["unchecked_rules"], ["Profile_Field_Gated"])
+
+
+class RelationshipStyleUserPathIsExcludedTests(unittest.TestCase):
+    """$User.Manager.Email is the one unresolvable path the fetch layer CANNOT
+    report: the SOQL succeeds, so `failed_families` stays empty and the value is
+    a plain None. Classifying it unsupported is what keeps it out of evaluation
+    — otherwise the `!=` collapses to a definite True and the rule fires for
+    everyone, exactly like the $Profile.UserLicenseId pin."""
+
+    def setUp(self):
+        self.org = "00Dunsupported_traversal"
+        _warm(self.org, [_RULE_PLAIN, _RULE_USER_TRAVERSAL])
+
+    def test_bare_formula_really_does_fire_without_globals(self):
+        from quopilot.rules.formula import evaluate, parse_formula
+        self.assertIs(
+            evaluate(parse_formula(_RULE_USER_TRAVERSAL["formula"]),
+                     {"SBQQ__Discount__c": 60}),
+            True)
+
+    def test_explain_excludes_it_and_says_so(self):
+        with _no_sf_calls():
+            result = process_payload(
+                _payload(error_messages=[_PLAIN_MSG, _MANAGER_MSG]),
+                org_id=self.org, salesforce_user_id="005X")
+
+        self.assertEqual(result["degraded_reason"], "unsupported_global_ref")
+        self.assertEqual(result["unchecked_rules"], ["Manager_Gated"])
+        self.assertEqual(_rule_names(result["errors"]), ["Max_Discount"])
+
+    def test_health_does_not_report_it_either(self):
+        with _no_sf_calls():
+            result = process_health_payload(_payload(), org_id=self.org,
+                                            salesforce_user_id="005X")
+
+        self.assertEqual(_rule_names(result["failing"]), ["Max_Discount"])
+        self.assertEqual(result["unchecked_rules"], ["Manager_Gated"])
 
 
 class AntiFalseNegativePinTests(unittest.TestCase):

@@ -75,12 +75,20 @@ Caches (in-process, per worker):
         boolean-vs-null defaulting adds no per-request Describe round-trip.
     negative: keyed per failed fetch, TTL 60s. A permanently-broken $-ref (a
         field the connected app lacks FLS on, a field that doesn't exist on
-        User in that org, a relationship-style path) would otherwise reissue
-        its SOQL on EVERY request — and cascades.py hydrates too, so /api/explain
-        would pay it twice. The negative entry suppresses the round-trip only;
-        the caller still gets ok=False and still degrades with
-        `globals_unavailable`, and the 60s window keeps transient failures
-        self-healing.
+        User in that org) would otherwise reissue its SOQL on EVERY request —
+        and cascades.py hydrates too, so /api/explain would pay it twice. The
+        negative entry suppresses the round-trip only; the caller still gets
+        ok=False and still degrades with `globals_unavailable`, and the 60s
+        window keeps transient failures self-healing.
+
+A relationship-style path ($User.Manager.Email) is NOT one of those cases and
+must not be treated as one: `SELECT Manager.Email FROM User WHERE Id = '…'` is
+valid SOQL, so Salesforce answers 200 with a NESTED {"Manager": {"Email": …}}
+record, `records[0].get("Manager.Email")` is None and the fetch reports ok=True.
+That is a silent null under evaluation_status "ok" — precisely what this module
+exists to kill — so a dotted $User field segment is classified UNSUPPORTED by
+`unsupported_global_paths` instead (see _SINGLE_FIELD_FAMILIES): the rule is
+excluded from evaluation and the response says `unsupported_global_ref`.
 
 $Permission and $CustomMetadata (and the whole open set — $Organization,
 $Label, $System, $Api, $Site, $RecordType, ...) are NOT implemented. They are
@@ -175,10 +183,17 @@ _USERINFO_TO_SF = {
 # arbitrary fields via SOQL — a fetch that then fails is reported through
 # `failed_families`, never as a silent null.
 SUPPORTED_GLOBALS: dict = {
-    "User": None,      # UserInfo projection + one-shot SOQL for anything else
+    "User": None,      # one SOQL against User resolves any single field
     "Setup": None,     # three-tier hierarchical custom-setting resolution
     "Profile": frozenset({"Id", "Name"}),
 }
+
+# Families mapped to None whose field segment must be a SINGLE field name. A
+# dotted remainder there is a relationship traversal ($User.Manager.Email) which
+# _fetch_user_fields cannot read back: SF answers 200 with a nested record and
+# the flat lookup yields None with ok=True, i.e. a silent null. $Setup is
+# deliberately absent — its paths are legitimately $Setup.<Type>.<Field>.
+_SINGLE_FIELD_FAMILIES = frozenset({"User"})
 
 
 def unsupported_global_paths(dotted_paths):
@@ -188,8 +203,10 @@ def unsupported_global_paths(dotted_paths):
     FAMILY-level for a family we don't hydrate at all ($Permission,
     $CustomMetadata, $Organization, $Label, ...); FIELD-level for a family we
     hydrate only partially ($Profile.Name resolves, $Profile.UserLicenseId does
-    not). No cache access, no network — it reads SUPPORTED_GLOBALS and nothing
-    else, so it is safe to call per rule on the hot path.
+    not) or one whose dynamic resolver reads a single field only ($User.Email
+    resolves, $User.Manager.Email does not). No cache access, no network — it
+    reads SUPPORTED_GLOBALS and nothing else, so it is safe to call per rule on
+    the hot path.
     """
     out = set()
     for path in dotted_paths or ():
@@ -199,10 +216,10 @@ def unsupported_global_paths(dotted_paths):
             continue
         fields = SUPPORTED_GLOBALS[family]
         if fields is None:
+            if family in _SINGLE_FIELD_FAMILIES and (not rest or "." in rest):
+                out.add(path)
             continue
-        # Compare the first segment after the family: every partially-supported
-        # family today is 2 segments, but slicing keeps 3-segment paths honest.
-        if rest.split(".", 1)[0] not in fields:
+        if rest not in fields:
             out.add(path)
     return sorted(out)
 
@@ -304,10 +321,19 @@ def _attach_globals(record, org_id, object_type, sf_user_id, status):
         globals_dict["User"] = {f: user_data.get(f) for f in fields}
 
     if "Profile" in by_family:
-        profile_data, profile_ok = _hydrate_profile(org_id, (user_data or {}).get("ProfileId"))
-        if not profile_ok:
-            status["failed_families"].append("Profile")
         fields = sorted({p.split(".", 1)[1] for p in by_family["Profile"]})
+        # $Profile.Id IS the ProfileId $User already resolved, so it costs no
+        # call of its own — same "don't pay for a value nobody reads" rule as
+        # above. Querying Profile for an org that only references $Profile.Id
+        # would also let an unreadable Profile object report
+        # `globals_unavailable` and serve None for a value already in hand.
+        profile_id = (user_data or {}).get("ProfileId")
+        profile_data = {"Id": profile_id}
+        if "Name" in fields:
+            fetched, profile_ok = _hydrate_profile(org_id, profile_id)
+            if not profile_ok:
+                status["failed_families"].append("Profile")
+            profile_data.update(fetched)
         globals_dict["Profile"] = {f: profile_data.get(f) for f in fields}
 
     if "Setup" in by_family:
@@ -578,11 +604,14 @@ def _fetch_user_fields(org_id, user_id, fields) -> tuple:
 # ── $Profile ──
 
 def _hydrate_profile(org_id, profile_id) -> tuple:
-    """Resolve $Profile.{Id, Name} for the running user's profile.
+    """Resolve $Profile.Name for the running user's profile — one SOQL per
+    profile per token cycle, cached the same way.
 
-    $Profile.Id needs no call of its own — it IS the ProfileId _hydrate_user
-    already resolves. $Profile.Name costs one SOQL per profile per token cycle,
-    cached the same way. Returns (data, ok); ok is False when we couldn't fetch,
+    Entered ONLY when a rule actually references $Profile.Name: $Profile.Id
+    needs no call of its own, it IS the ProfileId _hydrate_user already
+    resolved, so the caller fills it in directly and an org referencing only
+    $Profile.Id makes zero Profile round-trips.
+    Returns (data, ok); ok is False when we couldn't fetch,
     so a profile-gated rule degrades instead of collapsing to the wrong boolean
     ($Profile.Name != "…" against a null resolves to a definite True and would
     otherwise fire for everyone).
@@ -645,7 +674,8 @@ def _hydrate_setup(org_id, setup_paths, user_data) -> tuple:
     Group by setting_type, then for each type fetch (or cache-hit) the raw
     rows for the three relevant SetupOwnerIds and resolve per-field.
 
-    `ok` is False when a fetch failed OR when a field resolved to None while the
+    `ok` is False when a path was malformed, when a fetch failed, OR when a
+    field resolved to None while the
     Describe that decides boolean-vs-null defaulting was unavailable — in that
     case we genuinely cannot tell an unset Checkbox (SF stores false) from a
     real null, and guessing None reintroduces the null-poisoning bug the
@@ -663,16 +693,21 @@ def _hydrate_setup(org_id, setup_paths, user_data) -> tuple:
 
     # Group paths into {setting_type: [fields]}
     by_type = defaultdict(list)
+    ok = True
     for p in setup_paths:
         parts = p.split(".", 2)
         if len(parts) != 3:
+            # unsupported_global_paths can't catch this (Setup maps to None, so
+            # every arity is "supported"), which makes this the only thing
+            # between a malformed path and a silent null: skipping it while
+            # reporting ok=True answers with a value we never resolved.
             log.warning("Malformed $Setup path '%s' — expected 3 segments; skipped", p)
+            ok = False
             continue
         _, setting_type, field = parts
         by_type[setting_type].append(field)
 
     result = {}
-    ok = True
     for setting_type, fields in by_type.items():
         fields = sorted(set(fields))
         rows = _load_setup_rows(org_id, setting_type, fields,

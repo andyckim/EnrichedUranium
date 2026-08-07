@@ -433,6 +433,68 @@ class ProfileHydrationTests(unittest.TestCase):
         self.assertIs(evaluate(ast, rec), False)   # admin is exempt
 
 
+class ProfileIdCostsNoQueryTests(unittest.TestCase):
+    """$Profile.Id IS the ProfileId $User already resolved, so an org whose rules
+    reference only $Profile.Id must make ZERO Profile round-trips.
+
+    The sharp case is the failure one: querying Profile for a value already in
+    hand lets an org that can't read the Profile object degrade with
+    `globals_unavailable` AND serve None for the Id — a pointless fetch turning
+    into a wrong answer plus a wrong reason code."""
+
+    REP = "005000000000RRR"
+    REP_PROFILE = "00e00000000RRRR"
+
+    def setUp(self):
+        _seed_index("Profile.Id")
+        _reset_hydrator_caches()
+
+    def _hydrate(self, responses):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=responses) as rg:
+            status = attach_globals(rec, ORG, OBJ, sf_user_id=self.REP)
+        return rec["_globals"], status, rg
+
+    @staticmethod
+    def _user_row(profile_id):
+        return _soql_records({"Id": ProfileIdCostsNoQueryTests.REP,
+                              "ProfileId": profile_id, "UserType": "STANDARD"})
+
+    def test_id_resolves_without_querying_profile(self):
+        # Only the $User SELECT runs; a second response would mean a Profile query.
+        globals_, status, rg = self._hydrate([self._user_row(self.REP_PROFILE)])
+
+        self.assertEqual(globals_["Profile"], {"Id": self.REP_PROFILE})
+        self.assertEqual(status, {"unsupported": [], "failed_families": []})
+        self.assertEqual(rg.call_count, 1)
+        self.assertIn("FROM User", rg.call_args_list[0].kwargs["params"]["q"])
+
+    def test_an_unreadable_profile_object_does_not_degrade_an_id_only_org(self):
+        # side_effect exhausts after the User row: any Profile query raises
+        # StopIteration, which attach_globals would report as a failed family.
+        globals_, status, _ = self._hydrate([self._user_row(self.REP_PROFILE)])
+
+        self.assertEqual(status["failed_families"], [])
+        self.assertEqual(globals_["Profile"]["Id"], self.REP_PROFILE)
+
+    def test_name_still_costs_its_query_and_id_survives_that_failure(self):
+        _seed_index("Profile.Id", "Profile.Name")
+        globals_, status, rg = self._hydrate([
+            self._user_row(self.REP_PROFILE),
+            _mock_resp(500, {"error": "boom"}),
+        ])
+
+        self.assertEqual(rg.call_count, 2)
+        self.assertEqual(status["failed_families"], ["Profile"])
+        self.assertIsNone(globals_["Profile"]["Name"])
+        # The Id we already had is still answered correctly.
+        self.assertEqual(globals_["Profile"]["Id"], self.REP_PROFILE)
+
+
 class SetupThreeTierTests(unittest.TestCase):
     """Hierarchical custom-setting resolution: user-scoped row wins over
     profile-scoped, which wins over org-default. Per FIELD (not per row) —
@@ -1297,6 +1359,60 @@ class CredentialHolderFailureIsNotCachedTests(unittest.TestCase):
         self.assertEqual(
             globals_hydrator._user_globals_cache[(ORG, None)]["data"]["ProfileId"],
             PROFILE_ID)
+
+
+class MalformedSetupPathIsReportedTests(unittest.TestCase):
+    """A $Setup path that isn't 3 segments resolves to nothing, and
+    unsupported_global_paths can't catch it ($Setup maps to None, so every arity
+    reads as supported). Skipping it while reporting ok=True would answer with a
+    silent null under evaluation_status "ok" — the failure mode this module
+    exists to close — so the hydrator reports the family as failed."""
+
+    REP = "005000000000MMM"
+
+    def setUp(self):
+        _seed_index("Setup.Bypass__c")   # missing the field segment
+        _reset_hydrator_caches()
+
+    def test_malformed_path_is_reported_not_silently_null(self):
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[
+                       _soql_records({"Id": self.REP, "ProfileId": PROFILE_ID,
+                                      "UserType": "STANDARD"}),
+                       _userinfo(),
+                   ]) as rg:
+            status = attach_globals(rec, ORG, OBJ, sf_user_id=self.REP)
+
+        self.assertEqual(status["failed_families"], ["Setup"])
+        self.assertNotIn("Setup", rec.get("_globals", {}))
+        # No custom-setting query is issued for a path we can't even parse.
+        self.assertEqual(rg.call_count, 2)   # $User SELECT + UserInfo (org tier)
+
+    def test_a_well_formed_path_alongside_it_still_resolves(self):
+        # One malformed path must not cost the paths we CAN resolve.
+        _seed_index("Setup.Bypass__c", "Setup.Bypass__c.Bypass_Validation__c")
+        from quopilot.rules.globals_hydrator import attach_globals
+        rec = {}
+        with patch("quopilot.rules.globals_hydrator.get_org_auth",
+                   return_value=(ACCESS, INSTANCE)), \
+             patch("quopilot.rules.globals_hydrator.requests.get",
+                   side_effect=[
+                       _soql_records({"Id": self.REP, "ProfileId": PROFILE_ID,
+                                      "UserType": "STANDARD"}),
+                       _userinfo(),
+                       _soql_records({"SetupOwnerId": ORG_DEFAULT_ID,
+                                      "Bypass_Validation__c": True}),
+                       _describe(("Bypass_Validation__c", "boolean")),
+                   ]):
+            status = attach_globals(rec, ORG, OBJ, sf_user_id=self.REP)
+
+        self.assertEqual(
+            rec["_globals"]["Setup"]["Bypass__c"]["Bypass_Validation__c"], True)
+        self.assertEqual(status["failed_families"], ["Setup"])
 
 
 if __name__ == "__main__":
