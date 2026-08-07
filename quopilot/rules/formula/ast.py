@@ -74,9 +74,12 @@ def extract_fields(node):
 def extract_global_refs(node):
     """Return the set of GlobalRef path tuples referenced in the AST.
 
-    Counterpart to extract_fields, scoped to $-references. Future request-time
-    hydration will read this index to decide which $Setup / $User / etc.
-    values to fetch."""
+    Counterpart to extract_fields, scoped to $-references. Cached per rule at
+    sync time as `global_refs`, and read for two purposes: request-time
+    hydration decides which $Setup / $User / $Profile values to fetch, and
+    validation._partition_unevaluatable_rules drops a rule whose paths
+    globals_hydrator cannot resolve. So it must stay exhaustive - a family we
+    do NOT support ($Permission, ...) still belongs in the returned set."""
     if isinstance(node, GlobalRef):
         return {node.path}
     if isinstance(node, (Literal, FieldRef)):

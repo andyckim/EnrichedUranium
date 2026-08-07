@@ -27,7 +27,7 @@ Same pattern as `product.py` / `pricing.py`. **Sync** (`sync_validation_rules`, 
 - For **each** rule, parses the formula AST once at sync time and attaches three index lists to the rule dict:
   - `prior_fields` = `extract_prior_value_fields(ast)` — fields inside PRIORVALUE/ISCHANGED.
   - `formula_fields` = `extract_fields(ast)` — every field the formula references.
-  - `global_refs` = `extract_global_refs(ast)` — `$User`/`$Setup` dotted paths (`"Setup.Bypass__c.X"`), JSON-clean.
+  - `global_refs` = `extract_global_refs(ast)` — **every** `$`-reference as a dotted path (`"Setup.Bypass__c.X"`, `"Profile.Name"`, `"Permission.Foo"`), JSON-clean. Unsupported families are included on purpose: this list is what `_partition_unevaluatable_rules` reads to drop the rule from evaluation (see *Partial coverage* below), not just what hydration fetches.
   - A parse failure degrades gracefully: all three become `[]` (the rule still caches).
 - `cache.store_validation_rules` derives the per-object `prior_field_index`, `formula_field_index`, and `rule_message_index` from those.
 
@@ -49,11 +49,13 @@ process_payload(payload, org_id, salesforce_user_id)
   │     │     ├─ payload_to_record             (label-keyed record + Id + attributes)
   │     │     ├─ mirror label keys → API-name keys
   │     │     ├─ _attach_persisted_state       (record['_prior'] + off-layout hydration)  [SF GET]
-  │     │     └─ attach_globals                ($User/$Setup → record['_globals'])         [SF GET]
-  │     └─ _degraded_reason              (fail-loud gate: short-circuits to a degraded marker)
-  ├─ _load_or_evaluate_errors(ctx, error_messages, org_id)  → (errors, rules)
+  │     │     └─ attach_globals                ($User/$Setup/$Profile → record['_globals'])  [SF GET]
+  │     │                                      (returns {unsupported, failed_families} → ctx.globals_status)
+  │     ├─ _degraded_reason              (fail-loud gate: short-circuits to a degraded marker)
+  │     └─ _partition_unevaluatable_rules  (drops rules with unresolvable $-globals → ctx.unevaluatable_rules)
+  ├─ _load_or_evaluate_errors(ctx, evaluatable_rules, error_messages, org_id)  → (errors, rules)
   │     ├─ eval-cache lookup (_get_cached_eval)
-  │     ├─ message-index lookup (cache.load_rules_by_messages) → else full scan (_get_cached_rules)
+  │     ├─ message-index lookup (cache.load_rules_by_messages, re-partitioned) → else the evaluatable set
   │     ├─ get_validation_error_details  (THE evaluation — formula/branches.py)
   │     ├─ fill field['label'] from api_to_label
   │     └─ cache non-empty result (_set_cached_eval)
@@ -100,8 +102,9 @@ No-op when `record_id is None`, or when no rule needs anything from SF. The fetc
 
 ### Off-pipeline hydration boundaries (referenced here, owned elsewhere)
 
-- `attach_globals` (`rules/globals_hydrator.py`) resolves `$User`/`$Setup` into `record['_globals']`. Fails silently to `None` (3VL handles the rest). No-op when the global-ref index is empty.
-- `evaluate_cascades` (`rules/cascades.py`) simulates CPQ before-trigger sibling mutations (e.g. unsetting the old primary Quote) and returns extra errors tagged with `cause` / `affected_record_id` / `affected_record_name`. **Never raises** — failures log WARN and return `[]`, so a cascade bug can never block the main path.
+- `attach_globals` (`rules/globals_hydrator.py`) resolves `$User` (any single field — a dotted `$User.Manager.Email` is relationship traversal and is classified unsupported instead, because that SOQL *succeeds* and returns a nested record, i.e. a silent `None` nothing else would report), `$Setup` and `$Profile.{Id,Name}` (`Id` costs no query — it is the `ProfileId` `$User` already resolved) into `record['_globals']`, and **returns** `{'unsupported': [...], 'failed_families': [...]}` (never raises). No-op when the global-ref index is empty. Paths it can't resolve leave the value `None` as before, but they are now reported rather than silent — the pipeline excludes the rules that reference them and degrades. See *Partial coverage* below and `SUPPORTED_GLOBALS` in AGENTS.md.
+  - **Pass the verified `sf_user_id`.** `$User`/`$Profile` resolve the **requesting rep**, not the org's credential holder (one refresh token per org, last OAuth wins — reading UserInfo's `user_id`/`profile_id` as "the running user" makes `$Profile.Name != "System Administrator"` answer for the wrong person, in the silent-false-negative direction). `_load_eval_context` threads `salesforce_user_id` → `_prepare_evaluation_context` → `attach_globals(..., sf_user_id=...)`, and the same value goes into `evaluate_cascades(..., sf_user_id=...)`. Omitting it falls back to the credential holder with a WARN — correct only off the request path (`tools/replay`).
+- `evaluate_cascades` (`rules/cascades.py`) simulates CPQ before-trigger sibling mutations (e.g. unsetting the old primary Quote) and returns extra errors tagged with `cause` / `affected_record_id` / `affected_record_name`. **Never raises** — failures log WARN and return `[]`, so a cascade bug can never block the main path. Takes `sf_user_id` so the sibling hydrates under the same rep as the main record.
 
 ## The evaluation call (boundary into formula/)
 
@@ -160,6 +163,8 @@ A request must **never** silently return "no validation errors" when the backend
 - `"ok"` — rules + field metadata loaded and were evaluated; an empty error/`failing` list is a genuine clean pass. The `ok`-path shape (`explanation`/`errors`; `status`/`failing`/`at_risk`) is otherwise unchanged.
 - `"degraded"` — could-not-evaluate. Adds a machine-readable `degraded_reason` + `object_type`, `explanation`/`errors: []` (or `status: 'unknown'`, `failing: []`, `at_risk: []` for health). Marker-only — **never** customer field values or secrets. The companion extension renders a "couldn't fully check - retry/reconnect" notice off this marker (renderer change is a follow-up PR).
 
+  Two of the six reasons are **partial** degradation and behave differently — they keep the errors they did find. See *Partial coverage* below.
+
 Three guards produce `degraded`, all in `process_payload`/`process_health_payload` (mirrored in `product.process_product_error` / `pricing.process_pricing_payload`, which return `degraded`+`no_org` only):
 
 1. **Falsy `org_id` → `no_org`.** Request-time eval refuses a `_global` read; unreachable once the auth gate rejects null-org tokens (`server/__init__.py`), kept as defense-in-depth.
@@ -173,6 +178,15 @@ Three guards produce `degraded`, all in `process_payload`/`process_health_payloa
 
 **Warmup is a non-authoritative pre-warmer** (`server/deps.py`): fire-and-forget latency optimization only. The request path never waits on it and re-syncs authoritatively itself, so a slow/failed warmup can neither block a request nor mask a request-time could-not-sync. **Ops:** `python -m quopilot.reseed [--apply]` re-seeds each active org's namespace under its own identity (dry-run-by-default). The old `quopilot.purge_global` companion is gone — PR3 retired the `_global` namespace, so there is nothing left to purge.
 
+### Partial coverage: `unsupported_global_ref` / `globals_unavailable`
+
+The three guards above are TOTAL failures: nothing was evaluated, and `_degraded_explain_result`/`_degraded_health_result` force `errors: []`/`failing: []`. Two more reasons are **partial** — the namespace loaded and most rules *were* evaluated:
+
+4. **A rule references a `$`-global we can't resolve → `unsupported_global_ref`.** `_partition_unevaluatable_rules(rules)` (pure, per rule, off each rule's sync-time `global_refs`) runs inside `_load_eval_context`, and **only the evaluatable partition is evaluated**. That exclusion is the load-bearing part: an unresolved `$`-path is `None`, and 3VL then yields BOTH a silent no-fire (`AND(NOT($Permission.X), cond)` → `None`) and a wrong fire (`$Profile.Name != "…"` → definite `True`). An unevaluatable rule must produce neither.
+5. **A supported `$`-family failed to hydrate → `globals_unavailable`** (from `ctx.globals_status['failed_families']`). Kept distinct because one is permanent and the other says "retry"; it **dominates** when both apply.
+
+`_apply_partial_degradation` stamps `evaluation_status`/`degraded_reason`/`object_type`/`unchecked_rules` (rule **names** only) onto the **normal** result dict and keeps every error found — discarding real findings to signal partial coverage would be a net trust loss. Health's `status` becomes `'red'` if anything is failing, else `'unknown'`; never `'green'`. Applied inside `_evaluate_health`, so the streaming twin carries the markers on its single terminal `result` with no new phase event. Cover: `tests/test_unsupported_globals.py`.
+
 The degraded path also emits the internal FN diagnostic (`_emit_degraded_diagnostic` → `_log_evaluator_disagreement_diagnostic`), so an empty namespace surfaces as an observable disagreement instead of a silent pass — see below.
 
 ## Disagreement machinery (correctness feedback loops)
@@ -181,7 +195,7 @@ The product's value is matching SF exactly, so both divergence directions are lo
 
 ### False negative — SF errored, we found nothing
 
-When `error_messages and not errors and rules`, `_log_evaluator_disagreement_diagnostic` fires. It also fires on the **degraded / could-not-evaluate path** (empty namespace, via `_emit_degraded_diagnostic`), where `error_messages` may be empty — broadened so an empty-namespace false negative is observable, not silent. It dumps per-branch eval results for the top candidate rules to the log **and** persists a `false_negative` row including a `branch_eval_trace` (so triage can replay the exact disagreement without re-running eval). Deduped per `(org, object, record, record_fingerprint, suffix)`, where `suffix = hash(first_message)` when SF supplied a message, else the literal `"no-sf-msg"` — so a could-not-evaluate org (health check / empty namespace, no SF message) doesn't write a fresh FN row on every request. This is the dangerous direction — a silent miss means the rep hits a save-time surprise we should have caught.
+When `error_messages and not errors and rules`, `_log_evaluator_disagreement_diagnostic` fires — **except** when `_partial_degraded_reason(ctx)` is `unsupported_global_ref`, i.e. the miss is a rule we deliberately declined to evaluate. That case is neither silent (the response carries `evaluation_status: degraded` + `unchecked_rules`) nor an engine bug, and `tools/triage` drains this collection *as* engine bugs. `globals_unavailable` is deliberately **not** suppressed (a hydration failure is a real evaluator-side miss) and it dominates in `_partial_degraded_reason`, so a request hitting both still logs. It also fires on the **degraded / could-not-evaluate path** (empty namespace, via `_emit_degraded_diagnostic`), where `error_messages` may be empty — broadened so an empty-namespace false negative is observable, not silent. It dumps per-branch eval results for the top candidate rules to the log **and** persists a `false_negative` row including a `branch_eval_trace` (so triage can replay the exact disagreement without re-running eval). Deduped per `(org, object, record, record_fingerprint, suffix)`, where `suffix = hash(first_message)` when SF supplied a message, else the literal `"no-sf-msg"` — so a could-not-evaluate org (health check / empty namespace, no SF message) doesn't write a fresh FN row on every request. This is the dangerous direction — a silent miss means the rep hits a save-time surprise we should have caught.
 
 ### False positive — we predicted failure, the save succeeded
 

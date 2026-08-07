@@ -83,6 +83,17 @@ def _authenticate():
     # above, so this only gates the product/sync endpoints.
     if g.org_id is None:
         return jsonify({"error": "no_org"}), 401
+
+    # Same argument one level down, for the same reason. A real Salesforce login
+    # always carries a user_id, and $User / $Profile now resolve the REQUESTING
+    # rep off this claim; globals_hydrator reads a falsy sf_user_id as "we are
+    # off the request path" and falls back to the org's credential holder, which
+    # on a request means answering `$Profile.Name != "System Administrator"` for
+    # the wrong person - under evaluation_status "ok", with only a WARN log. The
+    # per-rep correctness guarantee rests on this claim being present, so require
+    # it here rather than let it degrade into someone else's identity.
+    if g.sf_user_id is None:
+        return jsonify({"error": "no_user"}), 401
     return None
 
 
