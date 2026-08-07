@@ -65,11 +65,15 @@ Caches (in-process, per worker):
     profile: keyed by (org_id, profile_id), TTL ~1h55m. One SOQL per profile
         per token cycle for $Profile.Name. Keyed by profile rather than by rep
         on purpose: two reps on the same profile SHOULD share it.
-    setup_values: keyed by (org_id, setting_type), TTL 300s. Stores the raw
-        3-row query result keyed by SetupOwnerId so the per-field tier
-        resolution stays in Python, alongside the SET OF FIELDS that fetch
+    setup_values: keyed by (org_id, setting_type, OWNER TUPLE), TTL 300s.
+        Stores the raw 3-row query result keyed by SetupOwnerId so the per-field
+        tier resolution stays in Python, alongside the SET OF FIELDS that fetch
         asked for — a later request for a different field of the same setting
-        must MISS rather than read a row that never carried it.
+        must MISS rather than read a row that never carried it. The owner tuple
+        (user_id, profile_id, org_default_id) is in the key because $User now
+        resolves the REQUESTING REP, so those ids differ per rep and an
+        org-scoped key would serve one rep's tier rows to another. Both
+        dimensions are load-bearing; see _load_setup_rows.
     setup_field_types: keyed by (org_id, setting_type), TTL 300s. Stores the
         Describe field-type map for the custom-setting object so unset-field
         boolean-vs-null defaulting adds no per-request Describe round-trip.
@@ -123,8 +127,11 @@ _user_globals_cache: dict = {}
 _org_default_cache: dict = {}
 # {(org_id, profile_id) -> {"data": {Id, Name}, "ts": float}}
 _profile_cache: dict = {}
-# {(org_id, setting_type) -> {"rows": {SetupOwnerId -> {field -> value}},
-#                             "fields": {field, ...}, "ts": float}}
+# {(org_id, setting_type, (user_id, profile_id, org_default_id)) ->
+#      {"rows": {SetupOwnerId -> {field -> value}},
+#       "fields": {field, ...}, "ts": float}}
+# The owner tuple is part of the key: since $User resolves the requesting rep,
+# those ids differ per rep. See _load_setup_rows.
 _setup_values_cache: dict = {}
 # {(org_id, setting_type) -> {"types": {field -> Describe type}, "ts": float}}
 _setup_field_types_cache: dict = {}

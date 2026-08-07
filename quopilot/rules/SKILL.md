@@ -27,7 +27,7 @@ Same pattern as `product.py` / `pricing.py`. **Sync** (`sync_validation_rules`, 
 - For **each** rule, parses the formula AST once at sync time and attaches three index lists to the rule dict:
   - `prior_fields` = `extract_prior_value_fields(ast)` — fields inside PRIORVALUE/ISCHANGED.
   - `formula_fields` = `extract_fields(ast)` — every field the formula references.
-  - `global_refs` = `extract_global_refs(ast)` — `$User`/`$Setup` dotted paths (`"Setup.Bypass__c.X"`), JSON-clean.
+  - `global_refs` = `extract_global_refs(ast)` — **every** `$`-reference as a dotted path (`"Setup.Bypass__c.X"`, `"Profile.Name"`, `"Permission.Foo"`), JSON-clean. Unsupported families are included on purpose: this list is what `_partition_unevaluatable_rules` reads to drop the rule from evaluation (see *Partial coverage* below), not just what hydration fetches.
   - A parse failure degrades gracefully: all three become `[]` (the rule still caches).
 - `cache.store_validation_rules` derives the per-object `prior_field_index`, `formula_field_index`, and `rule_message_index` from those.
 
