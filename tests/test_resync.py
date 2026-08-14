@@ -25,8 +25,8 @@ from unittest.mock import patch
 from quopilot import config
 from quopilot.salesforce.session_token import mint_session_token
 from quopilot.server import create_app
+from quopilot.server.sync import _resync_window
 
-_WINDOW = int(config.RULE_POLL_INTERVAL)
 _LABEL_MAP = {"Discount": "SBQQ__Discount__c"}
 
 
@@ -57,6 +57,14 @@ class ResyncTestBase(unittest.TestCase):
     def _resync(self, org_id, **kwargs):
         return self.client.post("/api/resync", headers=_headers(org_id), **kwargs)
 
+    def _window(self):
+        """The window the endpoint would apply RIGHT NOW. Read through the
+        endpoint's own helper (not the raw RULE_POLL_INTERVAL) so the test shares
+        its non-positive/unparseable fallback - the documented RULE_POLL_INTERVAL=0
+        means "watcher off", and the endpoint still rate-limits at 300s - and
+        evaluated per call so patch.object(config, ...) is honoured."""
+        return _resync_window()
+
 
 class ResyncHappyPathTests(ResyncTestBase):
     def test_first_call_syncs_and_reports_the_window(self):
@@ -69,7 +77,7 @@ class ResyncHappyPathTests(ResyncTestBase):
         self.assertEqual(r.get_json(), {
             "status": "synced",
             "synced_objects": [obj],
-            "next_available_in": _WINDOW,
+            "next_available_in": self._window(),
         })
         self.sync_rules.assert_called_once_with(obj, org_id=org)
         self.sync_meta.assert_called_once_with(obj, org_id=org)
@@ -113,7 +121,7 @@ class ResyncRateLimitTests(ResyncTestBase):
         body = r.get_json()
         self.assertEqual(body["status"], "rate_limited")
         self.assertGreater(body["next_available_in"], 0)
-        self.assertLessEqual(body["next_available_in"], _WINDOW)
+        self.assertLessEqual(body["next_available_in"], self._window())
         # The whole point: the second call must not reach Salesforce.
         self.assertEqual(self.sync_rules.call_count, calls_after_first)
         self.assertEqual(self.sync_meta.call_count, calls_after_first)
@@ -176,6 +184,53 @@ class ResyncSyncFailureTests(ResyncTestBase):
         self.sync_meta.side_effect = RuntimeError("Describe failed (401)")
 
         self.assertEqual(self._resync(org).get_json()["status"], "sync_failed")
+
+
+class ResyncEvalCachePurgeTests(ResyncTestBase):
+    """A resync the rep can't see is a resync that didn't happen: the in-process
+    eval cache is keyed (org_id, object_type, record_fingerprint) with no
+    rule-version component, so a stale entry would replay the pre-resync answer
+    for the rep's very next save."""
+
+    def setUp(self):
+        super().setUp()
+        from quopilot.rules.validation import _eval_cache
+        self.eval_cache = _eval_cache
+        self.addCleanup(_eval_cache.clear)
+
+    def test_successful_resync_purges_only_this_orgs_entries(self):
+        org, other = self._org("_mine"), self._org("_other")
+        self._warm(org)
+        self.eval_cache[(org, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
+        self.eval_cache[(other, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
+
+        self.assertEqual(self._resync(org).get_json()["status"], "synced")
+
+        self.assertNotIn((org, "SBQQ__Quote__c", "fp"), self.eval_cache)
+        self.assertIn((other, "SBQQ__Quote__c", "fp"), self.eval_cache)
+
+    def test_failed_resync_leaves_the_eval_cache_alone(self):
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = RuntimeError("SF unreachable")
+        self.eval_cache[(org, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
+
+        self.assertEqual(self._resync(org).get_json()["status"], "sync_failed")
+
+        self.assertIn((org, "SBQQ__Quote__c", "fp"), self.eval_cache)
+
+    def test_purge_failure_still_reports_synced(self):
+        # Invalidation is best-effort - it must never downgrade a real refresh.
+        org = self._org()
+        obj = self._warm(org)
+
+        with patch("quopilot.server.sync._purge_org_eval_cache",
+                   side_effect=RuntimeError("cache exploded")):
+            r = self._resync(org)
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "synced")
+        self.sync_rules.assert_called_once_with(obj, org_id=org)
 
 
 class ResyncAuthTests(ResyncTestBase):

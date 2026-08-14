@@ -295,9 +295,16 @@ def release_cooldown(name, org_id):
     immediately. Used when the work the slot was claimed for FAILED, so a failure
     doesn't cost the caller a full window.
 
-    Clears BOTH stores unconditionally: if Redis was down at acquire time the
-    marker lives in memory, and Redis may have recovered by now - popping only
-    the store the current backend prefers would leave the other one armed.
+    Attempts BOTH stores: if Redis was down at acquire time the marker lives in
+    memory, and Redis may have recovered by now - popping only the store the
+    current backend prefers would leave the other one armed.
+
+    BEST-EFFORT on the Redis side: the delete goes through _try_redis, which
+    skips Redis entirely while it is marked down (30s re-probe window) and
+    swallows a failed delete. So a marker written to a healthy Redis and released
+    during an outage survives for its full TTL, and the caller's "retry now" is
+    an estimate - the next attempt may still be rate limited. The in-process
+    marker is always cleared.
     """
     key = _cooldown_key(name, org_id)
     if _BACKEND == "redis":
