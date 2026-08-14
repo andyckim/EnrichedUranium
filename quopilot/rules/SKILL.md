@@ -134,6 +134,8 @@ No-op when `record_id is None`, or when no rule needs anything from SF. The fetc
 
 `/api/admin/cache-clear` (auth: `WEBHOOK_SECRET`) flushes `_eval_cache` + `_prior_cache` — diagnostic only; does **not** touch Redis/Mongo facets.
 
+There is a **second** writer: `server/sync.py:_purge_org_eval_cache` drops the caller org's `_eval_cache` entries after a **successful** `POST /api/resync` (org-scoped — keys whose first tuple element matches — and eval-cache only; `_prior_cache` is deliberately left alone, since it caches persisted SF field *values*, which a rule resync doesn't invalidate). Without it the rep's next save replays the pre-resync answer, because the key carries no rule-version component. It iterates an atomic `list(_eval_cache)` snapshot: the dict is written concurrently by request threads (gunicorn `--threads 4`), and iterating it live would raise mid-purge. The purge is process-local, so under multiple workers the other workers' Redis L1 can still serve the pre-resync ruleset for up to `_L1_TTL` (300 s) — closing that cross-worker gap is left to the future freshness/watcher work.
+
 ### Eval-cache rules to preserve
 
 - **Empty results are NOT cached.** A transient hydration miss or formula bug would otherwise poison the cache for the full TTL — `_set_cached_eval` is only called `if rules and errors`.

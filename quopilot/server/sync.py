@@ -142,7 +142,7 @@ def _purge_org_eval_cache(org_id):
     """
     from quopilot.rules.validation import _eval_cache
 
-    stale = [key for key in _eval_cache if key[0] == org_id]
+    stale = [key for key in list(_eval_cache) if key[0] == org_id]
     for key in stale:
         _eval_cache.pop(key, None)
     return len(stale)
