@@ -158,6 +158,45 @@ class ResyncRateLimitTests(ResyncTestBase):
         self.sync_rules.assert_any_call(obj_b, org_id=org_b)
 
 
+class ResyncWindowConfigTests(ResyncTestBase):
+    """RULE_POLL_INTERVAL=0 means "the background watcher is disabled" - which is
+    the documented default posture - NOT "this endpoint is unlimited". Without the
+    fallback the button becomes an unthrottled Tooling-API hammer on exactly the
+    configuration the app ships with, so pin it through the endpoint itself."""
+
+    def test_watcher_disabled_still_rate_limits_at_the_default_window(self):
+        org = self._org()
+        self._warm(org)
+
+        with patch.object(config, "RULE_POLL_INTERVAL", "0"):
+            first = self._resync(org)
+            second = self._resync(org)
+
+        self.assertEqual(first.get_json()["next_available_in"], 300)
+        self.assertEqual(second.status_code, 429)
+
+    def test_unparseable_interval_falls_back_rather_than_unlimited(self):
+        org = self._org()
+        self._warm(org)
+
+        with patch.object(config, "RULE_POLL_INTERVAL", "five minutes"):
+            first = self._resync(org)
+            second = self._resync(org)
+
+        self.assertEqual(first.get_json()["next_available_in"], 300)
+        self.assertEqual(second.status_code, 429)
+
+    def test_a_configured_interval_is_the_window(self):
+        # The rate limit IS the poll interval knob - deliberate coupling, not a
+        # hardcoded 300.
+        org = self._org()
+        self._warm(org)
+
+        with patch.object(config, "RULE_POLL_INTERVAL", "900"):
+            self.assertEqual(self._resync(org).get_json()["next_available_in"], 900)
+        self.assertEqual(_resync_window(), int(config.RULE_POLL_INTERVAL))
+
+
 class ResyncSyncFailureTests(ResyncTestBase):
     def test_sync_failure_reports_sync_failed_and_does_not_arm_the_cooldown(self):
         org = self._org()

@@ -40,7 +40,7 @@ quopilot/
     __init__.py        create_app() + blueprint registration (PNA-vs-CORS order matters - see below)
     deps.py            Cross-cutting request helpers: _resolve_org_id, _check_subscription, warmup
     explain.py         /api/explain, /quote-health, /explain-product-error, /explain-pricing
-    sync.py            /api/sync-{validation,product,pricing}-rules
+    sync.py            /api/sync-{validation,product,pricing}-rules, /api/resync
     feedback.py        /api/report-error, /save-completed, /feedback, /escalations
     auth.py            /api/auth/{login,callback,me} (OAuth PKCE)
     webhooks.py        /api/webhook/rule-change (cache invalidation; WEBHOOK_SECRET)
@@ -237,6 +237,7 @@ Public cache facets:
 - `product_rules`, `pricing_rules`
 - `llm_explanation` — L2 behind formula.py's in-process `_llm_cache` (L1). Keyed by rule + branch + redacted record shape, namespaced per org.
 - `explanation_feedback` — append-only (storage/feedback.py); drives the "promote LLM to deterministic" workflow.
+- `cooldown:<name>` (`acquire_cooldown` / `release_cooldown`) - **not** a value cache and deliberately outside the convention above: a per-org, TTL-bounded rate-limit marker claimed atomically (`SET ... NX EX`), so it has **no L1** (an L1 would break the atomic claim across workers) and no `store_*` eviction. Sole user today is `POST /api/resync` - see its contract above.
 
 ### Per-rule field indexes
 

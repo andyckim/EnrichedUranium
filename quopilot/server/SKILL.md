@@ -151,7 +151,7 @@ A server-rendered HTML dashboard (Chart.js via CDN). **Single-string template, n
 - `tests/test_failloud_degraded.py` — the null-`org` → 401 `no_org` and null-`sub` → 401 `no_user` gate rejections (and the mirrored request-time degraded contract in the pipeline).
 - `tests/test_oauth_callback_token.py` — the callback mints a verifiable session token (pinned target origin) and `/api/auth/refresh` reissues / 401s.
 - `tests/test_escalations_authz.py` — the `/api/escalations` IDOR regression (token identity wins over `?salesforce_id`).
-- `tests/test_resync.py` - the `/api/resync` contract: the three response shapes, the per-org cooldown (armed only on success, released on failure, real expiry), auth (401 / no admin / OPTIONS 204), and the rate-limit-store outage degradations.
+- `tests/test_resync.py` - the `/api/resync` contract: the three response shapes, the per-org cooldown (armed only on success, released on failure, real expiry), auth (401 / no admin / OPTIONS 204), the window derived from `RULE_POLL_INTERVAL` (including the `0`/unparseable → 300s fallback, so a disabled watcher never means an unlimited endpoint), and the rate-limit-store outage degradations.
 - Most other handlers are still exercised manually against a running server + the DepletedUranium extension. Response-shape changes usually need a matching renderer change in `../DepletedUranium/src/content/overlay-renderer.js` — grep both repos.
 
 ## See also
