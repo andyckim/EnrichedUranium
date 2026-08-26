@@ -10,7 +10,7 @@ hammer.
 The contract the DepletedUranium extension implements against:
     200 {"status": "synced", "synced_objects": [...], "next_available_in": N}
     429 {"status": "rate_limited", "next_available_in": N}
-    200 {"status": "sync_failed", "next_available_in": 0}
+    200 {"status": "sync_failed", "next_available_in": <= 30}
 
 Hermetic: the Salesforce syncs are patched out, the cooldown store is the
 in-process fallback (CACHE_BACKEND defaults to memory), and every test uses a
@@ -25,7 +25,7 @@ from unittest.mock import patch
 from quopilot import config
 from quopilot.salesforce.session_token import mint_session_token
 from quopilot.server import create_app
-from quopilot.server.sync import _resync_window
+from quopilot.server.sync import _RESYNC_FAILURE_COOLDOWN, _resync_window
 
 _LABEL_MAP = {"Discount": "SBQQ__Discount__c"}
 
@@ -198,7 +198,7 @@ class ResyncWindowConfigTests(ResyncTestBase):
 
 
 class ResyncSyncFailureTests(ResyncTestBase):
-    def test_sync_failure_reports_sync_failed_and_does_not_arm_the_cooldown(self):
+    def test_sync_failure_reports_sync_failed_and_arms_only_a_short_cooldown(self):
         org = self._org()
         self._warm(org)
         self.sync_rules.side_effect = RuntimeError("No stored credentials for org")
@@ -207,11 +207,53 @@ class ResyncSyncFailureTests(ResyncTestBase):
 
         # Fail loud: never "synced" when it wasn't.
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json(), {"status": "sync_failed", "next_available_in": 0})
+        self.assertEqual(
+            r.get_json(),
+            {"status": "sync_failed", "next_available_in": min(_RESYNC_FAILURE_COOLDOWN, self._window())},
+        )
+        # Short, not the full window: a transient failure must not lock the rep out.
+        self.assertLess(r.get_json()["next_available_in"], self._window())
 
-        # A failed sync must not cost the rep a full cooldown window - retry now.
-        self.sync_rules.side_effect = None
-        retry = self._resync(org)
+    def test_a_deterministically_failing_org_is_throttled_rather_than_unlimited(self):
+        # The whole point of re-arming instead of releasing: a revoked refresh
+        # token fails identically forever, so the second button press must NOT
+        # reach Salesforce again.
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = RuntimeError("expired access/refresh token")
+
+        first = self._resync(org)
+        self.assertEqual(first.get_json()["status"], "sync_failed")
+        calls_after_first = self.sync_rules.call_count
+
+        second = self._resync(org)
+
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(second.get_json()["status"], "rate_limited")
+        self.assertLessEqual(second.get_json()["next_available_in"], _RESYNC_FAILURE_COOLDOWN)
+        self.assertEqual(self.sync_rules.call_count, calls_after_first)
+
+    def test_the_failure_cooldown_is_capped_by_a_shorter_window(self):
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = RuntimeError("SF unreachable")
+
+        with patch("quopilot.server.sync._resync_window", return_value=5):
+            r = self._resync(org)
+
+        self.assertEqual(r.get_json(), {"status": "sync_failed", "next_available_in": 5})
+
+    def test_allowed_again_once_the_short_failure_cooldown_elapses(self):
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = RuntimeError("SF unreachable")
+
+        with patch("quopilot.server.sync._RESYNC_FAILURE_COOLDOWN", 1):
+            self.assertEqual(self._resync(org).get_json()["status"], "sync_failed")
+            time.sleep(1.05)
+            self.sync_rules.side_effect = None
+            retry = self._resync(org)
+
         self.assertEqual(retry.status_code, 200)
         self.assertEqual(retry.get_json()["status"], "synced")
 
@@ -248,15 +290,34 @@ class ResyncEvalCachePurgeTests(ResyncTestBase):
         self.assertNotIn((org, "SBQQ__Quote__c", "fp"), self.eval_cache)
         self.assertIn((other, "SBQQ__Quote__c", "fp"), self.eval_cache)
 
-    def test_failed_resync_leaves_the_eval_cache_alone(self):
-        org = self._org()
+    def test_partly_failed_resync_still_purges_this_orgs_entries(self):
+        # A resync that refreshed some object types before raising has already
+        # replaced their cached rulesets, so the pre-resync eval-cache entries
+        # are exactly the staleness the purge exists to close. Purging after a
+        # failure costs nothing worse than one extra re-evaluation.
+        org, other = self._org("_mine"), self._org("_other")
         self._warm(org)
-        self.sync_rules.side_effect = RuntimeError("SF unreachable")
+        self.sync_meta.side_effect = RuntimeError("Describe failed (401)")
         self.eval_cache[(org, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
+        self.eval_cache[(other, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
 
         self.assertEqual(self._resync(org).get_json()["status"], "sync_failed")
 
-        self.assertIn((org, "SBQQ__Quote__c", "fp"), self.eval_cache)
+        self.assertNotIn((org, "SBQQ__Quote__c", "fp"), self.eval_cache)
+        self.assertIn((other, "SBQQ__Quote__c", "fp"), self.eval_cache)
+
+    def test_purge_failure_on_a_failed_sync_still_reports_sync_failed(self):
+        # The purge must never mask the sync failure it is unwinding from.
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = RuntimeError("SF unreachable")
+
+        with patch("quopilot.server.sync._purge_org_eval_cache",
+                   side_effect=RuntimeError("cache exploded")):
+            r = self._resync(org)
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "sync_failed")
 
     def test_purge_failure_still_reports_synced(self):
         # Invalidation is best-effort - it must never downgrade a real refresh.
@@ -319,7 +380,9 @@ class ResyncRateLimitStoreOutageTests(ResyncTestBase):
         self.assertEqual(r.get_json()["status"], "synced")
         self.sync_rules.assert_called_once_with(obj, org_id=org)
 
-    def test_release_failure_on_a_failed_sync_still_returns_sync_failed(self):
+    def test_rearm_failure_on_a_failed_sync_still_returns_sync_failed(self):
+        # Fail open: the cooldown store blowing up must not 500 the button, and
+        # the honest answer when we couldn't re-arm is "retry now".
         org = self._org()
         self._warm(org)
         self.sync_rules.side_effect = RuntimeError("SF unreachable")

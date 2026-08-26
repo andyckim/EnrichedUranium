@@ -33,6 +33,13 @@ bp = Blueprint("sync", __name__, url_prefix="/api")
 # Name of the per-org cooldown slot /api/resync claims (storage/cache.py).
 _RESYNC_COOLDOWN = "resync"
 
+# Cooldown re-armed after a FAILED sync, in seconds (capped at the full window).
+# A full release would leave a deterministically-failing org - a revoked refresh
+# token, a missing FLS grant - completely unthrottled, hammering Salesforce once
+# per button press. A short window still honours "a transient failure must not
+# cost the rep a full window".
+_RESYNC_FAILURE_COOLDOWN = 30
+
 
 @bp.route("/sync-product-rules", methods=["POST", "OPTIONS"])
 def sync_product():
@@ -124,8 +131,10 @@ def _resync_object_types(org_id):
 
 
 def _purge_org_eval_cache(org_id):
-    """Drop this org's entries from the in-process eval cache after a successful
-    resync, so the fresh ruleset is actually visible to the rep who asked for it.
+    """Drop this org's entries from the in-process eval cache after a resync, so
+    the fresh ruleset is actually visible to the rep who asked for it. Runs on the
+    failure path too: a resync that refreshed some object types before raising has
+    already invalidated their cached rulesets.
 
     The eval cache is keyed (org_id, object_type, record_fingerprint) with a 60s
     TTL and no rule-version component, so re-saving the same unchanged quote
@@ -165,17 +174,21 @@ def resync():
 
     Rate limit: once per _resync_window() seconds per org, via a shared (Redis)
     cooldown marker so the limit holds across gunicorn workers. Only a SUCCESSFUL
-    sync arms the cooldown - a failed one releases the slot so the rep can retry.
-    That release is BEST-EFFORT: if Redis was reachable at acquire time but not
-    at release (plausible when the same outage failed the sync), the Redis marker
-    survives the full window, so the sync_failed next_available_in: 0 is an
-    estimate and a prompt retry may still come back 429.
+    sync arms the FULL window; a failed one re-arms a SHORT cooldown
+    (_RESYNC_FAILURE_COOLDOWN, capped at the window) instead, so a transient
+    SF/creds failure doesn't lock the rep out for a full window while an org that
+    fails deterministically still can't hammer Salesforce once per button press.
+    That re-arm is BEST-EFFORT: if Redis was reachable at acquire time but not at
+    release (plausible when the same outage failed the sync), the Redis marker
+    survives the full window, so the sync_failed next_available_in is an estimate
+    and a prompt retry may still come back 429. If the cooldown store itself
+    raises, the endpoint stays fail-open and reports next_available_in: 0.
 
     Responses (all carry next_available_in = seconds until the next resync is
     allowed, so the extension can render a countdown / disabled button):
         200 {"status": "synced", "synced_objects": [...], "next_available_in": N}
         429 {"status": "rate_limited", "next_available_in": N}
-        200 {"status": "sync_failed", "next_available_in": 0}
+        200 {"status": "sync_failed", "next_available_in": <= 30}
 
     Scope is validation rules + field metadata only; product/pricing rules stay
     on their own ops endpoints for now.
@@ -201,34 +214,47 @@ def resync():
         return jsonify({"status": "rate_limited", "next_available_in": next_available_in}), 429
 
     try:
-        # Inside the try: resolving the object list is a cache read, and a
-        # backend failure there is a could-not-resync like any other. Leaving it
-        # outside would 500 AFTER the cooldown was armed - the worst combination,
-        # a full window burnt on zero work.
-        object_types = _resync_object_types(org_id)
-        for obj in object_types:
-            sync_validation_rules(obj, org_id=org_id)
-            sync_field_metadata(obj, org_id=org_id)
+        try:
+            # Inside the try: resolving the object list is a cache read, and a
+            # backend failure there is a could-not-resync like any other. Leaving
+            # it outside would 500 AFTER the cooldown was armed - the worst
+            # combination, a full window burnt on zero work.
+            object_types = _resync_object_types(org_id)
+            for obj in object_types:
+                sync_validation_rules(obj, org_id=org_id)
+                sync_field_metadata(obj, org_id=org_id)
+        finally:
+            # Purge on BOTH outcomes. A resync that refreshed object A and then
+            # failed on object B has already replaced A's cached ruleset, so
+            # leaving A's pre-resync eval-cache entries alive for their full TTL
+            # is exactly the staleness this purge exists to close. Purging after
+            # a failure costs nothing worse than one extra re-evaluation.
+            try:
+                purged = _purge_org_eval_cache(org_id)
+                log.debug("POST /api/resync - purged %d eval-cache entr(ies) (org=%s)", purged, org_id)
+            except Exception:
+                # An invalidation failure only costs freshness for the eval-cache
+                # TTL - it must never turn a real refresh into an error response,
+                # nor mask the sync failure it is unwinding from.
+                log.warning("POST /api/resync - eval-cache purge failed (org=%s)", org_id, exc_info=True)
     except Exception:
-        # Fail loud: never report "synced" for a sync that didn't happen. Release
-        # the slot so a transient SF/creds failure doesn't lock the rep out for a
-        # full window - only a real refresh arms the cooldown. Best-effort: an
-        # unreachable Redis can't have its marker deleted, so next_available_in: 0
-        # is an estimate, not a guarantee (see release_cooldown).
-        log.exception("POST /api/resync - sync failed (org=%s), releasing cooldown", org_id)
+        # Fail loud: never report "synced" for a sync that didn't happen. Swap the
+        # full window for a short one rather than releasing outright: a transient
+        # SF/creds failure must not cost the rep a full window, but an org failing
+        # deterministically must still not resync on every button press.
+        # Best-effort: an unreachable Redis can't have its marker rewritten, so
+        # next_available_in is an estimate, not a guarantee (see release_cooldown).
+        log.exception("POST /api/resync - sync failed (org=%s), re-arming short cooldown", org_id)
+        retry_in = min(_RESYNC_FAILURE_COOLDOWN, window)
         try:
             cache.release_cooldown(_RESYNC_COOLDOWN, org_id)
+            cache.acquire_cooldown(_RESYNC_COOLDOWN, org_id, retry_in)
         except Exception:
-            log.exception("POST /api/resync - cooldown release failed (org=%s)", org_id)
-        return jsonify({"status": "sync_failed", "next_available_in": 0}), 200
-
-    try:
-        purged = _purge_org_eval_cache(org_id)
-        log.debug("POST /api/resync - purged %d eval-cache entr(ies) (org=%s)", purged, org_id)
-    except Exception:
-        # An invalidation failure only costs freshness for the eval-cache TTL -
-        # it must never turn a real refresh into an error response.
-        log.warning("POST /api/resync - eval-cache purge failed (org=%s)", org_id, exc_info=True)
+            # Same fail-open posture as the acquire above: the rate limiter is
+            # not the feature, so report "retry now" rather than 500.
+            log.exception("POST /api/resync - cooldown re-arm failed (org=%s)", org_id)
+            retry_in = 0
+        return jsonify({"status": "sync_failed", "next_available_in": retry_in}), 200
 
     log.info("POST /api/resync - synced %s (org=%s)", object_types, org_id)
     return jsonify({
