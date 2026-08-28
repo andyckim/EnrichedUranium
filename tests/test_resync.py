@@ -48,11 +48,16 @@ class ResyncTestBase(unittest.TestCase):
         return "00Dresync_" + self._testMethodName + suffix
 
     def _warm(self, org_id, object_type="SBQQ__Quote__c"):
-        """Give the org a cached object type so get_cached_object_types drives
-        the resync (rather than the SYNC_OBJECT_TYPES cold-org fallback)."""
+        """Give the org a cached object type, so get_cached_object_types
+        contributes it to the object set the resync refreshes."""
         from quopilot.storage import cache
         cache.store_field_metadata(object_type, _LABEL_MAP, org_id=org_id)
         return object_type
+
+    def _expected_objects(self, *cached):
+        """What synced_objects must be: the org's cached object types UNIONed
+        with the configured defaults, sorted."""
+        return sorted(set(cached) | set(config.SYNC_OBJECT_TYPES))
 
     def _resync(self, org_id, **kwargs):
         return self.client.post("/api/resync", headers=_headers(org_id), **kwargs)
@@ -73,18 +78,21 @@ class ResyncHappyPathTests(ResyncTestBase):
 
         r = self._resync(org)
 
+        expected = self._expected_objects(obj)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json(), {
             "status": "synced",
-            "synced_objects": [obj],
+            "synced_objects": expected,
             "next_available_in": self._window(),
         })
-        self.sync_rules.assert_called_once_with(obj, org_id=org)
-        self.sync_meta.assert_called_once_with(obj, org_id=org)
+        for target in expected:
+            self.sync_rules.assert_any_call(target, org_id=org)
+            self.sync_meta.assert_any_call(target, org_id=org)
+        self.assertEqual(self.sync_rules.call_count, len(expected))
 
     def test_cold_org_falls_back_to_configured_object_types(self):
-        # Nothing cached for this org yet, so there is no per-org object list to
-        # refresh - resync the configured default set instead of no-oping.
+        # Nothing cached for this org yet, so the union is just the configured
+        # default set - resync that instead of no-oping.
         org = self._org()
 
         r = self._resync(org)
@@ -92,8 +100,27 @@ class ResyncHappyPathTests(ResyncTestBase):
         body = r.get_json()
         self.assertEqual(r.status_code, 200)
         self.assertEqual(body["status"], "synced")
-        self.assertEqual(body["synced_objects"], list(config.SYNC_OBJECT_TYPES))
+        self.assertEqual(body["synced_objects"], sorted(config.SYNC_OBJECT_TYPES))
         self.assertTrue(body["synced_objects"])
+
+    def test_cached_object_types_are_unioned_with_the_configured_defaults(self):
+        # An empty/partial cached set does NOT mean "cold org": the field_metadata
+        # facet also reads empty once CACHE_TTL expires it, and on a worker
+        # degraded to its in-process backend during a Redis outage. A "cached or
+        # default" fallback would silently narrow this org down to ["Account"]
+        # and STILL report "synced" - the QuoteLine rule the rep pressed the
+        # button for never refreshed. The union keeps both.
+        org = self._org()
+        obj = self._warm(org, "SBQQ__QuoteLine__c")
+
+        with patch.object(config, "SYNC_OBJECT_TYPES", ["Account"]):
+            r = self._resync(org)
+
+            self.assertEqual(r.get_json()["synced_objects"], ["Account", obj])
+            self.sync_rules.assert_any_call(obj, org_id=org)
+            self.sync_rules.assert_any_call("Account", org_id=org)
+            self.sync_meta.assert_any_call(obj, org_id=org)
+            self.sync_meta.assert_any_call("Account", org_id=org)
 
     def test_request_body_is_ignored(self):
         # The endpoint takes no client input - a body (even a hostile one naming
@@ -103,8 +130,10 @@ class ResyncHappyPathTests(ResyncTestBase):
 
         r = self._resync(org, json={"organizationId": "00Devil", "objectType": "Account"})
 
-        self.assertEqual(r.get_json()["synced_objects"], [obj])
-        self.sync_rules.assert_called_once_with(obj, org_id=org)
+        self.assertEqual(r.get_json()["synced_objects"], self._expected_objects(obj))
+        self.sync_rules.assert_any_call(obj, org_id=org)
+        for call in self.sync_rules.call_args_list:
+            self.assertEqual(call.kwargs["org_id"], org)
 
 
 class ResyncRateLimitTests(ResyncTestBase):
@@ -128,7 +157,8 @@ class ResyncRateLimitTests(ResyncTestBase):
 
     def test_allowed_again_after_the_window_elapses(self):
         org = self._org()
-        self._warm(org)
+        obj = self._warm(org)
+        per_call = len(self._expected_objects(obj))
 
         # Shrink the window to 1s and wait it out - this exercises the real
         # marker expiry rather than mocking the clock.
@@ -140,7 +170,7 @@ class ResyncRateLimitTests(ResyncTestBase):
 
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.get_json()["status"], "synced")
-        self.assertEqual(self.sync_rules.call_count, 2)
+        self.assertEqual(self.sync_rules.call_count, 2 * per_call)
 
     def test_rate_limit_is_per_org(self):
         org_a, org_b = self._org("_a"), self._org("_b")
@@ -151,7 +181,7 @@ class ResyncRateLimitTests(ResyncTestBase):
         r_b = self._resync(org_b)
 
         self.assertEqual(r_b.status_code, 200)
-        self.assertEqual(r_b.get_json()["synced_objects"], [obj_b])
+        self.assertEqual(r_b.get_json()["synced_objects"], self._expected_objects(obj_b))
         # ...and org A is still limited.
         self.assertEqual(self._resync(org_a).status_code, 429)
         self.sync_rules.assert_any_call(obj_a, org_id=org_a)
@@ -273,22 +303,35 @@ class ResyncEvalCachePurgeTests(ResyncTestBase):
     rule-version component, so a stale entry would replay the pre-resync answer
     for the rep's very next save."""
 
+    # Seed and read through validation's OWN accessors rather than building the
+    # key tuple by hand: a hand-rolled key would keep matching a hand-rolled
+    # purge even if the real key layout changed underneath both, letting the
+    # purge silently become a no-op with the tests still green.
+    _RECORD = {"SBQQ__Discount__c": 42}
+
     def setUp(self):
         super().setUp()
         from quopilot.rules.validation import _eval_cache
-        self.eval_cache = _eval_cache
         self.addCleanup(_eval_cache.clear)
+
+    def _seed_eval(self, org_id, object_type="SBQQ__Quote__c"):
+        from quopilot.rules.validation import _set_cached_eval
+        _set_cached_eval(org_id, object_type, self._RECORD, [])
+
+    def _cached_eval(self, org_id, object_type="SBQQ__Quote__c"):
+        from quopilot.rules.validation import _get_cached_eval
+        return _get_cached_eval(org_id, object_type, self._RECORD)
 
     def test_successful_resync_purges_only_this_orgs_entries(self):
         org, other = self._org("_mine"), self._org("_other")
         self._warm(org)
-        self.eval_cache[(org, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
-        self.eval_cache[(other, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
+        self._seed_eval(org)
+        self._seed_eval(other)
 
         self.assertEqual(self._resync(org).get_json()["status"], "synced")
 
-        self.assertNotIn((org, "SBQQ__Quote__c", "fp"), self.eval_cache)
-        self.assertIn((other, "SBQQ__Quote__c", "fp"), self.eval_cache)
+        self.assertIsNone(self._cached_eval(org))
+        self.assertIsNotNone(self._cached_eval(other))
 
     def test_partly_failed_resync_still_purges_this_orgs_entries(self):
         # A resync that refreshed some object types before raising has already
@@ -298,13 +341,28 @@ class ResyncEvalCachePurgeTests(ResyncTestBase):
         org, other = self._org("_mine"), self._org("_other")
         self._warm(org)
         self.sync_meta.side_effect = RuntimeError("Describe failed (401)")
-        self.eval_cache[(org, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
-        self.eval_cache[(other, "SBQQ__Quote__c", "fp")] = {"ts": time.time(), "result": []}
+        self._seed_eval(org)
+        self._seed_eval(other)
 
         self.assertEqual(self._resync(org).get_json()["status"], "sync_failed")
 
-        self.assertNotIn((org, "SBQQ__Quote__c", "fp"), self.eval_cache)
-        self.assertIn((other, "SBQQ__Quote__c", "fp"), self.eval_cache)
+        self.assertIsNone(self._cached_eval(org))
+        self.assertIsNotNone(self._cached_eval(other))
+
+    def test_purge_helper_matches_the_keys_the_eval_cache_actually_writes(self):
+        # The coupling guard: purge_org_eval_cache lives beside the accessors so
+        # a future leading key component can't turn it into a silent no-op.
+        from quopilot.rules.validation import purge_org_eval_cache
+        org, other = self._org("_mine"), self._org("_other")
+        self._seed_eval(org, "SBQQ__Quote__c")
+        self._seed_eval(org, "SBQQ__QuoteLine__c")
+        self._seed_eval(other)
+
+        self.assertEqual(purge_org_eval_cache(org), 2)
+
+        self.assertIsNone(self._cached_eval(org, "SBQQ__Quote__c"))
+        self.assertIsNone(self._cached_eval(org, "SBQQ__QuoteLine__c"))
+        self.assertIsNotNone(self._cached_eval(other))
 
     def test_purge_failure_on_a_failed_sync_still_reports_sync_failed(self):
         # The purge must never mask the sync failure it is unwinding from.
@@ -330,7 +388,7 @@ class ResyncEvalCachePurgeTests(ResyncTestBase):
 
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json()["status"], "synced")
-        self.sync_rules.assert_called_once_with(obj, org_id=org)
+        self.sync_rules.assert_any_call(obj, org_id=org)
 
 
 class ResyncAuthTests(ResyncTestBase):
@@ -361,7 +419,7 @@ class ResyncAuthTests(ResyncTestBase):
         r = self.client.post("/api/resync", headers=_headers(org, sf_user_id="005NOTANADMIN"))
 
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["synced_objects"], [obj])
+        self.assertEqual(r.get_json()["synced_objects"], self._expected_objects(obj))
 
 
 class ResyncRateLimitStoreOutageTests(ResyncTestBase):
@@ -378,7 +436,7 @@ class ResyncRateLimitStoreOutageTests(ResyncTestBase):
 
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json()["status"], "synced")
-        self.sync_rules.assert_called_once_with(obj, org_id=org)
+        self.sync_rules.assert_any_call(obj, org_id=org)
 
     def test_rearm_failure_on_a_failed_sync_still_returns_sync_failed(self):
         # Fail open: the cooldown store blowing up must not 500 the button, and

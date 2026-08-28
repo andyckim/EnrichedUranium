@@ -21,7 +21,11 @@ from flask import Blueprint, jsonify, request
 from quopilot import config, sanitize
 from quopilot.rules.pricing import sync_pricing_rules
 from quopilot.rules.product import sync_product_rules
-from quopilot.rules.validation import sync_field_metadata, sync_validation_rules
+from quopilot.rules.validation import (
+    purge_org_eval_cache,
+    sync_field_metadata,
+    sync_validation_rules,
+)
 from quopilot.storage import cache
 
 from .deps import _resolve_org_id
@@ -125,9 +129,23 @@ def _resync_window():
 
 
 def _resync_object_types(org_id):
-    """Object types a resync refreshes: whatever this org has cached, else the
-    configured default set (a cold org has nothing cached yet)."""
-    return cache.get_cached_object_types(org_id=org_id) or list(config.SYNC_OBJECT_TYPES)
+    """Object types a resync refreshes: this org's cached set UNIONed with the
+    configured default set.
+
+    A union, not a "cached else default" fallback, because an EMPTY cached set
+    does not mean "cold org". get_cached_object_types reads the field_metadata
+    facet, which also comes back empty once CACHE_TTL (default 3600s) expires it,
+    and on a worker degraded to its empty in-process backend during a Redis
+    outage. Under `or`, an org whose rules live on SBQQ__QuoteLine__c would then
+    silently narrow to SYNC_OBJECT_TYPES (default ["Account"]) and still report
+    status "synced" - the exact rule the rep pressed the button for never gets
+    refreshed, and nothing about the response says so. That contradicts this
+    endpoint's own "a partial or failed refresh is reported as sync_failed, never
+    as synced" spirit, so the two sets are merged instead. Sorted so
+    synced_objects is deterministic.
+    """
+    cached = cache.get_cached_object_types(org_id=org_id)
+    return sorted(set(cached) | set(config.SYNC_OBJECT_TYPES))
 
 
 def _purge_org_eval_cache(org_id):
@@ -136,25 +154,16 @@ def _purge_org_eval_cache(org_id):
     failure path too: a resync that refreshed some object types before raising has
     already invalidated their cached rulesets.
 
-    The eval cache is keyed (org_id, object_type, record_fingerprint) with a 60s
-    TTL and no rule-version component, so re-saving the same unchanged quote
-    right after a resync would otherwise replay the pre-resync answer. Only this
-    org's keys are dropped - a resync is a per-tenant action. _prior_cache is
-    deliberately left alone: it caches persisted Salesforce field VALUES, which a
-    validation-rule resync does not invalidate, so purging it would only buy a
-    pointless extra SF round-trip.
+    The key layout lives with the cache itself (validation.purge_org_eval_cache),
+    so this module never has to know it. Only this org's keys are dropped - a
+    resync is a per-tenant action.
 
     This covers THIS worker only. Under gunicorn --workers 2 the other worker's
     process-local Redis L1 (_L1_TTL 300s) keeps serving the pre-resync ruleset
     for up to 5 minutes; cross-worker invalidation (a pub/sub or rule-version
     marker) is out of scope here and belongs to the future freshness/watcher work.
     """
-    from quopilot.rules.validation import _eval_cache
-
-    stale = [key for key in list(_eval_cache) if key[0] == org_id]
-    for key in stale:
-        _eval_cache.pop(key, None)
-    return len(stale)
+    return purge_org_eval_cache(org_id)
 
 
 @bp.route("/resync", methods=["POST", "OPTIONS"])
