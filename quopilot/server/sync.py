@@ -148,6 +148,30 @@ def _resync_object_types(org_id):
     return sorted(set(cached) | set(config.SYNC_OBJECT_TYPES))
 
 
+def _rearm_failure_cooldown(org_id, window):
+    """Swap the full window for a SHORT one after a failed resync, returning the
+    seconds the caller should advertise.
+
+    Not a plain release: a full release would leave an org that fails
+    DETERMINISTICALLY - a revoked refresh token, a missing FLS grant - completely
+    unthrottled, hammering Salesforce once per button press. A short window still
+    honours "a transient failure must not cost the rep a full window".
+
+    Best-effort: an unreachable Redis can't have its marker rewritten, so the
+    returned value is an estimate and a prompt retry may still come back 429. If
+    the cooldown store raises outright the endpoint stays fail-open and reports
+    0 ("retry now") rather than 500ing - the rate limiter is not the feature.
+    """
+    retry_in = min(_RESYNC_FAILURE_COOLDOWN, window)
+    try:
+        cache.release_cooldown(_RESYNC_COOLDOWN, org_id)
+        cache.acquire_cooldown(_RESYNC_COOLDOWN, org_id, retry_in)
+    except Exception:
+        log.exception("POST /api/resync - cooldown re-arm failed (org=%s)", org_id)
+        return 0
+    return retry_in
+
+
 def _purge_org_eval_cache(org_id):
     """Drop this org's entries from the in-process eval cache after a resync, so
     the fresh ruleset is actually visible to the rep who asked for it. Runs on the
@@ -190,14 +214,28 @@ def resync():
     That re-arm is BEST-EFFORT: if Redis was reachable at acquire time but not at
     release (plausible when the same outage failed the sync), the Redis marker
     survives the full window, so the sync_failed next_available_in is an estimate
-    and a prompt retry may still come back 429. If the cooldown store itself
-    raises, the endpoint stays fail-open and reports next_available_in: 0.
+    and a prompt retry may still come back 429.
+
+    A rate-limit-store failure fails OPEN, with two DIFFERENT countdowns, and the
+    difference is deliberate: when the ACQUIRE raises no marker was armed, yet the
+    response still advertises the full window (conservative - the extension
+    over-throttles itself rather than hammering SF on every press), whereas
+    next_available_in: 0 is specifically the case where the post-failure cooldown
+    RE-ARM could not be written.
+
+    A per-object failure does NOT abort the resync: every object type is
+    attempted, and failed_objects names the ones that couldn't be refreshed.
+    Since the object set is a union with SYNC_OBJECT_TYPES it can include a
+    deployment-wide default this org cannot query, which would otherwise make its
+    resync a permanent sync_failed. Any failure still yields sync_failed with the
+    short cooldown - a partial refresh is never reported as a plain "synced".
 
     Responses (all carry next_available_in = seconds until the next resync is
     allowed, so the extension can render a countdown / disabled button):
         200 {"status": "synced", "synced_objects": [...], "next_available_in": N}
         429 {"status": "rate_limited", "next_available_in": N}
-        200 {"status": "sync_failed", "next_available_in": <= 30}
+        200 {"status": "sync_failed", "synced_objects": [...],
+             "failed_objects": [...], "next_available_in": <= 30}
 
     Scope is validation rules + field metadata only; product/pricing rules stay
     on their own ops endpoints for now.
@@ -222,6 +260,7 @@ def resync():
         log.info("POST /api/resync - rate limited (org=%s, %ds left)", org_id, next_available_in)
         return jsonify({"status": "rate_limited", "next_available_in": next_available_in}), 429
 
+    synced, failed = [], []
     try:
         try:
             # Inside the try: resolving the object list is a cache read, and a
@@ -230,8 +269,20 @@ def resync():
             # combination, a full window burnt on zero work.
             object_types = _resync_object_types(org_id)
             for obj in object_types:
-                sync_validation_rules(obj, org_id=org_id)
-                sync_field_metadata(obj, org_id=org_id)
+                try:
+                    sync_validation_rules(obj, org_id=org_id)
+                    sync_field_metadata(obj, org_id=org_id)
+                    synced.append(obj)
+                except Exception:
+                    # One object must not abort the rest. Since the object set is
+                    # a UNION with SYNC_OBJECT_TYPES, it can now contain a
+                    # deployment-wide default this org simply cannot query (CPQ
+                    # not installed, no read on Opportunity); aborting there would
+                    # make that org's resync a permanent sync_failed, and the
+                    # sorted() ordering could drop the very object the rep pressed
+                    # the button for. Same posture as deps._do_warmup_sync.
+                    log.warning("POST /api/resync - %s failed (org=%s)", obj, org_id, exc_info=True)
+                    failed.append(obj)
         finally:
             # Purge on BOTH outcomes. A resync that refreshed object A and then
             # failed on object B has already replaced A's cached ruleset, so
@@ -247,27 +298,32 @@ def resync():
                 # nor mask the sync failure it is unwinding from.
                 log.warning("POST /api/resync - eval-cache purge failed (org=%s)", org_id, exc_info=True)
     except Exception:
-        # Fail loud: never report "synced" for a sync that didn't happen. Swap the
-        # full window for a short one rather than releasing outright: a transient
-        # SF/creds failure must not cost the rep a full window, but an org failing
-        # deterministically must still not resync on every button press.
-        # Best-effort: an unreachable Redis can't have its marker rewritten, so
-        # next_available_in is an estimate, not a guarantee (see release_cooldown).
+        # Hard failure - we never got a usable object list, so nothing was
+        # refreshed. Fail loud: never report "synced" for a sync that didn't
+        # happen.
         log.exception("POST /api/resync - sync failed (org=%s), re-arming short cooldown", org_id)
-        retry_in = min(_RESYNC_FAILURE_COOLDOWN, window)
-        try:
-            cache.release_cooldown(_RESYNC_COOLDOWN, org_id)
-            cache.acquire_cooldown(_RESYNC_COOLDOWN, org_id, retry_in)
-        except Exception:
-            # Same fail-open posture as the acquire above: the rate limiter is
-            # not the feature, so report "retry now" rather than 500.
-            log.exception("POST /api/resync - cooldown re-arm failed (org=%s)", org_id)
-            retry_in = 0
-        return jsonify({"status": "sync_failed", "next_available_in": retry_in}), 200
+        return jsonify({
+            "status": "sync_failed",
+            "synced_objects": synced,
+            "failed_objects": failed,
+            "next_available_in": _rearm_failure_cooldown(org_id, window),
+        }), 200
 
-    log.info("POST /api/resync - synced %s (org=%s)", object_types, org_id)
+    if failed:
+        # Partial refresh. Everything syncable HAS been refreshed, but a partial
+        # result must never be dressed up as a plain "synced" - failed_objects
+        # names exactly what the rep did not get.
+        log.warning("POST /api/resync - partial (org=%s, synced=%s, failed=%s)", org_id, synced, failed)
+        return jsonify({
+            "status": "sync_failed",
+            "synced_objects": synced,
+            "failed_objects": failed,
+            "next_available_in": _rearm_failure_cooldown(org_id, window),
+        }), 200
+
+    log.info("POST /api/resync - synced %s (org=%s)", synced, org_id)
     return jsonify({
         "status": "synced",
-        "synced_objects": object_types,
+        "synced_objects": synced,
         "next_available_in": window,
     }), 200

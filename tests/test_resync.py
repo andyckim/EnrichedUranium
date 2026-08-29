@@ -239,7 +239,12 @@ class ResyncSyncFailureTests(ResyncTestBase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(
             r.get_json(),
-            {"status": "sync_failed", "next_available_in": min(_RESYNC_FAILURE_COOLDOWN, self._window())},
+            {
+                "status": "sync_failed",
+                "synced_objects": [],
+                "failed_objects": ["Account", "SBQQ__Quote__c"],
+                "next_available_in": min(_RESYNC_FAILURE_COOLDOWN, self._window()),
+            },
         )
         # Short, not the full window: a transient failure must not lock the rep out.
         self.assertLess(r.get_json()["next_available_in"], self._window())
@@ -271,7 +276,12 @@ class ResyncSyncFailureTests(ResyncTestBase):
         with patch("quopilot.server.sync._resync_window", return_value=5):
             r = self._resync(org)
 
-        self.assertEqual(r.get_json(), {"status": "sync_failed", "next_available_in": 5})
+        self.assertEqual(r.get_json(), {
+            "status": "sync_failed",
+            "synced_objects": [],
+            "failed_objects": ["Account", "SBQQ__Quote__c"],
+            "next_available_in": 5,
+        })
 
     def test_allowed_again_once_the_short_failure_cooldown_elapses(self):
         org = self._org()
@@ -295,6 +305,91 @@ class ResyncSyncFailureTests(ResyncTestBase):
         self.sync_meta.side_effect = RuntimeError("Describe failed (401)")
 
         self.assertEqual(self._resync(org).get_json()["status"], "sync_failed")
+
+
+class ResyncPartialFailureTests(ResyncTestBase):
+    """One object type the org can't query must not sink the whole resync.
+
+    Since the object set is a UNION with SYNC_OBJECT_TYPES, it can contain a
+    deployment-wide default this org simply cannot query (CPQ not installed, no
+    read on Opportunity). Aborting on the first raise would make that org's
+    resync a permanent sync_failed - and because the set is sorted, it could
+    abort before reaching the very object the rep pressed the button for.
+    """
+
+    def _fail_only(self, bad_object):
+        def side_effect(obj, **kwargs):
+            if obj == bad_object:
+                raise RuntimeError("no read on " + obj)
+            return 1
+        return side_effect
+
+    def test_a_failing_object_does_not_stop_the_others(self):
+        org = self._org()
+        cached = self._warm(org)  # SBQQ__Quote__c
+        # "Account" sorts BEFORE "SBQQ__Quote__c", so an abort-on-first-failure
+        # regression would never reach the object the rep actually cares about.
+        self.assertEqual(self._expected_objects(cached), ["Account", cached])
+        self.sync_rules.side_effect = self._fail_only("Account")
+
+        r = self._resync(org)
+
+        # Every object was attempted, not just the one before the failure.
+        self.assertEqual(
+            [c.args[0] for c in self.sync_rules.call_args_list],
+            ["Account", cached],
+        )
+        # Fail loud, but only after refreshing everything that could be refreshed.
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            r.get_json(),
+            {
+                "status": "sync_failed",
+                "synced_objects": [cached],
+                "failed_objects": ["Account"],
+                "next_available_in": min(_RESYNC_FAILURE_COOLDOWN, self._window()),
+            },
+        )
+
+    def test_a_partial_refresh_is_never_reported_as_synced(self):
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = self._fail_only("Account")
+
+        body = self._resync(org).get_json()
+
+        # The whole point: "synced" must not cover a partial result.
+        self.assertNotEqual(body["status"], "synced")
+        self.assertEqual(body["failed_objects"], ["Account"])
+
+    def test_a_partial_refresh_still_arms_the_short_cooldown(self):
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = self._fail_only("Account")
+
+        first = self._resync(org)
+        self.assertEqual(first.get_json()["status"], "sync_failed")
+
+        # Armed, so the button can't be hammered while one object keeps failing.
+        second = self._resync(org)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(second.get_json()["status"], "rate_limited")
+
+    def test_all_objects_succeeding_still_reports_synced_and_the_full_window(self):
+        org = self._org()
+        cached = self._warm(org)
+
+        r = self._resync(org)
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            r.get_json(),
+            {
+                "status": "synced",
+                "synced_objects": self._expected_objects(cached),
+                "next_available_in": self._window(),
+            },
+        )
 
 
 class ResyncEvalCachePurgeTests(ResyncTestBase):
@@ -450,7 +545,12 @@ class ResyncRateLimitStoreOutageTests(ResyncTestBase):
             r = self._resync(org)
 
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json(), {"status": "sync_failed", "next_available_in": 0})
+        self.assertEqual(r.get_json(), {
+            "status": "sync_failed",
+            "synced_objects": [],
+            "failed_objects": ["Account", "SBQQ__Quote__c"],
+            "next_available_in": 0,
+        })
 
     def test_redis_backend_outage_degrades_to_per_worker_limiting(self):
         # Under the redis backend with Redis unreachable, acquire_cooldown must
