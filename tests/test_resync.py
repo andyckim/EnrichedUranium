@@ -347,7 +347,7 @@ class ResyncPartialFailureTests(ResyncTestBase):
                 "status": "sync_failed",
                 "synced_objects": [cached],
                 "failed_objects": ["Account"],
-                "next_available_in": min(_RESYNC_FAILURE_COOLDOWN, self._window()),
+                "next_available_in": self._window(),
             },
         )
 
@@ -362,18 +362,57 @@ class ResyncPartialFailureTests(ResyncTestBase):
         self.assertNotEqual(body["status"], "synced")
         self.assertEqual(body["failed_objects"], ["Account"])
 
-    def test_a_partial_refresh_still_arms_the_short_cooldown(self):
+    def test_a_partial_refresh_keeps_the_full_window_not_the_short_cooldown(self):
+        # The short fast-retry is for a TOTAL failure, which is likely transient.
+        # A partial refresh is the org-without-CPQ shape: it fails identically
+        # forever, so a permanent 30s cooldown would be ~10x the intended
+        # Salesforce traffic for an org whose rules DID refresh.
         org = self._org()
         self._warm(org)
         self.sync_rules.side_effect = self._fail_only("Account")
 
         first = self._resync(org)
         self.assertEqual(first.get_json()["status"], "sync_failed")
+        self.assertEqual(first.get_json()["next_available_in"], self._window())
+        self.assertGreater(self._window(), _RESYNC_FAILURE_COOLDOWN)
 
-        # Armed, so the button can't be hammered while one object keeps failing.
+        # Armed for the full window, so the button can't be hammered while one
+        # object keeps failing.
         second = self._resync(org)
         self.assertEqual(second.status_code, 429)
         self.assertEqual(second.get_json()["status"], "rate_limited")
+        self.assertGreater(second.get_json()["next_available_in"], _RESYNC_FAILURE_COOLDOWN)
+
+    def test_the_short_cooldown_is_reserved_for_a_total_failure(self):
+        # The mirror of the test above: when NOTHING refreshed, the fast retry
+        # applies, so a transient creds/network blip never costs a full window.
+        org = self._org()
+        self._warm(org)
+        self.sync_rules.side_effect = RuntimeError("SF unreachable")
+
+        body = self._resync(org).get_json()
+
+        self.assertEqual(body["status"], "sync_failed")
+        self.assertEqual(body["synced_objects"], [])
+        self.assertEqual(body["next_available_in"], min(_RESYNC_FAILURE_COOLDOWN, self._window()))
+        self.assertLess(body["next_available_in"], self._window())
+
+    def test_an_empty_object_set_is_a_failure_not_a_synced_that_did_nothing(self):
+        # A cold org plus an explicitly blank SYNC_OBJECT_TYPES leaves the union
+        # empty, so the loop never runs. Reporting "synced" there would claim a
+        # refresh that never happened - and burn the full window on zero work.
+        org = self._org()
+
+        with patch.object(config, "SYNC_OBJECT_TYPES", []):
+            body = self._resync(org).get_json()
+
+        self.assertEqual(body, {
+            "status": "sync_failed",
+            "synced_objects": [],
+            "failed_objects": [],
+            "next_available_in": min(_RESYNC_FAILURE_COOLDOWN, self._window()),
+        })
+        self.sync_rules.assert_not_called()
 
     def test_all_objects_succeeding_still_reports_synced_and_the_full_window(self):
         org = self._org()

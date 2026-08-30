@@ -37,11 +37,12 @@ bp = Blueprint("sync", __name__, url_prefix="/api")
 # Name of the per-org cooldown slot /api/resync claims (storage/cache.py).
 _RESYNC_COOLDOWN = "resync"
 
-# Cooldown re-armed after a FAILED sync, in seconds (capped at the full window).
-# A full release would leave a deterministically-failing org - a revoked refresh
-# token, a missing FLS grant - completely unthrottled, hammering Salesforce once
-# per button press. A short window still honours "a transient failure must not
-# cost the rep a full window".
+# Cooldown re-armed after a TOTAL failure - nothing refreshed at all - in
+# seconds (capped at the full window). A full release would leave a
+# deterministically-failing org - a revoked refresh token, a missing FLS grant -
+# completely unthrottled, hammering Salesforce once per button press. A short
+# window still honours "a transient failure must not cost the rep a full window".
+# A PARTIAL refresh keeps the full window instead (see _sync_failed_response).
 _RESYNC_FAILURE_COOLDOWN = 30
 
 
@@ -149,7 +150,7 @@ def _resync_object_types(org_id):
 
 
 def _rearm_failure_cooldown(org_id, window):
-    """Swap the full window for a SHORT one after a failed resync, returning the
+    """Swap the full window for a SHORT one after a TOTAL failure, returning the
     seconds the caller should advertise.
 
     Not a plain release: a full release would leave an org that fails
@@ -170,6 +171,32 @@ def _rearm_failure_cooldown(org_id, window):
         log.exception("POST /api/resync - cooldown re-arm failed (org=%s)", org_id)
         return 0
     return retry_in
+
+
+def _sync_failed_response(org_id, window, synced, failed):
+    """The single sync_failed exit, shared by the hard-failure and partial paths
+    so the two can never drift in shape or in cooldown semantics.
+
+    The cooldown choice lives here because it is the one thing that separates
+    them. A TOTAL failure - nothing refreshed at all - is most likely transient
+    (creds, network, a Salesforce blip), so it re-arms the SHORT
+    _RESYNC_FAILURE_COOLDOWN and invites a prompt retry. A PARTIAL refresh keeps
+    the FULL window that the successful acquire at the top of the handler already
+    armed: the partial shape is the org-without-CPQ one, which fails
+    deterministically forever, so a permanent short cooldown would multiply this
+    org's Tooling/Describe traffic ~10x for a resync whose rules DID refresh.
+    Nothing is released and re-acquired for that - the marker is already correct.
+
+    Both stay fail-loud: status is sync_failed either way, and failed_objects
+    names exactly what the rep did not get.
+    """
+    next_available_in = window if synced else _rearm_failure_cooldown(org_id, window)
+    return jsonify({
+        "status": "sync_failed",
+        "synced_objects": synced,
+        "failed_objects": failed,
+        "next_available_in": next_available_in,
+    }), 200
 
 
 def _purge_org_eval_cache(org_id):
@@ -206,15 +233,19 @@ def resync():
     aim it at another tenant.
 
     Rate limit: once per _resync_window() seconds per org, via a shared (Redis)
-    cooldown marker so the limit holds across gunicorn workers. Only a SUCCESSFUL
-    sync arms the FULL window; a failed one re-arms a SHORT cooldown
-    (_RESYNC_FAILURE_COOLDOWN, capped at the window) instead, so a transient
-    SF/creds failure doesn't lock the rep out for a full window while an org that
-    fails deterministically still can't hammer Salesforce once per button press.
+    cooldown marker so the limit holds across gunicorn workers. The FULL window
+    is armed up front and kept by any resync that refreshed at least one object
+    type - a success, and also a PARTIAL refresh, whose usual shape (a
+    SYNC_OBJECT_TYPES default this org cannot query) fails deterministically
+    forever and would otherwise sit on a permanent short cooldown. Only a TOTAL
+    failure - nothing refreshed at all - re-arms the SHORT cooldown
+    (_RESYNC_FAILURE_COOLDOWN, capped at the window), so a transient SF/creds
+    failure doesn't lock the rep out for a full window while an org that fails
+    deterministically still can't hammer Salesforce once per button press.
     That re-arm is BEST-EFFORT: if Redis was reachable at acquire time but not at
     release (plausible when the same outage failed the sync), the Redis marker
-    survives the full window, so the sync_failed next_available_in is an estimate
-    and a prompt retry may still come back 429.
+    survives the full window, so a total failure's next_available_in is an
+    estimate and a prompt retry may still come back 429.
 
     A rate-limit-store failure fails OPEN, with two DIFFERENT countdowns, and the
     difference is deliberate: when the ACQUIRE raises no marker was armed, yet the
@@ -227,15 +258,17 @@ def resync():
     attempted, and failed_objects names the ones that couldn't be refreshed.
     Since the object set is a union with SYNC_OBJECT_TYPES it can include a
     deployment-wide default this org cannot query, which would otherwise make its
-    resync a permanent sync_failed. Any failure still yields sync_failed with the
-    short cooldown - a partial refresh is never reported as a plain "synced".
+    resync a permanent sync_failed. Any failure still yields sync_failed - a
+    partial refresh is never reported as a plain "synced" - but it keeps the full
+    window, because that org's rules DID refresh.
 
     Responses (all carry next_available_in = seconds until the next resync is
     allowed, so the extension can render a countdown / disabled button):
         200 {"status": "synced", "synced_objects": [...], "next_available_in": N}
         429 {"status": "rate_limited", "next_available_in": N}
         200 {"status": "sync_failed", "synced_objects": [...],
-             "failed_objects": [...], "next_available_in": <= 30}
+             "failed_objects": [...], "next_available_in": the full window when
+             something synced, else <= 30}
 
     Scope is validation rules + field metadata only; product/pricing rules stay
     on their own ops endpoints for now.
@@ -301,25 +334,17 @@ def resync():
         # Hard failure - we never got a usable object list, so nothing was
         # refreshed. Fail loud: never report "synced" for a sync that didn't
         # happen.
-        log.exception("POST /api/resync - sync failed (org=%s), re-arming short cooldown", org_id)
-        return jsonify({
-            "status": "sync_failed",
-            "synced_objects": synced,
-            "failed_objects": failed,
-            "next_available_in": _rearm_failure_cooldown(org_id, window),
-        }), 200
+        log.exception("POST /api/resync - sync failed (org=%s)", org_id)
+        return _sync_failed_response(org_id, window, synced, failed)
 
-    if failed:
-        # Partial refresh. Everything syncable HAS been refreshed, but a partial
-        # result must never be dressed up as a plain "synced" - failed_objects
-        # names exactly what the rep did not get.
-        log.warning("POST /api/resync - partial (org=%s, synced=%s, failed=%s)", org_id, synced, failed)
-        return jsonify({
-            "status": "sync_failed",
-            "synced_objects": synced,
-            "failed_objects": failed,
-            "next_available_in": _rearm_failure_cooldown(org_id, window),
-        }), 200
+    if failed or not synced:
+        # Either a partial refresh, or an object set that turned out to be empty
+        # so nothing was refreshed at all. Neither may be dressed up as a plain
+        # "synced": failed_objects names exactly what the rep did not get, and an
+        # empty synced_objects says the button did nothing.
+        log.warning("POST /api/resync - not fully synced (org=%s, synced=%s, failed=%s)",
+                    org_id, synced, failed)
+        return _sync_failed_response(org_id, window, synced, failed)
 
     log.info("POST /api/resync - synced %s (org=%s)", synced, org_id)
     return jsonify({
