@@ -183,6 +183,26 @@ def _set_cached_eval(org_id, object_type, record, result):
     _eval_cache[key] = {'ts': time.time(), 'result': result}
 
 
+def purge_org_eval_cache(org_id):
+    """Drop one org's entries from the in-process eval cache and return how many
+    were removed. Lives here, beside the two accessors above, so the key layout
+    is written down exactly once - a caller that reimplemented the match would
+    silently become a no-op the day the key grows a leading component.
+
+    Callers (today: POST /api/resync) use this to make a fresh ruleset visible:
+    the entries carry no rule-version component and a 60s TTL, so re-evaluating
+    the same unchanged record right after a resync would otherwise replay the
+    pre-resync answer. Keys are snapshotted before deleting, since a concurrent
+    request may be writing to the same dict. `_prior_cache` is deliberately
+    untouched - it caches persisted Salesforce field VALUES, which a rule resync
+    does not invalidate.
+    """
+    stale = [key for key in list(_eval_cache) if key[0] == org_id]
+    for key in stale:
+        _eval_cache.pop(key, None)
+    return len(stale)
+
+
 # ── Salesforce fetchers (used only during sync) ──
 
 def _fetch_label_map(instance_url, access_token, object_type):
