@@ -170,7 +170,7 @@ All configuration is loaded from a `.env` file in the project root.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SYNC_OBJECT_TYPES` | No | `Account` | Comma-separated list of Salesforce object types to warm per org (lazy first-request warmup and `python -m quopilot.reseed`). |
+| `SYNC_OBJECT_TYPES` | No | `Account` | Comma-separated list of Salesforce object types to warm per org (lazy first-request warmup, `python -m quopilot.reseed`, and `POST /api/resync`, which unions this list with the org's cached object types). |
 
 ## API Endpoints
 
